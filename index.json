@@ -7,10 +7,10 @@
       "id": "cn.zhang.orbis.novel-library",
       "name": "我的小说库",
       "mediaType": "novel",
-      "version": "0.2.1",
+      "version": "0.3.0",
       "apiVersion": "0.1",
       "author": "Zhang",
-      "description": "直连 GitHub 私有小说库仓库（catalog.json + 整本 TXT），无需自建服务器。",
+      "description": "直连 GitHub 私有小说库仓库（catalog.json + 整本 TXT），插件内网页登录 GitHub 或填只读令牌，无需自建服务器。",
       "license": "UNLICENSED",
       "languages": [
         "zh-CN"
@@ -26,19 +26,19 @@
       },
       "download": {
         "url": "https://raw.githubusercontent.com/zzh-ziyu/orbis-plugins/main/dist/cn.zhang.orbis.novel-library.zip",
-        "sha256": "24637821db006929a7ce0cb017138fab0e4889ea6c8c1083d359239f6062ef53",
-        "size": 4258
+        "sha256": "6bcbcc3414ed3afe160177ca2672aa2cbd35fd30248e4b0d4b731bf39261f971",
+        "size": 4979
       },
-      "updatedAt": "2026-12-25T13:04:29Z"
+      "updatedAt": "2026-12-25T13:54:50Z"
     },
     {
       "id": "cn.zhang.orbis.onedrive",
       "name": "OneDrive 书库",
       "mediaType": "novel",
-      "version": "0.1.0",
+      "version": "0.2.0",
       "apiVersion": "0.1",
       "author": "Zhang",
-      "description": "浏览个人 OneDrive 目录，整本阅读 txt/epub。需自备 Entra 应用 Client ID 与刷新令牌。",
+      "description": "浏览个人 OneDrive 目录，整本阅读 txt/epub。填 Entra 应用 Client ID 后在插件内设备码登录。",
       "license": "UNLICENSED",
       "languages": [
         "zh-CN"
@@ -57,11 +57,11 @@
       },
       "download": {
         "url": "https://raw.githubusercontent.com/zzh-ziyu/orbis-plugins/main/dist/cn.zhang.orbis.onedrive.zip",
-        "sha256": "c2cf7b4fb53e797e200d7642bb4a728530631294067cac7d003e7c8c8e7d3902",
-        "size": 5076
+        "sha256": "181354d45354d13201383e406f327b76d213030471c9d36cd8512344be5ee8c9",
+        "size": 5942
       },
-      "updatedAt": "2026-12-25T13:41:36Z"
+      "updatedAt": "2026-12-25T13:54:50Z"
     }
   ],
-  "updatedAt": "2026-12-25T13:41:36Z"
+  "updatedAt": "2026-12-25T13:54:50Z"
 }
