@@ -280,6 +280,12 @@ export default function createPlugin(host) {
             defaultValue: 'weekly',
           },
           {
+            key: 'splitParagraphs', title: '长段落拆分', type: 'radio',
+            description: '把过长的正文段落按句子拆短，方便手机阅读。',
+            options: {moderate: '适中（约150字一段）', fine: '拆细（约90字一段）', off: '不拆'},
+            defaultValue: 'moderate',
+          },
+          {
             key: 'accessToken', title: 'access_token', type: 'secret', secret: true,
             description: '可选。浏览器登录爱丽丝书屋后，在开发者工具的 localStorage 里复制 access_token 填这里，书架和登录后章节才能用。不填也能浏览、搜索和读免费章节。',
           },
@@ -606,8 +612,45 @@ export default function createPlugin(host) {
       .replace(/&amp;/gi, '&');
     const pushText = (raw) => {
       const value = decode(String(raw).replace(/<[^>]+>/g, '')).replace(/\s+/g, ' ').trim();
-      if (value) blocks.push({type: 'paragraph', text: value});
+      if (!value) return;
+      for (const part of splitParagraph(value)) {
+        blocks.push({type: 'paragraph', text: part});
+      }
     };
+    const splitMode = text(input?.settings?.splitParagraphs) || 'moderate';
+    const splitTarget = splitMode === 'fine' ? 90 : splitMode === 'off' ? 0 : 150;
+    function splitParagraph(value) {
+      if (!splitTarget || value.length <= splitTarget * 1.5) return [value];
+      let units = value.match(/[^。！？…]+(?:[。！？]+|…+)[」』】）)]*|[^。！？…]+$/g) || [value];
+      units = units.map((unit) => unit.trim()).filter(Boolean);
+      if (units.length <= 1) {
+        units = (value.match(/[^；，、]+[；，、]?/g) || [value])
+          .map((unit) => unit.trim()).filter(Boolean);
+      }
+      if (units.length <= 1) return [value];
+      const chunks = [];
+      let current = '';
+      for (const unit of units) {
+        if (current && current.length + unit.length > splitTarget * 1.4) {
+          chunks.push(current);
+          current = unit;
+        } else {
+          current += unit;
+        }
+        if (current.length >= splitTarget) {
+          chunks.push(current);
+          current = '';
+        }
+      }
+      if (current) {
+        if (chunks.length && current.length < splitTarget * 0.4) {
+          chunks[chunks.length - 1] += current;
+        } else {
+          chunks.push(current);
+        }
+      }
+      return chunks.length ? chunks : [value];
+    }
     const tokenPattern = /<img[^>]+src=["']([^"']+)["'][^>]*>|<p[^>]*>([\s\S]*?)<\/p>|<br\s*\/?>/gi;
     let match;
     let lastIndex = 0;
