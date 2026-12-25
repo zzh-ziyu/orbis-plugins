@@ -7,7 +7,7 @@
       "id": "cn.zhang.orbis.alicesw",
       "name": "爱丽丝书屋",
       "mediaType": "novel",
-      "version": "0.1.5",
+      "version": "0.1.6",
       "apiVersion": "0.1",
       "author": "Zhang",
       "description": "爱丽丝书屋全站插件：发现页为热度周榜，浏览、搜索、分类与标签筛选、章节阅读；填入站点 access_token 后可看书架、读登录后章节。默认永久地址 alicesw.com，站点地址可在设置里切换镜像域名。",
@@ -18,26 +18,62 @@
       "permissions": {
         "network": {
           "origins": [
-            "https://www.alicesw.com",
             "https://alicesw.com",
-            "https://www.alicesw.homes",
+            "https://www.alicesw.com",
+            "https://*.alicesw.com",
             "https://alicesw.homes",
-            "https://www.alicesw5.homes",
-            "https://alicesw5.homes",
-            "https://www.alicesw8.homes",
-            "https://alicesw8.homes",
-            "https://www.alicesw3.homes",
+            "https://www.alicesw.homes",
+            "https://*.alicesw.homes",
+            "https://alicesw1.homes",
+            "https://www.alicesw1.homes",
+            "https://alicesw2.homes",
+            "https://www.alicesw2.homes",
             "https://alicesw3.homes",
+            "https://www.alicesw3.homes",
+            "https://alicesw4.homes",
+            "https://www.alicesw4.homes",
+            "https://alicesw5.homes",
+            "https://www.alicesw5.homes",
+            "https://alicesw6.homes",
+            "https://www.alicesw6.homes",
+            "https://alicesw7.homes",
+            "https://www.alicesw7.homes",
+            "https://alicesw8.homes",
+            "https://www.alicesw8.homes",
+            "https://alicesw9.homes",
+            "https://www.alicesw9.homes",
+            "https://alicesw10.homes",
+            "https://www.alicesw10.homes",
+            "https://alicesw11.homes",
+            "https://www.alicesw11.homes",
+            "https://alicesw12.homes",
+            "https://www.alicesw12.homes",
+            "https://alicesw13.homes",
+            "https://www.alicesw13.homes",
+            "https://alicesw14.homes",
+            "https://www.alicesw14.homes",
+            "https://alicesw15.homes",
+            "https://www.alicesw15.homes",
+            "https://alicesw16.homes",
+            "https://www.alicesw16.homes",
+            "https://alicesw17.homes",
+            "https://www.alicesw17.homes",
+            "https://alicesw18.homes",
+            "https://www.alicesw18.homes",
+            "https://alicesw19.homes",
+            "https://www.alicesw19.homes",
+            "https://alicesw20.homes",
+            "https://www.alicesw20.homes",
             "https://img.321cdn.com"
           ]
         }
       },
       "download": {
         "url": "https://gh-proxy.org/https://raw.githubusercontent.com/zzh-ziyu/orbis-plugins/main/dist/cn.zhang.orbis.alicesw.zip",
-        "sha256": "baf5295537115eb28fc7a94831534f139f64b49a1cf2bd9974ec74176e00161b",
-        "size": 30017
+        "sha256": "33e245c9fec186dfa6167e85989d6c67d7db3e8b269a620062387d38cdefeb21",
+        "size": 32203
       },
-      "updatedAt": "2026-12-25T15:19:46Z"
+      "updatedAt": "2026-12-25T15:23:26Z"
     },
     {
       "id": "cn.zhang.orbis.novel-library",
@@ -99,5 +135,5 @@
       "updatedAt": "2026-12-25T13:57:18Z"
     }
   ],
-  "updatedAt": "2026-12-25T15:19:46Z"
+  "updatedAt": "2026-12-25T15:23:26Z"
 }
