@@ -76,21 +76,37 @@ export default function createPlugin(host) {
     return stem + ' · TXT';
   }
 
-  async function transform(rawBooks) {
-    return Promise.all(rawBooks.map(async (book) => {
+  // Synchronous 64-bit hash for stable IDs. Do NOT use host.crypto here:
+  // one call per book/edition (700+ on a real catalog) hits the plugin
+  // host-request limit ("Plugin request limit reached" on device).
+  function stableHex(text) {
+    let h1 = 0xdeadbeef;
+    let h2 = 0x41c6ce57;
+    for (let i = 0; i < text.length; i++) {
+      const ch = text.charCodeAt(i);
+      h1 = Math.imul(h1 ^ ch, 2654435761);
+      h2 = Math.imul(h2 ^ ch, 1597334677);
+    }
+    h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+    h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+    return (h2 >>> 0).toString(16).padStart(8, '0') + (h1 >>> 0).toString(16).padStart(8, '0');
+  }
+
+  function transform(rawBooks) {
+    return rawBooks.map((book) => {
       const files = book.files?.length ? book.files : [book.path];
-      const editions = await Promise.all(files.map(async (path) => {
+      const editions = files.map((path) => {
         const filename = String(path).split('/').pop();
         const stem = filename.replace(/\.txt$/i, '');
         return {
-          id: 'e_' + (await host.crypto.sha256(stem, 'hex')).slice(0, 12),
+          id: 'e_' + stableHex(stem).slice(0, 12),
           title: editionTitle(book, filename, files.length === 1),
           filename,
           path,
         };
-      }));
+      });
       return {
-        id: 'b_' + (await host.crypto.sha256(book.title + '\u0000' + book.author, 'hex')).slice(0, 16),
+        id: 'b_' + stableHex(book.title + '\u0000' + book.author),
         title: book.title,
         author: book.author,
         category: book.category || '',
@@ -103,12 +119,22 @@ export default function createPlugin(host) {
         archived_on: book.archived_on || '',
         editions,
       };
-    }));
+    });
   }
 
+  let booksMemo = null;
   async function loadBooks(input) {
     const { repo, branch } = config(input);
-    const cacheKey = `orbis-novel-catalog:v1:${repo}@${branch}`;
+    const cacheKey = `orbis-novel-catalog:v2:${repo}@${branch}`;
+    if (booksMemo?.key === cacheKey) return booksMemo.promise;
+    const promise = loadBooksUncached(input, cacheKey);
+    booksMemo = { key: cacheKey, promise };
+    try { return await promise; }
+    catch (error) { if (booksMemo?.promise === promise) booksMemo = null; throw error; }
+  }
+
+  async function loadBooksUncached(input, cacheKey) {
+    const { repo, branch } = config(input);
     try {
       const cached = await host.cache?.get(cacheKey, { encoding: 'utf8' });
       if (cached) return JSON.parse(cached);
@@ -125,7 +151,7 @@ export default function createPlugin(host) {
     catch { throw host.error('PARSE_ERROR', 'catalog.json 不是有效 JSON'); }
     if (!Array.isArray(raw)) throw host.error('PARSE_ERROR', 'catalog.json 应为书目数组');
 
-    const books = await transform(raw);
+    const books = transform(raw);
     try { await host.cache?.set(cacheKey, JSON.stringify(books), { ttlMs: 600_000 }); } catch { /* optional */ }
     return books;
   }
