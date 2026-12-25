@@ -7,10 +7,10 @@
       "id": "cn.zhang.orbis.alicesw",
       "name": "爱丽丝书屋",
       "mediaType": "novel",
-      "version": "0.1.0",
+      "version": "0.1.1",
       "apiVersion": "0.1",
       "author": "Zhang",
-      "description": "爱丽丝书屋全站插件：浏览、搜索、分类与标签筛选、章节阅读；填入站点 access_token 后可看书架、读登录后章节。站点地址可在设置里切换镜像域名。",
+      "description": "爱丽丝书屋全站插件：浏览、搜索、分类与标签筛选、章节阅读；填入站点 access_token 后可看书架、读登录后章节。默认永久地址 alicesw.com，站点地址可在设置里切换镜像域名。",
       "license": "UNLICENSED",
       "languages": [
         "zh-CN"
@@ -18,6 +18,8 @@
       "permissions": {
         "network": {
           "origins": [
+            "https://www.alicesw.com",
+            "https://alicesw.com",
             "https://www.alicesw.homes",
             "https://alicesw.homes",
             "https://www.alicesw5.homes",
@@ -32,10 +34,10 @@
       },
       "download": {
         "url": "https://gh-proxy.org/https://raw.githubusercontent.com/zzh-ziyu/orbis-plugins/main/dist/cn.zhang.orbis.alicesw.zip",
-        "sha256": "6437752f702c11505903f03b854acff989d95a2459caea912a13e762c33363a4",
-        "size": 22812
+        "sha256": "2f6600a50e27d035be8b91decd0401089197134284f513fe1ac1f3f5b0785eb2",
+        "size": 23401
       },
-      "updatedAt": "2026-12-25T14:32:15Z"
+      "updatedAt": "2026-12-25T14:37:44Z"
     },
     {
       "id": "cn.zhang.orbis.novel-library",
@@ -97,5 +99,5 @@
       "updatedAt": "2026-12-25T13:57:18Z"
     }
   ],
-  "updatedAt": "2026-12-25T14:32:15Z"
+  "updatedAt": "2026-12-25T14:37:44Z"
 }
