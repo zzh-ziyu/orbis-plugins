@@ -208,7 +208,7 @@ export default function createPlugin(host) {
     const author = text(book.original_author || book.author_name || book.importer_name);
     const category = text(book.category?.name);
     const tagNames = Array.isArray(book.tags)
-      ? book.tags.map((tag) => text(tag?.name)).filter(Boolean)
+      ? book.tags.map((tag) => text(typeof tag === 'string' ? tag : tag?.name)).filter(Boolean)
       : [];
     const complete = book.status === 'completed';
     const subtitle = [category, wordLabel(book.word_count), complete ? '已完结' : '连载中']
@@ -455,7 +455,28 @@ export default function createPlugin(host) {
         : Array.isArray(data?.items) ? data.items
         : Array.isArray(data?.books) ? data.books
         : Array.isArray(data?.list) ? data.list : [];
-      const books = rows.map((row) => row?.book || row).filter((book) => book?.id);
+      // Shelf rows flatten the book as book_id/book_title/book_author/...;
+      // row.id is the shelf entry id, NOT the book id.
+      const books = rows.map((row) => {
+        if (row?.book?.id) return row.book;
+        if (row?.book_id) {
+          return {
+            id: row.book_id,
+            book_no: row.book_no,
+            title: row.book_title,
+            author_name: row.book_author,
+            importer_name: row.importer_name,
+            cover_url: row.book_cover_url,
+            status: row.book_status,
+            chapter_count: row.chapter_count,
+            word_count: row.word_count,
+            last_chapter_at: row.last_chapter_at,
+            tags: row.matched_tags,
+            synopsis: row.book_synopsis || row.synopsis,
+          };
+        }
+        return row;
+      }).filter((book) => book?.id && book?.title);
       const totalPages = Number(data?.total_pages) || 0;
       return {
         items: books.map((book) => toItem(input, book)),
