@@ -274,6 +274,12 @@ export default function createPlugin(host) {
             options: SITES, defaultValue: 'https://www.alicesw.com',
           },
           {
+            key: 'discover', title: '发现页', type: 'radio',
+            description: '发现页默认展示热度周榜（近 7 天），也可以切回最近更新。',
+            options: {weekly: '热度周榜', latest: '最近更新'},
+            defaultValue: 'weekly',
+          },
+          {
             key: 'accessToken', title: 'access_token', type: 'secret', secret: true,
             description: '可选。浏览器登录爱丽丝书屋后，在开发者工具的 localStorage 里复制 access_token 填这里，书架和登录后章节才能用。不填也能浏览、搜索和读免费章节。',
           },
@@ -368,10 +374,27 @@ export default function createPlugin(host) {
 
     async latest(input) {
       const pageNumber = page(input?.page);
-      const data = await api(input, '/books' + queryString({
-        page: pageNumber, page_size: PAGE_SIZE,
-        sort_by: 'last_chapter_at', sort_order: 'desc',
-      }));
+      if (text(input?.settings?.discover) === 'latest') {
+        const data = await api(input, '/books' + queryString({
+          page: pageNumber, page_size: PAGE_SIZE,
+          sort_by: 'last_chapter_at', sort_order: 'desc',
+        }));
+        return bookPage(input, data, pageNumber);
+      }
+      // Discover = weekly hot ranking (热度榜, period=week). Resolve the
+      // operation block id instead of hardcoding it; fall back to the
+      // current id if the block list cannot be read.
+      let blockId = 18;
+      try {
+        const blocks = await api(input, '/operations/blocks?placement=ranking');
+        const hot = (Array.isArray(blocks) ? blocks : []).find((block) =>
+          block?.source === 'hot' && !block?.book_status && block?.id);
+        if (hot) blockId = hot.id;
+      } catch { /* keep fallback id */ }
+      const data = await api(input,
+        `/operations/blocks/${encodeURIComponent(blockId)}/books` + queryString({
+          page: pageNumber, page_size: PAGE_SIZE, period: 'week',
+        }));
       return bookPage(input, data, pageNumber);
     },
 
