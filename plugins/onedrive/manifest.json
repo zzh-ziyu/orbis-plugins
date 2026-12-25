@@ -1,1 +1,32 @@
-{"apiVersion":"0.1","author":"Zhang","baseUrl":"https://graph.microsoft.com","description":"浏览个人 OneDrive 目录，整本阅读 txt/epub。需自备 Entra 应用 Client ID 与刷新令牌。","entry":"index.js","features":["browse","account","related"],"id":"cn.zhang.orbis.onedrive","languages":["zh-CN"],"license":"UNLICENSED","mediaType":"novel","name":"OneDrive 书库","permissions":{"network":{"origins":["https://graph.microsoft.com","https://login.microsoftonline.com","https://onedrive.live.com","https://*.live.com","https://*.sharepoint.com","https://*.onedrive.com"]}},"version":"0.1.0"}
+{
+  "apiVersion": "0.1",
+  "author": "Zhang",
+  "baseUrl": "https://graph.microsoft.com",
+  "description": "浏览个人 OneDrive 目录，整本阅读 txt/epub。填 Entra 应用 Client ID 后在插件内设备码登录。",
+  "entry": "index.js",
+  "features": [
+    "browse",
+    "account",
+    "related"
+  ],
+  "id": "cn.zhang.orbis.onedrive",
+  "languages": [
+    "zh-CN"
+  ],
+  "license": "UNLICENSED",
+  "mediaType": "novel",
+  "name": "OneDrive 书库",
+  "permissions": {
+    "network": {
+      "origins": [
+        "https://graph.microsoft.com",
+        "https://login.microsoftonline.com",
+        "https://onedrive.live.com",
+        "https://*.live.com",
+        "https://*.sharepoint.com",
+        "https://*.onedrive.com"
+      ]
+    }
+  },
+  "version": "0.2.0"
+}
