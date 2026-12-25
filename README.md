@@ -18,21 +18,23 @@ https://raw.githubusercontent.com/zzh-ziyu/orbis-plugins/main/index.json
 
 也可以直接输入仓库名：`zzh-ziyu/orbis-plugins`
 
+如果添加时报「插件不能访问本机或局域网地址」，多半是 VPN/代理的 fake-ip DNS 把域名解析成了保留地址，Orbis 的防内网检查拦下了。换上面的 raw 链接或仓库名重试；还不行就给 `github.io`、`raw.githubusercontent.com` 设直连/真实 IP，或临时关 VPN 刷新一次。jsDelivr 镜像也可以用：`https://cdn.jsdelivr.net/gh/zzh-ziyu/orbis-plugins@main/index.json`（更新可能有几小时缓存延迟）。
+
 ## 插件列表
 
 | 插件 | 说明 |
 | --- | --- |
-| 我的小说库 | 直连 GitHub 私有小说库仓库：`catalog.json` 驱动搜索/详情/版本列表，阅读时换 GitHub 临时签名链接，整本 TXT 交 Orbis 原生阅读器。无需自建服务器。 |
+| 我的小说库 | 直连 GitHub 私有小说库仓库：`catalog.json` 驱动搜索/详情/版本列表，整本 TXT 交 Orbis 原生阅读器。插件内网页登录 GitHub，或填只读令牌。无需自建服务器。 |
 | OneDrive 书库 | 浏览个人 OneDrive 目录（文件夹与 txt/epub 为条目，子文件夹在详情与相关里），整本阅读 txt/epub。cbz/pdf 等其他文件会在文件夹详情里列出，但暂不能在 Orbis 里读。 |
 
 ### 我的小说库配置
 
-安装后在插件设置里填两项：
+安装后在插件设置里填**私有书库仓库**（`owner/repo` 格式，分支默认 `main`；仓库根目录需有 `catalog.json` 书目数组，`files` 指向仓库内的 TXT 路径），然后二选一登录：
 
-1. **私有书库仓库**：`owner/repo` 格式，填你自己的私有小说库仓库，分支默认 `main`。仓库根目录需有 `catalog.json`（书目数组，含 `title/author/category/status/tags/note/files` 等字段），`files` 指向仓库内的 TXT 路径。
-2. **GitHub 只读令牌**：在 https://github.com/settings/personal-access-tokens/new 新建细粒度令牌——Repository access 选 Only select repositories 并只选你的私有书库仓库，Permissions 里 Contents 设为 Read-only。令牌只填进 Orbis 插件设置，不要写进任何仓库、不要发到聊天。不要用高权限经典令牌。
+- **插件内网页登录（简单）**：点插件的「登录」，在 Orbis 内置网页里登录 GitHub，返回即可。会话 Cookie 由 Orbis 按插件隔离保存。注意这是完整的 GitHub 网页会话，权限大于只读令牌；GitHub 若拦截内置网页登录，改用下面令牌方式。
+- **只读令牌（权限最小）**：在 https://github.com/settings/personal-access-tokens/new 新建细粒度令牌——Repository access 选 Only select repositories 并只选你的私有书库仓库，Permissions 里 Contents 设为 Read-only，填进插件设置「GitHub 只读令牌」。令牌不要写进任何仓库、不要发到聊天，不要用高权限经典令牌。填了令牌就优先用令牌，不再依赖网页会话。
 
-本仓库是公开的，但只含插件代码和订阅索引：没有书、没有令牌、没有私有仓库名。私有书库仓库保持私有，插件凭你填的只读令牌访问它。
+本仓库是公开的，但只含插件代码和订阅索引：没有书、没有令牌、没有私有仓库名。私有书库仓库保持私有。
 
 ### OneDrive 书库配置
 
@@ -41,17 +43,10 @@ https://raw.githubusercontent.com/zzh-ziyu/orbis-plugins/main/index.json
 1. 打开 https://entra.microsoft.com → 应用注册 → 新注册。支持的账户类型选「任何组织目录中的账户和个人 Microsoft 账户」，重定向 URI 可不填。
 2. 注册后记下「应用程序（客户端）ID」。在「身份验证」里把「允许公共客户端流」设为**是**。
 3. 在「API 权限」里添加 Microsoft Graph 委托权限 `Files.Read` 和 `User.Read`（只读，不需要管理员同意）。
-4. 在电脑上运行一次设备码登录，拿到刷新令牌：
+4. 插件设置填 Client ID 和起始文件夹（例如 `Archive/04_阅读`，留空从根目录浏览），刷新令牌与 Client Secret 两栏留空。
+5. 点插件的「登录」：Orbis 会显示微软设备代码和网址，在浏览器打开、输入代码、登录并同意，插件自动保存刷新令牌，之后不用再管。
 
-```sh
-python3 scripts/onedrive_device_login.py --client-id <你的客户端ID>
-```
-
-按提示打开网址、输入代码、登录并同意；脚本最后打印的刷新令牌只粘贴到 Orbis 的 OneDrive 插件设置里，不要提交到任何仓库、不要发到聊天。
-
-5. 插件设置填：Client ID、刷新令牌、起始文件夹（例如 `Archive/04_阅读`，留空从根目录浏览）。Client Secret 一栏留空（公共客户端不需要）。
-
-插件只读：它只请求 `Files.Read`，不会修改或删除 OneDrive 里的任何文件。刷新令牌轮换后插件会自己保存新令牌；若授权失效，重新跑一次第 4 步换上新令牌即可。
+插件只读：它只请求 `Files.Read`，不会修改或删除 OneDrive 里的任何文件。刷新令牌轮换后插件会自己保存新令牌；若授权失效，重新点一次登录即可。手动方式仍保留：在电脑上运行 `python3 scripts/onedrive_device_login.py --client-id <你的客户端ID>` 拿到刷新令牌填进设置（只填插件，不要提交仓库、不要发聊天）。
 
 ## 新增插件
 
