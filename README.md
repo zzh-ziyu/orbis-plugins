@@ -6,21 +6,23 @@
 
 在 Orbis 里：我的 → 来源管理 → 订阅源目录 → 右上角「仓库」→ 输入下面任意一个 → 订阅 → 选择连接器、确认域名权限并安装。
 
+国内可直连的镜像（订阅与插件 ZIP 下载都走它）：
+
 ```text
-https://cdn.jsdelivr.net/gh/zzh-ziyu/orbis-plugins@main/index.json
+https://gh-proxy.org/https://raw.githubusercontent.com/zzh-ziyu/orbis-plugins/main/index.json
 ```
 
-插件 ZIP 的下载地址也在同一镜像上。备用链接：
+备用链接：
 
 ```text
+https://cdn.jsdelivr.net/gh/zzh-ziyu/orbis-plugins@main/index.json
 https://zzh-ziyu.github.io/orbis-plugins/index.json
 https://raw.githubusercontent.com/zzh-ziyu/orbis-plugins/main/index.json
-https://cdn.statically.io/gh/zzh-ziyu/orbis-plugins/main/index.json
 ```
 
 也可以直接输入仓库名：`zzh-ziyu/orbis-plugins`
 
-如果添加时报「插件不能访问本机或局域网地址」，多半是 VPN/代理的 fake-ip DNS 把域名解析成了保留地址，Orbis 的防内网检查拦下了。换上面的 raw 链接或仓库名重试；还不行就给 `github.io`、`raw.githubusercontent.com` 设直连/真实 IP，或临时关 VPN 刷新一次。镜像更新可能有缓存延迟，发布后会 purge jsDelivr 缓存。
+如果添加时报「插件不能访问本机或局域网地址」，多半是 VPN/代理的 fake-ip DNS 把域名解析成了保留地址，Orbis 的防内网检查拦下了。换上面的 raw 链接或仓库名重试；还不行就给 `github.io`、`raw.githubusercontent.com` 设直连/真实 IP，或临时关 VPN 刷新一次。jsDelivr 镜像更新可能有缓存延迟。
 
 ## 插件列表
 
