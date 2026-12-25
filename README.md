@@ -43,7 +43,7 @@ https://raw.githubusercontent.com/zzh-ziyu/orbis-plugins/main/index.json
 
 ### 爱丽丝书屋配置
 
-不填任何东西就能浏览、搜索和读免费章节。书架和登录后章节需要账号令牌：站点登录带图片验证码、令牌存在浏览器 localStorage 里，插件接管不了登录表单，所以要手动复制一次——浏览器登录爱丽丝书屋后打开开发者工具，在 localStorage 里复制 `access_token`（建议连 `refresh_token` 一起，过期后插件会自动续期），填进插件设置或登录表单。令牌只填插件，不要提交仓库、不要发聊天。主站打不开时在设置里把站点地址换成 alicesw5/8/3 镜像域名。
+不填任何东西就能浏览、搜索和读免费章节。书架和登录后章节需要账号令牌：站点登录带图片验证码、令牌存在浏览器 localStorage 里，插件接管不了登录表单，所以要手动复制一次——浏览器登录爱丽丝书屋后打开开发者工具，在 localStorage 里复制 `access_token`（建议连 `refresh_token` 一起，过期后插件会自动续期），填进插件设置或登录表单。令牌只填插件，不要提交仓库、不要发聊天。默认走永久地址 alicesw.com；打不开时在设置里把站点地址换成 alicesw.homes 或 alicesw5/8/3 镜像域名。
 
 ### OneDrive 书库配置
 
