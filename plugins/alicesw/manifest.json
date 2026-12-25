@@ -1,1 +1,61 @@
-{"apiVersion":"0.1","author":"Zhang","baseUrl":"https://www.alicesw.homes","description":"爱丽丝书屋全站插件：浏览、搜索、分类与标签筛选、章节阅读；填入站点 access_token 后可看书架、读登录后章节。站点地址可在设置里切换镜像域名。","entry":"index.js","features":["browse","filters","account","library","bookshelf"],"id":"cn.zhang.orbis.alicesw","languages":["zh-CN"],"license":"UNLICENSED","mediaType":"novel","mirrors":[{"label":"alicesw.homes","url":"https://www.alicesw.homes"},{"label":"alicesw5.homes","url":"https://www.alicesw5.homes"},{"label":"alicesw8.homes","url":"https://www.alicesw8.homes"},{"label":"alicesw3.homes","url":"https://www.alicesw3.homes"}],"name":"爱丽丝书屋","permissions":{"network":{"origins":["https://www.alicesw.homes","https://alicesw.homes","https://www.alicesw5.homes","https://alicesw5.homes","https://www.alicesw8.homes","https://alicesw8.homes","https://www.alicesw3.homes","https://alicesw3.homes","https://img.321cdn.com"]}},"version":"0.1.0"}
+{
+  "apiVersion": "0.1",
+  "author": "Zhang",
+  "baseUrl": "https://www.alicesw.com",
+  "description": "爱丽丝书屋全站插件：浏览、搜索、分类与标签筛选、章节阅读；填入站点 access_token 后可看书架、读登录后章节。默认永久地址 alicesw.com，站点地址可在设置里切换镜像域名。",
+  "entry": "index.js",
+  "features": [
+    "browse",
+    "filters",
+    "account",
+    "library",
+    "bookshelf"
+  ],
+  "id": "cn.zhang.orbis.alicesw",
+  "languages": [
+    "zh-CN"
+  ],
+  "license": "UNLICENSED",
+  "mediaType": "novel",
+  "mirrors": [
+    {
+      "label": "alicesw.com（永久地址）",
+      "url": "https://www.alicesw.com"
+    },
+    {
+      "label": "alicesw.homes",
+      "url": "https://www.alicesw.homes"
+    },
+    {
+      "label": "alicesw5.homes",
+      "url": "https://www.alicesw5.homes"
+    },
+    {
+      "label": "alicesw8.homes",
+      "url": "https://www.alicesw8.homes"
+    },
+    {
+      "label": "alicesw3.homes",
+      "url": "https://www.alicesw3.homes"
+    }
+  ],
+  "name": "爱丽丝书屋",
+  "permissions": {
+    "network": {
+      "origins": [
+        "https://www.alicesw.com",
+        "https://alicesw.com",
+        "https://www.alicesw.homes",
+        "https://alicesw.homes",
+        "https://www.alicesw5.homes",
+        "https://alicesw5.homes",
+        "https://www.alicesw8.homes",
+        "https://alicesw8.homes",
+        "https://www.alicesw3.homes",
+        "https://alicesw3.homes",
+        "https://img.321cdn.com"
+      ]
+    }
+  },
+  "version": "0.1.1"
+}
