@@ -9,7 +9,8 @@ import hashlib
 import json
 import os
 from datetime import datetime, timezone
-import zipfile
+import binascii
+import struct
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 BASE_URL = "https://raw.githubusercontent.com/zzh-ziyu/orbis-plugins/main/"
@@ -18,15 +19,36 @@ INDEX_DESCRIPTION = "个人 Orbis 连接器订阅目录。插件只提供连接�
 
 
 def build_zip(plugin_dir: str, out_path: str) -> bytes:
-    with zipfile.ZipFile(out_path, "w", zipfile.ZIP_DEFLATED) as archive:
-        for name in ("manifest.json", "index.js"):
-            info = zipfile.ZipInfo(name, date_time=(2020, 1, 1, 0, 0, 0))
-            info.external_attr = 0o644 << 16
-            info.compress_type = zipfile.ZIP_DEFLATED
-            with open(os.path.join(plugin_dir, name), "rb") as handle:
-                archive.writestr(info, handle.read())
-    with open(out_path, "rb") as handle:
-        return handle.read()
+    """Write the store-only deterministic ZIP dialect Orbis's toolchain emits
+    (stored entries, 1980-01-01 timestamps, UTF-8 flag, no extra fields),
+    byte-identical to orbis-connector-starter's market/zip.mjs zipStore().
+    A plain deflated zipfile archive fails their readStoredZip validation."""
+    locals_ = []
+    centrals = []
+    offset = 0
+    dos_time, dos_date = 0, (0 << 9) | (1 << 5) | 1
+    for name in ("manifest.json", "index.js"):
+        with open(os.path.join(plugin_dir, name), "rb") as handle:
+            data = handle.read()
+        name_bytes = name.encode("utf-8")
+        crc = binascii.crc32(data) & 0xFFFFFFFF
+        local = struct.pack(
+            "<IHHHHHIIIHH", 0x04034B50, 20, 0x0800, 0, dos_time, dos_date,
+            crc, len(data), len(data), len(name_bytes), 0)
+        central = struct.pack(
+            "<IHHHHHHIIIHHHHHII", 0x02014B50, 20, 20, 0x0800, 0, dos_time,
+            dos_date, crc, len(data), len(data), len(name_bytes),
+            0, 0, 0, 0, 0, offset)
+        locals_ += [local, name_bytes, data]
+        centrals += [central, name_bytes]
+        offset += 30 + len(name_bytes) + len(data)
+    central_size = sum(len(part) for part in centrals)
+    end = struct.pack(
+        "<IHHHHIIH", 0x06054B50, 0, 0, 2, 2, central_size, offset, 0)
+    blob = b"".join(locals_ + centrals + [end])
+    with open(out_path, "wb") as handle:
+        handle.write(blob)
+    return blob
 
 
 def main() -> int:
