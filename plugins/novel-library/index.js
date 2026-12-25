@@ -105,9 +105,15 @@ export default function createPlugin(host) {
           path,
         };
       });
+      // Cover lives next to the book files as cover.jpg; catalog may carry
+      // an explicit cover path, otherwise derive it from the first edition.
+      const firstPath = String(editions[0]?.path || '');
+      const cover = String(book.cover || '').trim() ||
+        (firstPath.includes('/') ? firstPath.slice(0, firstPath.lastIndexOf('/')) + '/cover.jpg' : 'cover.jpg');
       return {
         id: 'b_' + stableHex(book.title + '\u0000' + book.author),
         title: book.title,
+        cover,
         author: book.author,
         category: book.category || '',
         status: book.status || '',
@@ -125,7 +131,7 @@ export default function createPlugin(host) {
   let booksMemo = null;
   async function loadBooks(input) {
     const { repo, branch } = config(input);
-    const cacheKey = `orbis-novel-catalog:v2:${repo}@${branch}`;
+    const cacheKey = `orbis-novel-catalog:v3:${repo}@${branch}`;
     if (booksMemo?.key === cacheKey) return booksMemo.promise;
     const promise = loadBooksUncached(input, cacheKey);
     booksMemo = { key: cacheKey, promise };
@@ -168,6 +174,13 @@ export default function createPlugin(host) {
       id: book.id,
       title: book.title,
       url: `https://github.com/${repo}/blob/${branch}/${encodePath(book.editions[0].path)}`,
+      // Cover resources cannot carry an Authorization header, so this goes
+      // through github.com raw like the web-session ebook download: the host
+      // attaches the plugin's GitHub web-login cookies. Token-only setups
+      // without web login may not see covers (reading still works).
+      cover: book.cover
+        ? { url: `https://github.com/${repo}/raw/${branch}/${encodePath(book.cover)}` }
+        : undefined,
       authors: [book.author].filter(Boolean),
       description: book.note || '',
       tags: [book.category, book.status, ...book.tags].filter(Boolean).slice(0, 16),
@@ -219,7 +232,7 @@ export default function createPlugin(host) {
     async settings() {
       return { items: [
         { key: 'githubToken', title: 'GitHub 只读令牌（可选）', type: 'secret', secret: true,
-          description: '留空则用插件内网页登录的 GitHub 会话。填令牌时请用细粒度令牌，只授权私有书库仓库、Contents 只读，不要用高权限经典令牌。' },
+          description: '留空则用插件内网页登录的 GitHub 会话。填令牌时请用细粒度令牌，只授权私有书库仓库、Contents 只读，不要用高权限经典令牌。注意：封面图靠网页登录会话显示，只填令牌、没做网页登录时封面可能不显示，正文阅读不受影响。' },
         { key: 'repo', title: '私有书库仓库', type: 'text',
           description: 'owner/repo 格式，例如 your-name/novel-library。' },
         { key: 'branch', title: '分支', type: 'text', defaultValue: 'main' },
