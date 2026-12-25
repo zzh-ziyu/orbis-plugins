@@ -205,12 +205,12 @@ export default function createPlugin(host) {
   }
 
   function toItem(input, book) {
-    const author = text(book.original_author || book.author_name || book.importer_name);
-    const category = text(book.category?.name);
+    const author = text(book.original_author || book.author?.pen_name || book.author_name || book.importer_name);
+    const category = text(book.category?.name || book.category_name);
     const tagNames = Array.isArray(book.tags)
       ? book.tags.map((tag) => text(typeof tag === 'string' ? tag : tag?.name)).filter(Boolean)
       : [];
-    const complete = book.status === 'completed';
+    const complete = book.status === 'completed' || book.is_finished === true;
     const subtitle = [category, wordLabel(book.word_count), complete ? '已完结' : '连载中']
       .filter(Boolean).join(' · ');
     const cover = coverUrl(input, book);
@@ -249,6 +249,15 @@ export default function createPlugin(host) {
     }
     return parts.length ? '?' + parts.join('&') : '';
   }
+
+  const SORT_BY = {
+    latest: 'last_chapter_at', hot: 'hot', popular: 'view_count',
+    favorites: 'favorite_count', words: 'word_count', newest: 'created_at',
+  };
+  const sortParams = (input) => ({
+    sort_by: SORT_BY[firstFilter(input, 'sort')] || 'last_chapter_at',
+    sort_order: 'desc',
+  });
 
   const firstFilter = (input, key) => {
     const value = input?.filter?.[key];
@@ -315,7 +324,8 @@ export default function createPlugin(host) {
     async profile(input) {
       const session = await loadSession(input);
       if (!session?.access && !session?.refresh) return {loggedIn: false};
-      const me = await api(input, '/users/me', {auth: true}).catch(() => null);
+      const raw = await api(input, '/users/me', {auth: true}).catch(() => null);
+      const me = raw?.user || raw;
       if (!me) return {loggedIn: false};
       return {
         loggedIn: true,
@@ -347,7 +357,10 @@ export default function createPlugin(host) {
           },
           sort: {
             title: '排序', default: 'latest',
-            options: {latest: '最近更新', popular: '最多阅读'},
+            options: {
+              latest: '最近更新', hot: '综合热门', popular: '最多阅读',
+              favorites: '最多收藏', words: '字数最多', newest: '最新上架',
+            },
           },
         },
       };
@@ -356,7 +369,8 @@ export default function createPlugin(host) {
     async latest(input) {
       const pageNumber = page(input?.page);
       const data = await api(input, '/books' + queryString({
-        page: pageNumber, page_size: PAGE_SIZE, sort: 'latest',
+        page: pageNumber, page_size: PAGE_SIZE,
+        sort_by: 'last_chapter_at', sort_order: 'desc',
       }));
       return bookPage(input, data, pageNumber);
     },
@@ -369,7 +383,7 @@ export default function createPlugin(host) {
       const data = await api(input, '/books' + queryString({
         page: pageNumber,
         page_size: PAGE_SIZE,
-        sort: firstFilter(input, 'sort') || 'latest',
+        ...sortParams(input),
         keyword: tag && query === tag ? '' : query,
         category_id: firstFilter(input, 'category'),
         tag,
@@ -397,7 +411,7 @@ export default function createPlugin(host) {
         .map((row) => ({
           id: String(row.chapter_no),
           title: text(row.display_title || row.title, 200) || `第${row.chapter_number ?? ''}章`,
-          vip: row.is_free === false && row.is_unlocked !== true,
+          vip: Number(row.unlock_price) > 0 && row.is_unlocked !== true,
           ...(row.published_at ? {airDate: String(row.published_at)} : {}),
         }));
       const start = (pageNumber - 1) * CHAPTER_PAGE;
@@ -427,13 +441,19 @@ export default function createPlugin(host) {
         }
       };
       let data;
+      let ticket = await readerTicket(input);
       try {
-        data = await fetchChapter(await readerTicket(input));
+        data = await fetchChapter(ticket);
       } catch (error) {
         if (!/READER_TICKET|阅读票据|浏览器正常访问/.test(String(error?.message || ''))) throw error;
         ticketMemo = null;
         try { await host.storage?.remove(TICKET_KEY); } catch { /* ignore */ }
-        data = await fetchChapter(await readerTicket(input));
+        ticket = await readerTicket(input);
+        data = await fetchChapter(ticket);
+      }
+      if (data && !text(data.content) && data.content_encoded && data.content_nonce) {
+        data = {...data, content: decodeShieldContent(
+          String(data.content_encoded), String(data.content_nonce), ticket)};
       }
       if (data?.can_read === false || !text(data?.content)) {
         throw host.error('AUTH_REQUIRED',
@@ -477,7 +497,7 @@ export default function createPlugin(host) {
         }
         return row;
       }).filter((book) => book?.id && book?.title);
-      const totalPages = Number(data?.total_pages) || 0;
+      const totalPages = Number(data?.pagination?.total_pages ?? data?.total_pages) || 0;
       return {
         items: books.map((book) => toItem(input, book)),
         nextPage: totalPages && pageNumber < totalPages ? pageNumber + 1
@@ -497,6 +517,61 @@ export default function createPlugin(host) {
       throw host.error('ACCESS_DENIED', '插件里暂时移不出书架，请在爱丽丝书屋网站上移除');
     },
   };
+
+  // Some responses ship RC4-encoded content instead of plain HTML:
+  // base64 ciphertext, key "nb-rs-v1:{nonce}:{readerTicket}".
+  function decodeShieldContent(encoded, nonce, ticket) {
+    const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+    const clean = encoded.replace(/\s+/g, '');
+    const bytes = [];
+    let buffer = 0;
+    let bits = 0;
+    for (const char of clean) {
+      if (char === '=') break;
+      const value = alphabet.indexOf(char);
+      if (value < 0) continue;
+      buffer = (buffer << 6) | value;
+      bits += 6;
+      if (bits >= 8) {
+        bits -= 8;
+        bytes.push((buffer >> bits) & 0xff);
+      }
+    }
+    const key = `nb-rs-v1:${nonce}:${ticket}`;
+    const box = Array.from({length: 256}, (_, i) => i);
+    let j = 0;
+    for (let i = 0; i < 256; i++) {
+      j = (j + box[i] + key.charCodeAt(i % key.length)) & 0xff;
+      [box[i], box[j]] = [box[j], box[i]];
+    }
+    let a = 0;
+    j = 0;
+    const plain = bytes.map((byte) => {
+      a = (a + 1) & 0xff;
+      j = (j + box[a]) & 0xff;
+      [box[a], box[j]] = [box[j], box[a]];
+      return byte ^ box[(box[a] + box[j]) & 0xff];
+    });
+    let result = '';
+    for (let i = 0; i < plain.length;) {
+      const lead = plain[i++];
+      if (lead < 0x80) {
+        result += String.fromCharCode(lead);
+      } else if ((lead & 0xe0) === 0xc0 && i < plain.length) {
+        result += String.fromCharCode(((lead & 0x1f) << 6) | (plain[i++] & 0x3f));
+      } else if ((lead & 0xf0) === 0xe0 && i + 1 < plain.length) {
+        result += String.fromCharCode(
+          ((lead & 0x0f) << 12) | ((plain[i++] & 0x3f) << 6) | (plain[i++] & 0x3f));
+      } else if ((lead & 0xf8) === 0xf0 && i + 2 < plain.length) {
+        const code = ((lead & 0x07) << 18) | ((plain[i++] & 0x3f) << 12)
+          | ((plain[i++] & 0x3f) << 6) | (plain[i++] & 0x3f);
+        result += String.fromCodePoint(code);
+      } else {
+        result += '\uFFFD';
+      }
+    }
+    return result;
+  }
 
   function htmlBlocks(input, html) {
     const blocks = [];
