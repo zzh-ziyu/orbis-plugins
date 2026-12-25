@@ -31,6 +31,11 @@ export default function createPlugin(host) {
   const TICKET_KEY = 'alicesw.readerTicket';
 
   function base(input) {
+    // Custom domain wins over the preset radio. Accept "alicesw7.homes",
+    // "www.alicesw7.homes" or a full URL; keep only the hostname.
+    const custom = String(input?.settings?.customSite || '').trim()
+      .replace(/^https?:\/\//i, '').split(/[/?#]/)[0].replace(/:\d+$/, '').toLowerCase();
+    if (/^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(custom)) return 'https://' + custom;
     const raw = String(input?.settings?.site || input?.activeOrigin || '').replace(/\/+$/, '');
     if (Object.hasOwn(SITES, raw)) return raw;
     const bare = raw.replace('https://www.', 'https://');
@@ -272,6 +277,11 @@ export default function createPlugin(host) {
             key: 'site', title: '站点地址', type: 'radio', role: 'mirror',
             description: '默认永久地址 alicesw.com；打不开时换镜像域名，书架和阅读记录是同一账号。',
             options: SITES, defaultValue: 'https://www.alicesw.com',
+          },
+          {
+            key: 'customSite', title: '自定义域名', type: 'text',
+            description: '可选，填了优先于上面的站点地址。例如 alicesw7.homes 或 www.alicesw9.homes，不用带 https://。Orbis 沙箱只放行插件声明过的域名：已声明 alicesw.com、alicesw.homes 及 alicesw1~20.homes（含 www），换了全新域名需要更新插件。',
+            placeholder: 'alicesw7.homes',
           },
           {
             key: 'discover', title: '发现页', type: 'radio',
@@ -662,6 +672,7 @@ export default function createPlugin(host) {
         const src = decode(match[1]);
         const url = src.startsWith('/') ? base(input) + src : src;
         if (/^https:\/\/(www\.)?alicesw\d*\.(homes|com)\//.test(url)
+          || url.startsWith(base(input) + '/')
           || url.startsWith('https://img.321cdn.com/')) {
           blocks.push({type: 'image', resource: {url}});
         }
