@@ -75,6 +75,15 @@ function mockHost() {
       if (url.includes('/books/51291')) {
         return json({...book, author_name: '作者甲', last_chapter_title: '第1章'});
       }
+      if (url.includes('/operations/blocks?placement=ranking')) {
+        return json([
+          {id: 25, source: 'hot', book_status: 'published', title: '连载榜'},
+          {id: 18, source: 'hot', book_status: '', title: '热度榜'},
+        ]);
+      }
+      if (url.includes('/operations/blocks/18/books')) {
+        return json({total: 1, page: 1, page_size: 24, total_pages: 1, period: 'week', books: [book]});
+      }
       if (url.includes('/books?')) {
         return json({total: 1, page: 1, page_size: 24, total_pages: 1, books: [book]});
       }
@@ -132,7 +141,8 @@ test('alicesw: browse/search/detail/chapters/read with SDK validation', async ()
   const read = await plugin.read({itemId: '51291', chapterId: '45378160'});
   validateResult('read', read, manifest, {itemId: '51291', chapterId: '45378160'});
   assert.deepEqual(read.blocks.map((block) => block.text), ['第一段&测试', '第二段']);
-  assert.ok(host.calls.some((call) => call.url.includes('sort_by=last_chapter_at')));
+  assert.ok(host.calls.some((call) => call.url.includes('/operations/blocks/18/books')
+    && call.url.includes('period=week')));
 
   const encoded = await plugin.read({itemId: '51291', chapterId: '45378161'});
   validateResult('read', encoded, manifest, {itemId: '51291', chapterId: '45378161'});
