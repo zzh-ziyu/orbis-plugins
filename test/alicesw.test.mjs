@@ -39,6 +39,26 @@ function mockHost() {
         assert.equal(headers['X-Reader-Client'], 'web-reader-1');
         return json({token: 'reader-token', expires_in: 1200});
       }
+      if (url.includes('/chapters/45378161')) {
+        // RC4-encoded content variant: key nb-rs-v1:{nonce}:{ticket}
+        const key = 'nb-rs-v1:nonce123:reader-token';
+        const plain = Buffer.from('<p>加密段落</p>', 'utf8');
+        const box = Array.from({length: 256}, (_, i) => i);
+        let j = 0;
+        for (let i = 0; i < 256; i++) {
+          j = (j + box[i] + key.charCodeAt(i % key.length)) & 0xff;
+          [box[i], box[j]] = [box[j], box[i]];
+        }
+        let a = 0; j = 0;
+        const cipher = plain.map((byte) => {
+          a = (a + 1) & 0xff; j = (j + box[a]) & 0xff;
+          [box[a], box[j]] = [box[j], box[a]];
+          return byte ^ box[(box[a] + box[j]) & 0xff];
+        });
+        return json({can_read: true, content: '',
+          content_encoded: Buffer.from(cipher).toString('base64'),
+          content_nonce: 'nonce123'});
+      }
       if (url.includes('/chapters/45378160')) {
         if (headers['X-Reader-Token'] !== 'reader-token') {
           return {status: 403, headers: {}, body: JSON.stringify({
@@ -64,12 +84,12 @@ function mockHost() {
           : {status: 401, headers: {}, body: '{}'};
       }
       if (url.includes('/bookshelf?')) {
-        return json({total: 1, total_pages: 1, items: [{
+        return json({items: [{
           id: 9, book_id: book.id, book_no: book.book_no, book_title: book.title,
           book_author: '作者甲', book_cover_url: book.cover_url,
           book_status: book.status, chapter_count: 3, word_count: book.word_count,
           last_chapter_at: book.last_chapter_at, group_id: null,
-        }]});
+        }], pagination: {current_page: 1, per_page: 24, total_count: 1, total_pages: 1}});
       }
       return {status: 404, headers: {}, body: '{}'};
     },
@@ -95,10 +115,11 @@ test('alicesw: browse/search/detail/chapters/read with SDK validation', async ()
   assert.equal(filters.items.status.options.published, '连载中');
 
   const search = await plugin.search({
-    query: '测试', page: 1, filter: {category: ['20'], status: ['published']}});
+    query: '测试', page: 1, filter: {category: ['20'], status: ['published'], sort: ['popular']}});
   validateResult('search', search, manifest, {query: '测试', page: 1});
   assert.ok(host.calls.some((call) => call.url.includes('keyword=%E6%B5%8B%E8%AF%95')
-    && call.url.includes('category_id=20') && call.url.includes('status=published')));
+    && call.url.includes('category_id=20') && call.url.includes('status=published')
+    && call.url.includes('sort_by=view_count')));
 
   const detail = await plugin.detail({itemId: '51291'});
   validateResult('detail', detail, manifest, {itemId: '51291'});
@@ -111,6 +132,11 @@ test('alicesw: browse/search/detail/chapters/read with SDK validation', async ()
   const read = await plugin.read({itemId: '51291', chapterId: '45378160'});
   validateResult('read', read, manifest, {itemId: '51291', chapterId: '45378160'});
   assert.deepEqual(read.blocks.map((block) => block.text), ['第一段&测试', '第二段']);
+  assert.ok(host.calls.some((call) => call.url.includes('sort_by=last_chapter_at')));
+
+  const encoded = await plugin.read({itemId: '51291', chapterId: '45378161'});
+  validateResult('read', encoded, manifest, {itemId: '51291', chapterId: '45378161'});
+  assert.deepEqual(encoded.blocks.map((block) => block.text), ['加密段落']);
 });
 
 test('alicesw: token login, profile and bookshelf', async () => {
