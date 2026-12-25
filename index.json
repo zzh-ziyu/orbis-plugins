@@ -25,7 +25,7 @@
         }
       },
       "download": {
-        "url": "https://cdn.jsdelivr.net/gh/zzh-ziyu/orbis-plugins@main/dist/cn.zhang.orbis.novel-library.zip",
+        "url": "https://gh-proxy.org/https://raw.githubusercontent.com/zzh-ziyu/orbis-plugins/main/dist/cn.zhang.orbis.novel-library.zip",
         "sha256": "fbd41ed084046b3e8fa73dd4772db1aaec8dcaeb0dcce27967ee81a50fa80dee",
         "size": 14571
       },
@@ -56,12 +56,12 @@
         }
       },
       "download": {
-        "url": "https://cdn.jsdelivr.net/gh/zzh-ziyu/orbis-plugins@main/dist/cn.zhang.orbis.onedrive.zip",
+        "url": "https://gh-proxy.org/https://raw.githubusercontent.com/zzh-ziyu/orbis-plugins/main/dist/cn.zhang.orbis.onedrive.zip",
         "sha256": "2fed74424631cfb696a468fed9e330ca7189f507d70bf25aa77588d5c244943b",
         "size": 17676
       },
       "updatedAt": "2026-12-25T13:57:18Z"
     }
   ],
-  "updatedAt": "2026-12-25T14:10:37Z"
+  "updatedAt": "2026-12-25T14:15:02Z"
 }
