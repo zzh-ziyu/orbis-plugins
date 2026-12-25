@@ -1,0 +1,127 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import createPlugin from '../plugins/alicesw/index.js';
+import {
+  validateManifest, validateMethods, validateResult,
+} from '../../orbis-connector-starter/sdk/validate.mjs';
+
+const manifest = JSON.parse(await readFile(
+  new URL('../plugins/alicesw/manifest.json', import.meta.url), 'utf8'));
+
+const book = {
+  id: 51291, book_no: 848932, title: '测试书', synopsis: '简介',
+  cover_url: '/api/v1/media/06acddd78b9a1d1f5ee1454e',
+  category: {id: 20, name: '都市'}, tags: [{name: '剧情'}],
+  status: 'published', original_author: '作者甲', chapter_count: 3,
+  word_count: 12054, last_chapter_at: '2026-12-25T22:22:06+08:00',
+};
+
+function mockHost() {
+  const store = new Map();
+  const calls = [];
+  return {
+    calls,
+    error: (code, message) => Object.assign(new Error(message), {code}),
+    storage: {
+      get: async (key) => store.get(key) ?? null,
+      set: async (key, value) => { store.set(key, value); },
+      remove: async (key) => { store.delete(key); },
+    },
+    request: async ({url, method = 'GET', headers = {}, body}) => {
+      calls.push({url, method, headers, body});
+      const json = (data) => ({
+        status: 200, headers: {}, body: JSON.stringify({code: 200, data}),
+      });
+      if (url.includes('/reader/ticket')) {
+        const payload = JSON.parse(body);
+        assert.match(payload.sig, /^[0-9a-f]{16}$/);
+        assert.equal(headers['X-Reader-Client'], 'web-reader-1');
+        return json({token: 'reader-token', expires_in: 1200});
+      }
+      if (url.includes('/chapters/45378160')) {
+        if (headers['X-Reader-Token'] !== 'reader-token') {
+          return {status: 403, headers: {}, body: JSON.stringify({
+            code: 'READER_TICKET_REQUIRED', error: '请通过浏览器正常访问阅读页面'})};
+        }
+        return json({can_read: true, content: '<p>第一段&amp;测试</p><p>第二段</p>'});
+      }
+      if (url.endsWith('/categories')) return json([{id: 20, name: '都市'}]);
+      if (url.endsWith('/tags')) return json([{id: 1, name: '剧情'}]);
+      if (url.includes('/books/51291/chapters')) {
+        return json([{chapter_no: 45378160, chapter_number: 1,
+          display_title: '第1章', is_free: true, published_at: '2026-12-25'}]);
+      }
+      if (url.includes('/books/51291')) {
+        return json({...book, author_name: '作者甲', last_chapter_title: '第1章'});
+      }
+      if (url.includes('/books?')) {
+        return json({total: 1, page: 1, page_size: 24, total_pages: 1, books: [book]});
+      }
+      if (url.includes('/users/me')) {
+        return headers.Authorization === 'Bearer good-token'
+          ? json({username: 'zzh', nickname: '主人'})
+          : {status: 401, headers: {}, body: '{}'};
+      }
+      if (url.includes('/bookshelf?')) {
+        return json({total: 1, total_pages: 1, items: [{id: 9, book}]});
+      }
+      return {status: 404, headers: {}, body: '{}'};
+    },
+  };
+}
+
+test('alicesw: browse/search/detail/chapters/read with SDK validation', async () => {
+  validateManifest(manifest);
+  const host = mockHost();
+  const plugin = createPlugin(host);
+  validateMethods(plugin, manifest);
+
+  const latest = await plugin.latest({page: 1});
+  validateResult('latest', latest, manifest, {page: 1});
+  assert.equal(latest.items[0].id, '51291');
+  assert.equal(latest.items[0].cover.url,
+    'https://img.321cdn.com/api/v1/media/t/256/06acddd78b9a1d1f5ee1454e');
+  assert.equal(latest.nextPage, null);
+
+  const filters = await plugin.filters({});
+  validateResult('filters', filters, manifest);
+  assert.equal(filters.items.category.options['20'], '都市');
+  assert.equal(filters.items.status.options.published, '连载中');
+
+  const search = await plugin.search({
+    query: '测试', page: 1, filter: {category: ['20'], status: ['published']}});
+  validateResult('search', search, manifest, {query: '测试', page: 1});
+  assert.ok(host.calls.some((call) => call.url.includes('keyword=%E6%B5%8B%E8%AF%95')
+    && call.url.includes('category_id=20') && call.url.includes('status=published')));
+
+  const detail = await plugin.detail({itemId: '51291'});
+  validateResult('detail', detail, manifest, {itemId: '51291'});
+  assert.equal(detail.latestChapter, '第1章');
+
+  const chapters = await plugin.chapters({itemId: '51291', page: 1});
+  validateResult('chapters', chapters, manifest, {itemId: '51291', page: 1});
+  assert.equal(chapters.items[0].id, '45378160');
+
+  const read = await plugin.read({itemId: '51291', chapterId: '45378160'});
+  validateResult('read', read, manifest, {itemId: '51291', chapterId: '45378160'});
+  assert.deepEqual(read.blocks.map((block) => block.text), ['第一段&测试', '第二段']);
+});
+
+test('alicesw: token login, profile and bookshelf', async () => {
+  const host = mockHost();
+  const plugin = createPlugin(host);
+  await assert.rejects(() => plugin.library({page: 1}),
+    (error) => error.code === 'AUTH_REQUIRED');
+  const login = await plugin.login({accessToken: 'good-token'});
+  assert.equal(login.loggedIn, true);
+  const profile = await plugin.profile({});
+  validateResult('profile', profile, manifest);
+  assert.equal(profile.nickname, '主人');
+  const library = await plugin.library({page: 1});
+  validateResult('library', library, manifest, {page: 1});
+  assert.equal(library.items[0].title, '测试书');
+  const loginUi = await plugin.loginUi({});
+  validateResult('loginUi', loginUi, manifest);
+  assert.equal(loginUi.fields[0].key, 'accessToken');
+});
