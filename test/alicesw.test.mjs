@@ -59,6 +59,10 @@ function mockHost() {
           content_encoded: Buffer.from(cipher).toString('base64'),
           content_nonce: 'nonce123'});
       }
+      if (url.includes('/chapters/45378162')) {
+        const sentence = '他站在窗前看着远处的灯火一点点亮起来心里想着白天发生的事情怎么也睡不着。';
+        return json({can_read: true, content: `<p>${sentence.repeat(12)}</p>`});
+      }
       if (url.includes('/chapters/45378160')) {
         if (headers['X-Reader-Token'] !== 'reader-token') {
           return {status: 403, headers: {}, body: JSON.stringify({
@@ -143,6 +147,14 @@ test('alicesw: browse/search/detail/chapters/read with SDK validation', async ()
   assert.deepEqual(read.blocks.map((block) => block.text), ['第一段&测试', '第二段']);
   assert.ok(host.calls.some((call) => call.url.includes('/operations/blocks/18/books')
     && call.url.includes('period=week')));
+
+  const split = await plugin.read({itemId: '51291', chapterId: '45378162'});
+  validateResult('read', split, manifest, {itemId: '51291', chapterId: '45378162'});
+  assert.ok(split.blocks.length >= 3, `expected split paragraphs, got ${split.blocks.length}`);
+  assert.ok(split.blocks.every((block) => block.text.length <= 220));
+  const unsplit = await plugin.read({itemId: '51291', chapterId: '45378162',
+    settings: {splitParagraphs: 'off'}});
+  assert.equal(unsplit.blocks.length, 1);
 
   const encoded = await plugin.read({itemId: '51291', chapterId: '45378161'});
   validateResult('read', encoded, manifest, {itemId: '51291', chapterId: '45378161'});
