@@ -93,3 +93,49 @@ test('onedrive plugin: missing credentials is AUTH_REQUIRED', async () => {
   await assert.rejects(plugin.latest({ settings: {}, page: 1 }),
     (error) => error.code === 'AUTH_REQUIRED');
 });
+
+test('onedrive plugin: in-plugin device-code login stores refresh token', async () => {
+  const storage = new Map();
+  let polls = 0;
+  const host = {
+    error: (code, message) => Object.assign(new Error(message), { code }),
+    crypto: { sha256: async (text) => createHash('sha256').update(text).digest('hex') },
+    storage: {
+      get: async (key) => storage.get(key) ?? null,
+      set: async (key, value) => { storage.set(key, value); },
+    },
+    request: async ({ url, body }) => {
+      if (url.includes('/devicecode')) {
+        return { status: 200, headers: {}, body: JSON.stringify({
+          device_code: 'device-1', user_code: 'ABCD-1234',
+          verification_uri: 'https://microsoft.com/devicelogin',
+          verification_uri_complete: 'https://microsoft.com/devicelogin?otc=ABCD-1234',
+          expires_in: 900, interval: 5 }) };
+      }
+      if (url.includes('login.microsoftonline.com')) {
+        assert.match(body, /grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code/);
+        polls += 1;
+        if (polls === 1) {
+          return { status: 400, headers: {}, body: JSON.stringify({ error: 'authorization_pending' }) };
+        }
+        return { status: 200, headers: {}, body: JSON.stringify({
+          access_token: 'access-9', refresh_token: 'refresh-9', expires_in: 3600 }) };
+      }
+      if (url.includes('/children')) {
+        return { status: 200, headers: {}, body: JSON.stringify({ value: [folder, txt] }) };
+      }
+      return { status: 404, headers: {}, body: '{}' };
+    },
+  };
+  const plugin = createPlugin(host);
+  const loginInput = { settings: { clientId: 'client-1', rootPath: 'Archive/04_阅读' } };
+  const start = await plugin.qrLoginStart(loginInput);
+  assert.match(start.message, /ABCD-1234/);
+  const pending = await plugin.qrLoginPoll({ ...loginInput, qrId: start.qrId, context: start.context });
+  assert.equal(pending.status, 'pending');
+  const confirmed = await plugin.qrLoginPoll({ ...loginInput, qrId: start.qrId, context: pending.context });
+  assert.equal(confirmed.status, 'confirmed');
+  // no refresh token in settings: stored session from device login is used
+  const latest = await plugin.latest({ ...loginInput, page: 1 });
+  assert.equal(latest.items.length, 2);
+});
