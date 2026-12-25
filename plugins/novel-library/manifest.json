@@ -2,7 +2,7 @@
   "apiVersion": "0.1",
   "author": "Zhang",
   "baseUrl": "https://api.github.com",
-  "description": "直连 GitHub 私有小说库仓库（catalog.json + 整本 TXT），无需自建服务器。",
+  "description": "直连 GitHub 私有小说库仓库（catalog.json + 整本 TXT），插件内网页登录 GitHub 或填只读令牌，无需自建服务器。",
   "entry": "index.js",
   "features": [
     "browse",
@@ -25,5 +25,5 @@
       ]
     }
   },
-  "version": "0.2.1"
+  "version": "0.3.0"
 }
