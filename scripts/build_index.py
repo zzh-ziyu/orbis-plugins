@@ -13,11 +13,11 @@ import binascii
 import struct
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-# Download URLs go through the jsDelivr mirror so installs also work where
-# raw.githubusercontent.com resolves via VPN fake-ip and Orbis blocks it.
-# After pushing an update, purge the branch cache:
-#   https://purge.jsdelivr.net/gh/zzh-ziyu/orbis-plugins@main/index.json (and each dist zip)
-BASE_URL = "https://cdn.jsdelivr.net/gh/zzh-ziyu/orbis-plugins@main/"
+# Download URLs go through a mainland-China reachable GitHub proxy mirror so
+# subscription and installs work without VPN (raw.githubusercontent.com and
+# jsDelivr are unreliable there, and VPN fake-ip trips Orbis's LAN check).
+# Orbis verifies each zip against the sha256 in index.json.
+BASE_URL = "https://gh-proxy.org/https://raw.githubusercontent.com/zzh-ziyu/orbis-plugins/main/"
 INDEX_NAME = "Zhang 的 Orbis 插件"
 INDEX_DESCRIPTION = "个人 Orbis 连接器订阅目录。插件只提供连接逻辑，不含书籍与令牌；私有书库仍保持私有。"
 
