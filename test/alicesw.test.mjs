@@ -64,7 +64,12 @@ function mockHost() {
           : {status: 401, headers: {}, body: '{}'};
       }
       if (url.includes('/bookshelf?')) {
-        return json({total: 1, total_pages: 1, items: [{id: 9, book}]});
+        return json({total: 1, total_pages: 1, items: [{
+          id: 9, book_id: book.id, book_no: book.book_no, book_title: book.title,
+          book_author: '作者甲', book_cover_url: book.cover_url,
+          book_status: book.status, chapter_count: 3, word_count: book.word_count,
+          last_chapter_at: book.last_chapter_at, group_id: null,
+        }]});
       }
       return {status: 404, headers: {}, body: '{}'};
     },
@@ -121,6 +126,8 @@ test('alicesw: token login, profile and bookshelf', async () => {
   const library = await plugin.library({page: 1});
   validateResult('library', library, manifest, {page: 1});
   assert.equal(library.items[0].title, '测试书');
+  assert.equal(library.items[0].id, '51291'); // book_id, not shelf entry id 9
+  assert.ok(library.items[0].cover.url.includes('img.321cdn.com'));
   const loginUi = await plugin.loginUi({});
   validateResult('loginUi', loginUi, manifest);
   assert.equal(loginUi.fields[0].key, 'accessToken');
