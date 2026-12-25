@@ -26,10 +26,10 @@
       },
       "download": {
         "url": "https://raw.githubusercontent.com/zzh-ziyu/orbis-plugins/main/dist/cn.zhang.orbis.novel-library.zip",
-        "sha256": "6bcbcc3414ed3afe160177ca2672aa2cbd35fd30248e4b0d4b731bf39261f971",
-        "size": 4979
+        "sha256": "145b96c5806aa6efabc18ac3c692b3c0c1536749519fe5853a49576c111dccfe",
+        "size": 13524
       },
-      "updatedAt": "2026-12-25T13:54:50Z"
+      "updatedAt": "2026-12-25T13:57:18Z"
     },
     {
       "id": "cn.zhang.orbis.onedrive",
@@ -57,11 +57,11 @@
       },
       "download": {
         "url": "https://raw.githubusercontent.com/zzh-ziyu/orbis-plugins/main/dist/cn.zhang.orbis.onedrive.zip",
-        "sha256": "181354d45354d13201383e406f327b76d213030471c9d36cd8512344be5ee8c9",
-        "size": 5942
+        "sha256": "2fed74424631cfb696a468fed9e330ca7189f507d70bf25aa77588d5c244943b",
+        "size": 17676
       },
-      "updatedAt": "2026-12-25T13:54:50Z"
+      "updatedAt": "2026-12-25T13:57:18Z"
     }
   ],
-  "updatedAt": "2026-12-25T13:54:50Z"
+  "updatedAt": "2026-12-25T13:57:18Z"
 }
