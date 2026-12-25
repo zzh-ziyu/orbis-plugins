@@ -29,6 +29,7 @@ https://raw.githubusercontent.com/zzh-ziyu/orbis-plugins/main/index.json
 | 插件 | 说明 |
 | --- | --- |
 | 我的小说库 | 直连 GitHub 私有小说库仓库：`catalog.json` 驱动搜索/详情/版本列表，整本 TXT 交 Orbis 原生阅读器。插件内网页登录 GitHub，或填只读令牌。无需自建服务器。 |
+| 爱丽丝书屋 | 全站浏览、搜索、分类/标签/状态筛选、章节阅读（阅读票据自动获取）；填入站点 access_token 后可看书架、读登录后章节，站点地址可切镜像域名。 |
 | OneDrive 书库 | 浏览个人 OneDrive 目录（文件夹与 txt/epub 为条目，子文件夹在详情与相关里），整本阅读 txt/epub。cbz/pdf 等其他文件会在文件夹详情里列出，但暂不能在 Orbis 里读。 |
 
 ### 我的小说库配置
@@ -39,6 +40,10 @@ https://raw.githubusercontent.com/zzh-ziyu/orbis-plugins/main/index.json
 - **只读令牌（权限最小）**：在 https://github.com/settings/personal-access-tokens/new 新建细粒度令牌——Repository access 选 Only select repositories 并只选你的私有书库仓库，Permissions 里 Contents 设为 Read-only，填进插件设置「GitHub 只读令牌」。令牌不要写进任何仓库、不要发到聊天，不要用高权限经典令牌。填了令牌就优先用令牌，不再依赖网页会话。
 
 本仓库是公开的，但只含插件代码和订阅索引：没有书、没有令牌、没有私有仓库名。私有书库仓库保持私有。
+
+### 爱丽丝书屋配置
+
+不填任何东西就能浏览、搜索和读免费章节。书架和登录后章节需要账号令牌：站点登录带图片验证码、令牌存在浏览器 localStorage 里，插件接管不了登录表单，所以要手动复制一次——浏览器登录爱丽丝书屋后打开开发者工具，在 localStorage 里复制 `access_token`（建议连 `refresh_token` 一起，过期后插件会自动续期），填进插件设置或登录表单。令牌只填插件，不要提交仓库、不要发聊天。主站打不开时在设置里把站点地址换成 alicesw5/8/3 镜像域名。
 
 ### OneDrive 书库配置
 
