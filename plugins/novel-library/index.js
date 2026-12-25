@@ -1,7 +1,9 @@
 // Orbis connector that reads a private GitHub novel-library repository directly.
 // No server needed: catalog.json drives search/detail/editions, and read()
 // exchanges the file path for GitHub's temporary signed download_url.
-// Use a fine-grained PAT limited to this one repository, Contents: Read-only.
+// Login options: sign in to GitHub inside the plugin (WebView cookie session),
+// or fill a fine-grained PAT limited to this one repository, Contents: Read-only.
+// The PAT is the narrower credential; the web session is the simpler login.
 export default function createPlugin(host) {
   const API = 'https://api.github.com';
   const PAGE_SIZE = 30;
@@ -14,7 +16,6 @@ export default function createPlugin(host) {
     const branch = String(input.settings?.branch || 'main').trim();
     if (!/^[A-Za-z0-9_.\/-]+$/.test(branch)) throw host.error('BAD_INPUT', '分支名无效');
     const token = String(input.settings?.githubToken || '').trim();
-    if (!token) throw host.error('AUTH_REQUIRED', '请在插件设置里填写 GitHub 只读令牌');
     return { repo, branch, token };
   }
 
@@ -35,6 +36,27 @@ export default function createPlugin(host) {
     if (response.status === 403) throw host.error('ACCESS_DENIED', 'GitHub 拒绝访问：检查令牌是否只读授权了这个仓库，或稍后再试');
     if (response.status === 404) throw host.error('NOT_FOUND', '仓库或文件不存在，或令牌看不到这个私有仓库');
     if (response.status === 429) throw host.error('RATE_LIMITED', 'GitHub 接口限流，请稍后再试');
+    if (response.status < 200 || response.status >= 300) {
+      throw host.error('HTTP_ERROR', 'GitHub 暂不可用（HTTP ' + response.status + '）');
+    }
+    return response.body;
+  }
+
+  // Without a token, rely on the GitHub web session captured by loginUi();
+  // the host attaches same-origin cookies to github.com requests and downloads.
+  async function githubWebRaw(input, path) {
+    const { repo, branch } = config(input);
+    const response = await host.request({
+      url: `https://github.com/${repo}/raw/${branch}/${encodePath(path)}`,
+      method: 'GET',
+      headers: { Accept: 'text/plain' },
+    });
+    if (response.status === 404 || response.status === 401 || response.status === 403 ||
+        /^\s*</.test(response.body)) {
+      throw host.error('AUTH_REQUIRED',
+        '还没有登录 GitHub：请在插件里点登录完成网页登录，或在设置里填写只读令牌');
+    }
+    if (response.status === 429) throw host.error('RATE_LIMITED', 'GitHub 限流，请稍后再试');
     if (response.status < 200 || response.status >= 300) {
       throw host.error('HTTP_ERROR', 'GitHub 暂不可用（HTTP ' + response.status + '）');
     }
@@ -92,9 +114,12 @@ export default function createPlugin(host) {
       if (cached) return JSON.parse(cached);
     } catch { /* cache is optional (Orbis v0.1.2+) */ }
 
-    const body = await github(input,
-      `/repos/${repo}/contents/catalog.json?ref=${encodeURIComponent(branch)}`,
-      'application/vnd.github.raw+json');
+    const { token } = config(input);
+    const body = token
+      ? await github(input,
+          `/repos/${repo}/contents/catalog.json?ref=${encodeURIComponent(branch)}`,
+          'application/vnd.github.raw+json')
+      : await githubWebRaw(input, 'catalog.json');
     let raw;
     try { raw = JSON.parse(body); }
     catch { throw host.error('PARSE_ERROR', 'catalog.json 不是有效 JSON'); }
@@ -167,12 +192,34 @@ export default function createPlugin(host) {
   return {
     async settings() {
       return { items: [
-        { key: 'githubToken', title: 'GitHub 只读令牌', type: 'secret', secret: true,
-          description: '细粒度令牌，只授权你的私有书库仓库，Contents 只读。不要用高权限经典令牌。' },
+        { key: 'githubToken', title: 'GitHub 只读令牌（可选）', type: 'secret', secret: true,
+          description: '留空则用插件内网页登录的 GitHub 会话。填令牌时请用细粒度令牌，只授权私有书库仓库、Contents 只读，不要用高权限经典令牌。' },
         { key: 'repo', title: '私有书库仓库', type: 'text',
           description: 'owner/repo 格式，例如 your-name/novel-library。' },
         { key: 'branch', title: '分支', type: 'text', defaultValue: 'main' },
       ] };
+    },
+
+    async loginUi() {
+      return {
+        webLoginUrl: 'https://github.com/login',
+        captureWebCookies: true,
+        requiredCookies: ['user_session', '__Host-user_session_same_site'],
+        requireAnyCookie: true,
+        cookieProbeUrls: ['https://github.com/'],
+        tips: '在网页里登录 GitHub 后返回即可读取私有书库；也可以改用设置里的只读令牌。',
+      };
+    },
+
+    async profile(input) {
+      if (config(input).token) return { loggedIn: true, nickname: '只读令牌' };
+      const response = await host.request({
+        url: 'https://github.com/',
+        method: 'GET',
+        headers: { Accept: 'text/html' },
+      });
+      const match = response.body.match(/name="user-login" content="([^"]+)"/);
+      return match ? { loggedIn: true, nickname: match[1] } : { loggedIn: false };
     },
 
     async filters(input) {
@@ -217,10 +264,18 @@ export default function createPlugin(host) {
     },
 
     async read(input) {
-      const { repo, branch } = config(input);
+      const { repo, branch, token } = config(input);
       const book = await findBook(input, input.itemId);
       const edition = book.editions.find((row) => row.id === input.chapterId);
       if (!edition) throw host.error('NOT_FOUND', '这个版本不存在，请重新打开目录');
+      if (!token) {
+        return {
+          kind: 'ebook',
+          format: 'txt',
+          resource: { url: `https://github.com/${repo}/raw/${branch}/${encodePath(edition.path)}` },
+          filename: edition.filename,
+        };
+      }
       const body = await github(input,
         `/repos/${repo}/contents/${encodePath(edition.path)}?ref=${encodeURIComponent(branch)}`,
         'application/vnd.github+json');
