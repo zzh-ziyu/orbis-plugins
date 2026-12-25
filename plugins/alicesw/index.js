@@ -19,7 +19,8 @@
 /** @param {import('../../../orbis-connector-starter/sdk/fanfan.d.ts').Host} host */
 export default function createPlugin(host) {
   const SITES = {
-    'https://www.alicesw.homes': 'alicesw.homes（主站）',
+    'https://www.alicesw.com': 'alicesw.com（永久地址）',
+    'https://www.alicesw.homes': 'alicesw.homes',
     'https://www.alicesw5.homes': 'alicesw5.homes',
     'https://www.alicesw8.homes': 'alicesw8.homes',
     'https://www.alicesw3.homes': 'alicesw3.homes',
@@ -36,7 +37,7 @@ export default function createPlugin(host) {
     for (const site of Object.keys(SITES)) {
       if (site.replace('https://www.', 'https://') === bare) return site;
     }
-    return 'https://www.alicesw.homes';
+    return 'https://www.alicesw.com';
   }
 
   function page(value) {
@@ -260,8 +261,8 @@ export default function createPlugin(host) {
         items: [
           {
             key: 'site', title: '站点地址', type: 'radio', role: 'mirror',
-            description: '主站打不开时换镜像域名，书架和阅读记录是同一账号。',
-            options: SITES, defaultValue: 'https://www.alicesw.homes',
+            description: '默认永久地址 alicesw.com；打不开时换镜像域名，书架和阅读记录是同一账号。',
+            options: SITES, defaultValue: 'https://www.alicesw.com',
           },
           {
             key: 'accessToken', title: 'access_token', type: 'secret', secret: true,
@@ -498,7 +499,7 @@ export default function createPlugin(host) {
       if (match[1]) {
         const src = decode(match[1]);
         const url = src.startsWith('/') ? base(input) + src : src;
-        if (/^https:\/\/(www\.)?alicesw\d*\.homes\//.test(url)
+        if (/^https:\/\/(www\.)?alicesw\d*\.(homes|com)\//.test(url)
           || url.startsWith('https://img.321cdn.com/')) {
           blocks.push({type: 'image', resource: {url}});
         }
