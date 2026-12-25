@@ -1,8 +1,8 @@
 // Orbis connector for browsing a personal OneDrive and reading txt/epub files.
-// Auth: your own Microsoft Entra app (public client) + a refresh token obtained
-// once via device-code login (see scripts/onedrive_device_login.py in the
-// subscription repository). The plugin exchanges it for short-lived access
-// tokens and persists rotated refresh tokens in host.storage.
+// Auth: your own Microsoft Entra app (public client). Sign in inside the
+// plugin via device-code login (loginUi/qrLoginStart/qrLoginPoll); the
+// refresh token is persisted in host.storage and rotated automatically.
+// A refresh token pasted in settings still works as a fallback.
 // Browsing model: folders and txt/epub files are items; a folder's chapters
 // are its readable files, subfolders appear under "related" and in search.
 export default function createPlugin(host) {
@@ -15,8 +15,8 @@ export default function createPlugin(host) {
   function config(input = {}) {
     const clientId = String(input.settings?.clientId || '').trim();
     const refreshToken = String(input.settings?.refreshToken || '').trim();
-    if (!clientId || !refreshToken) {
-      throw host.error('AUTH_REQUIRED', '请在插件设置里填写 Entra 应用的 Client ID 和刷新令牌');
+    if (!clientId) {
+      throw host.error('AUTH_REQUIRED', '请先在插件设置里填写 Entra 应用的 Client ID');
     }
     return {
       clientId,
@@ -39,19 +39,38 @@ export default function createPlugin(host) {
       .join('&');
   }
 
-  async function accessToken(input, forceRefresh = false) {
-    const cfg = config(input);
-    const settingsHash = (await host.crypto.sha256(cfg.clientId + '\u0000' + cfg.refreshToken, 'hex')).slice(0, 16);
-    let stored = null;
+  async function loadSession() {
     try {
       const raw = await host.storage?.get('onedrive.session');
-      if (raw) stored = JSON.parse(raw);
-    } catch { stored = null; }
-    const sameSettings = stored?.settingsHash === settingsHash;
-    if (!forceRefresh && sameSettings && stored.accessToken && stored.expiresAt > Date.now() + 60_000) {
+      return raw ? JSON.parse(raw) : null;
+    } catch { return null; }
+  }
+
+  async function saveSession(session) {
+    try { await host.storage?.set('onedrive.session', JSON.stringify(session)); }
+    catch { /* storage is best-effort; token still works for this call */ }
+  }
+
+  async function settingsTokenHash(cfg) {
+    return (await host.crypto.sha256(cfg.clientId + '\u0000' + cfg.refreshToken, 'hex')).slice(0, 16);
+  }
+
+  async function accessToken(input, forceRefresh = false) {
+    const cfg = config(input);
+    const stored = await loadSession();
+    const sameClient = stored?.clientId === cfg.clientId;
+    const hash = await settingsTokenHash(cfg);
+    const settingsReplaced = Boolean(cfg.refreshToken) && stored?.settingsTokenHash !== hash;
+    if (!forceRefresh && sameClient && !settingsReplaced &&
+        stored.accessToken && stored.expiresAt > Date.now() + 60_000) {
       return stored.accessToken;
     }
-    const refreshToken = sameSettings && stored.refreshToken ? stored.refreshToken : cfg.refreshToken;
+    const refreshToken = settingsReplaced
+      ? cfg.refreshToken
+      : (sameClient && stored.refreshToken) || cfg.refreshToken;
+    if (!refreshToken) {
+      throw host.error('AUTH_REQUIRED', '还没有登录 OneDrive：请在插件里点登录，按提示输入设备代码授权');
+    }
     const response = await host.request({
       url: TOKEN_URL,
       method: 'POST',
@@ -67,17 +86,15 @@ export default function createPlugin(host) {
     let data;
     try { data = JSON.parse(response.body); } catch { data = null; }
     if (response.status < 200 || response.status >= 300 || !data?.access_token) {
-      throw host.error('AUTH_REQUIRED',
-        '微软授权已失效：检查 Client ID/刷新令牌，或重新运行设备码登录获取新令牌');
+      throw host.error('AUTH_REQUIRED', '微软授权已失效：请在插件里重新点登录授权');
     }
-    try {
-      await host.storage?.set('onedrive.session', JSON.stringify({
-        settingsHash,
-        accessToken: data.access_token,
-        refreshToken: data.refresh_token || refreshToken,
-        expiresAt: Date.now() + (Number(data.expires_in) || 3600) * 1000,
-      }));
-    } catch { /* storage is best-effort; token still works for this call */ }
+    await saveSession({
+      clientId: cfg.clientId,
+      settingsTokenHash: hash,
+      accessToken: data.access_token,
+      refreshToken: data.refresh_token || refreshToken,
+      expiresAt: Date.now() + (Number(data.expires_in) || 3600) * 1000,
+    });
     return data.access_token;
   }
 
@@ -188,13 +205,89 @@ export default function createPlugin(host) {
       return { items: [
         { key: 'clientId', title: 'Entra 应用 Client ID', type: 'text',
           description: '你自己注册的 Microsoft Entra 应用（公共客户端）的应用程序 ID。' },
-        { key: 'refreshToken', title: '刷新令牌', type: 'secret', secret: true,
-          description: '用订阅仓库里的 scripts/onedrive_device_login.py 设备码登录一次后获得，只填在这里。' },
+        { key: 'refreshToken', title: '刷新令牌（可选）', type: 'secret', secret: true,
+          description: '留空即可，改用插件内点「登录」设备码授权。只有想手动粘贴令牌时才填。' },
         { key: 'clientSecret', title: 'Client Secret（可选）', type: 'secret', secret: true,
           description: '仅当你的应用是机密客户端时填写；公共客户端留空。' },
         { key: 'rootPath', title: '起始文件夹', type: 'text',
           description: '例如 Archive/04_阅读；留空从 OneDrive 根目录浏览。' },
       ] };
+    },
+
+    async loginUi() {
+      return {
+        qrLogin: true,
+        tips: '点登录后按提示打开微软页面、输入代码授权；只需先在设置里填好 Client ID。',
+      };
+    },
+
+    async qrLoginStart(input) {
+      const cfg = config(input);
+      const response = await host.request({
+        url: 'https://login.microsoftonline.com/common/oauth2/v2.0/devicecode',
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
+        body: form({ client_id: cfg.clientId, scope: 'Files.Read offline_access User.Read' }),
+      });
+      let data;
+      try { data = JSON.parse(response.body); } catch { data = null; }
+      if (response.status < 200 || response.status >= 300 || !data?.device_code) {
+        throw host.error('AUTH_REQUIRED', '微软设备码申请失败：检查 Client ID 是否正确、应用是否允许公共客户端流');
+      }
+      const launchUrl = data.verification_uri_complete || data.verification_uri;
+      return {
+        qrId: 'onedrive-device',
+        qrText: launchUrl,
+        launchUrl,
+        message: '打开 ' + data.verification_uri + ' 输入代码 ' + data.user_code + ' 授权',
+        expiresIn: Number(data.expires_in) || 900,
+        context: { deviceCode: data.device_code },
+      };
+    },
+
+    async qrLoginPoll(input) {
+      const cfg = config(input);
+      const deviceCode = input.context?.deviceCode;
+      if (!deviceCode) return { status: 'expired', message: '登录已过期，请重新点登录' };
+      const response = await host.request({
+        url: TOKEN_URL,
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
+        body: form({
+          client_id: cfg.clientId,
+          grant_type: 'urn:ietf:params:oauth:grant-type:device_code',
+          device_code: deviceCode,
+        }),
+      });
+      let data;
+      try { data = JSON.parse(response.body); } catch { data = null; }
+      if (response.status >= 200 && response.status < 300 && data?.access_token) {
+        await saveSession({
+          clientId: cfg.clientId,
+          settingsTokenHash: await settingsTokenHash(cfg),
+          accessToken: data.access_token,
+          refreshToken: data.refresh_token || '',
+          expiresAt: Date.now() + (Number(data.expires_in) || 3600) * 1000,
+        });
+        return { status: 'confirmed', origin: 'https://graph.microsoft.com', token: data.access_token };
+      }
+      if (data?.error === 'authorization_pending' || data?.error === 'slow_down') {
+        return { status: 'pending', context: { deviceCode } };
+      }
+      if (data?.error === 'expired_token') {
+        return { status: 'expired', message: '代码已过期，请重新点登录' };
+      }
+      return { status: 'error', message: '微软授权失败：' + (data?.error || ('HTTP ' + response.status)) };
+    },
+
+    async profile(input) {
+      try {
+        const me = await graph(input, '/me?$select=displayName,userPrincipalName');
+        return { loggedIn: true, nickname: me.displayName || me.userPrincipalName || 'OneDrive' };
+      } catch (error) {
+        if (error?.code === 'AUTH_REQUIRED') return { loggedIn: false };
+        throw error;
+      }
     },
 
     async latest(input) { return latestItems(input); },
