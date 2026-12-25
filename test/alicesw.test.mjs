@@ -156,6 +156,11 @@ test('alicesw: browse/search/detail/chapters/read with SDK validation', async ()
     settings: {splitParagraphs: 'off'}});
   assert.equal(unsplit.blocks.length, 1);
 
+  const custom = await plugin.latest({page: 1, settings: {customSite: 'https://www.alicesw7.homes/'}});
+  validateResult('latest', custom, manifest, {page: 1});
+  assert.ok(host.calls.some((call) =>
+    call.url.startsWith('https://www.alicesw7.homes/api/v1/operations/blocks/18/books')));
+
   const encoded = await plugin.read({itemId: '51291', chapterId: '45378161'});
   validateResult('read', encoded, manifest, {itemId: '51291', chapterId: '45378161'});
   assert.deepEqual(encoded.blocks.map((block) => block.text), ['加密段落']);
