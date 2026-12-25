@@ -1,0 +1,36 @@
+{
+  "schemaVersion": 1,
+  "name": "Zhang 的 Orbis 插件",
+  "description": "个人 Orbis 连接器订阅目录。插件只提供连接逻辑，不含书籍与令牌；私有书库仍保持私有。",
+  "plugins": [
+    {
+      "id": "cn.zhang.orbis.novel-library",
+      "name": "我的小说库",
+      "mediaType": "novel",
+      "version": "0.2.1",
+      "apiVersion": "0.1",
+      "author": "Zhang",
+      "description": "直连 GitHub 私有小说库仓库（catalog.json + 整本 TXT），无需自建服务器。",
+      "license": "UNLICENSED",
+      "languages": [
+        "zh-CN"
+      ],
+      "permissions": {
+        "network": {
+          "origins": [
+            "https://api.github.com",
+            "https://raw.githubusercontent.com",
+            "https://github.com"
+          ]
+        }
+      },
+      "download": {
+        "url": "https://raw.githubusercontent.com/zzh-ziyu/orbis-plugins/main/dist/cn.zhang.orbis.novel-library.zip",
+        "sha256": "24637821db006929a7ce0cb017138fab0e4889ea6c8c1083d359239f6062ef53",
+        "size": 4258
+      },
+      "updatedAt": "2026-12-25T13:04:29Z"
+    }
+  ],
+  "updatedAt": "2026-12-25T13:04:29Z"
+}
