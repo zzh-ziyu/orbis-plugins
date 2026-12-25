@@ -1,0 +1,29 @@
+{
+  "apiVersion": "0.1",
+  "author": "Zhang",
+  "baseUrl": "https://api.github.com",
+  "description": "直连 GitHub 私有小说库仓库（catalog.json + 整本 TXT），无需自建服务器。",
+  "entry": "index.js",
+  "features": [
+    "browse",
+    "filters",
+    "account"
+  ],
+  "id": "cn.zhang.orbis.novel-library",
+  "languages": [
+    "zh-CN"
+  ],
+  "license": "UNLICENSED",
+  "mediaType": "novel",
+  "name": "我的小说库",
+  "permissions": {
+    "network": {
+      "origins": [
+        "https://api.github.com",
+        "https://raw.githubusercontent.com",
+        "https://github.com"
+      ]
+    }
+  },
+  "version": "0.2.1"
+}
