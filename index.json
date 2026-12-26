@@ -79,10 +79,10 @@
       "id": "cn.zhang.orbis.emby",
       "name": "Emby",
       "mediaType": "video",
-      "version": "0.1.0",
+      "version": "0.1.1",
       "apiVersion": "0.1",
       "author": "Zhang",
-      "description": "连接自建 Emby 服务器：发现页最新入库，浏览/搜索电影与剧集，按季选集播放（直连优先，可转码 HLS），收藏同步到 Emby。服务器地址在设置里填；局域网或 http 地址需在插件详情开启信任模式（宽松网络）。",
+      "description": "连接 Emby 服务器（默认 c2.zdz.plus，可在设置改地址）：发现页最新入库，浏览/搜索电影与剧集，按季选集播放（直连优先，可转码 HLS），收藏同步到 Emby。局域网或 http 地址需在插件详情开启信任模式（宽松网络）。",
       "license": "UNLICENSED",
       "languages": [
         "zh-CN"
@@ -90,16 +90,17 @@
       "permissions": {
         "network": {
           "origins": [
+            "https://c2.zdz.plus",
             "https://emby.example.invalid"
           ]
         }
       },
       "download": {
         "url": "https://gh-proxy.org/https://raw.githubusercontent.com/zzh-ziyu/orbis-plugins/main/dist/cn.zhang.orbis.emby.zip",
-        "sha256": "1f29e6da48eab2cc1ad76d96e75dd690e8611783f30f64a999b6672f2a64b303",
-        "size": 20015
+        "sha256": "f34dfd6a77a6264c2df002dfe8630e7cb12c40e271726e4a6a64b52ff031d574",
+        "size": 20114
       },
-      "updatedAt": "2026-12-26T01:59:48Z"
+      "updatedAt": "2026-12-26T02:04:04Z"
     },
     {
       "id": "cn.zhang.orbis.novel-library",
@@ -162,5 +163,5 @@
       "updatedAt": "2026-12-25T13:57:18Z"
     }
   ],
-  "updatedAt": "2026-12-26T01:59:48Z"
+  "updatedAt": "2026-12-26T02:04:04Z"
 }
