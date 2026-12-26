@@ -151,7 +151,8 @@ export default function createPlugin(host) {
       ...(cover ? {cover: {url: cover}} : {}),
       ...(item.Overview ? {description: text(item.Overview, 500)} : {}),
       ...(subtitle ? {subtitle} : {}),
-      ...(Array.isArray(item.Genres) && item.Genres.length ? {tags: item.Genres} : {}),
+      ...(Array.isArray(item.Genres) && item.Genres.length
+        ? {tags: item.Genres.slice(0, 12)} : {}),
       ...(item.Type === 'Series' && item.RecursiveItemCount
         ? {chapterCount: item.RecursiveItemCount} : {}),
       ...(item.DateCreated ? {lastUpdate: item.DateCreated} : {}),
@@ -329,7 +330,7 @@ export default function createPlugin(host) {
       return {
         ...toItem(current, item),
         ...(item.Overview ? {description: text(item.Overview)} : {}),
-        ...(authors.length ? {authors} : {}),
+        authors,
       };
     },
 
