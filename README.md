@@ -30,6 +30,7 @@ https://raw.githubusercontent.com/zzh-ziyu/orbis-plugins/main/index.json
 | --- | --- |
 | 我的小说库 | 直连 GitHub 私有小说库仓库：`catalog.json` 驱动搜索/详情/版本列表，整本 TXT 交 Orbis 原生阅读器。插件内网页登录 GitHub，或填只读令牌。无需自建服务器。 |
 | 爱丽丝书屋 | 全站浏览、搜索、分类/标签/状态筛选、章节阅读（阅读票据自动获取）；填入站点 access_token 后可看书架、读登录后章节，站点地址可切镜像域名。 |
+| Emby | 连接自建 Emby 服务器：最新入库、按媒体库/类型筛选、剧集按季选集、直连优先附转码 HLS 与外挂字幕、收藏同步。局域网地址需开启插件信任模式。 |
 | OneDrive 书库 | 浏览个人 OneDrive 目录（文件夹与 txt/epub 为条目，子文件夹在详情与相关里），整本阅读 txt/epub。cbz/pdf 等其他文件会在文件夹详情里列出，但暂不能在 Orbis 里读。 |
 
 ### 我的小说库配置
@@ -56,6 +57,14 @@ https://raw.githubusercontent.com/zzh-ziyu/orbis-plugins/main/index.json
 5. 点插件的「登录」：Orbis 会显示微软设备代码和网址，在浏览器打开、输入代码、登录并同意，插件自动保存刷新令牌，之后不用再管。
 
 插件只读：它只请求 `Files.Read`，不会修改或删除 OneDrive 里的任何文件。刷新令牌轮换后插件会自己保存新令牌；若授权失效，重新点一次登录即可。手动方式仍保留：在电脑上运行 `python3 scripts/onedrive_device_login.py --client-id <你的客户端ID>` 拿到刷新令牌填进设置（只填插件，不要提交仓库、不要发聊天）。
+
+### Emby 配置
+
+连接自建 Emby 服务器（视频）：发现页是最新入库，可按媒体库和电影/剧集筛选，剧集按季选集，直连优先、附转码 HLS 线路和外挂字幕，收藏与 Emby 同步。
+
+1. 插件设置填服务器地址，例如 `http://192.168.1.10:8096`（只填 IP:端口也行）或 `https://emby.example.com`。
+2. 局域网或 http 地址：在插件详情开启**信任模式（宽松网络）**，否则 Orbis 沙箱会拦内网地址。
+3. 点插件「登录」用 Emby 用户名密码登录；或者在设置填 Emby 后台创建的 API 密钥（可再填用户 ID 指定浏览身份）。
 
 ## 新增插件
 
