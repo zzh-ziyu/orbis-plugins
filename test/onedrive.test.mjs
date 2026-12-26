@@ -183,10 +183,10 @@ const tokenOk = { status: 200, headers: {}, body: JSON.stringify({
 const json = (value, status = 200, headers = {}) =>
   ({ status, headers, body: JSON.stringify(value) });
 
-test('manifest declares download/device-login origins and accountProfile, version 0.2.4', () => {
+test('manifest declares download/device-login origins and accountProfile, version 0.2.5', () => {
   const manifest = JSON.parse(readFileSync(
     new URL('../plugins/onedrive/manifest.json', import.meta.url), 'utf8'));
-  assert.equal(manifest.version, '0.2.4');
+  assert.equal(manifest.version, '0.2.5');
   for (const origin of ['https://*.1drv.com', 'https://*.livefilestore.com',
     'https://1drv.ms', 'https://onedrive.com', 'https://microsoft.com',
     'https://graph.microsoft.com', 'https://login.microsoftonline.com',
@@ -914,7 +914,7 @@ test('onedrive 0.2.3: latest/profile work with no settings after login', async (
   assert.equal(profile.loggedIn, true);
 });
 // --- 0.2.4: web login is the default, Client ID device-code is fallback ---
-function webHost({ authed = true } = {}) {
+function webHost({ authed = true, cookieApi = true } = {}) {
   const storage = new Map();
   const requests = [];
   return {
@@ -927,17 +927,32 @@ function webHost({ authed = true } = {}) {
     },
     request: async ({ url, method, headers }) => {
       requests.push({ url, method, auth: headers?.Authorization || '' });
+      if (url === 'https://onedrive.live.com/') {
+        return { status: 200, headers: {}, body: authed
+          ? '<html><script>var userhexcid = "ABCDEF0123456789";</script></html>'
+          : '<html>Sign in to your Microsoft account</html>' };
+      }
       if (url.includes('api-badgerp.svc.ms')) {
         return json({ authScheme: 'badger', token: 'badger-1' });
       }
-      assert.match(url, /^https:\/\/my\.microsoftpersonalcontent\.com\/_api\/v2\.0\//);
-      assert.equal(headers.Authorization, 'Badger badger-1');
-      if (!authed) return json({ error: { code: 'accessDenied' } }, 403);
-      if (url.includes('/drive?select=id,owner')) {
-        return json({ id: 'drive-1', owner: { user: {
+      const sameDomain = url.startsWith('https://onedrive.live.com/_api/v2.0/');
+      const personal = url.startsWith('https://my.microsoftpersonalcontent.com/_api/v2.0/');
+      assert.ok(sameDomain || personal, url);
+      if (!authed) {
+        // Anonymous reproduction of the 0.2.4 on-device failure.
+        return personal
+          ? json({ error: { code: 'generalException' } }, 500)
+          : json({ error: { code: 'accessDenied' } }, 403);
+      }
+      if (sameDomain && !cookieApi) {
+        return json({ error: { code: 'accessDenied' } }, 403);
+      }
+      if (personal) assert.equal(headers.Authorization, 'Badger badger-1');
+      if (url.includes('/drive?select=id,owner') || url.includes('/drives/ABCDEF0123456789?')) {
+        return json({ id: 'ABCDEF0123456789', owner: { user: {
           id: 'u1', displayName: 'Zhang', email: 'zhang@example.com' } } });
       }
-      if (url.includes('/drive/root/children')) return json({ value: [folder, txt] });
+      if (url.includes('/root/children')) return json({ value: [folder, txt] });
       if (url.includes('/items/folder1/children')) return json({ value: [txt, epub, cbz] });
       if (url.includes('/items/folder1?')) return json(folder);
       if (url.includes('/items/file1')) {
@@ -968,8 +983,9 @@ test('onedrive 0.2.4: web login browse/search/read/profile without Client ID', a
   const profile = await plugin.profile(web);
   assert.equal(profile.loggedIn, true);
   assert.match(profile.nickname, /网页登录/);
-  // badger token minted once and reused
-  assert.equal(host.requests.filter((r) => r.url.includes('api-badgerp')).length, 1);
+  // same-domain cookie API wins: no Badger token needed at all
+  assert.equal(host.requests.filter((r) => r.url.includes('api-badgerp')).length, 0);
+  assert.ok(host.requests.some((r) => r.url.includes('onedrive.live.com/_api/v2.0/drive/root/children')));
   // logout tombstones web mode until loginUi is opened again
   await plugin.logout(web);
   await assert.rejects(plugin.latest({ ...web, page: 1 }),
@@ -982,7 +998,9 @@ test('onedrive 0.2.4: web login browse/search/read/profile without Client ID', a
 test('onedrive 0.2.4: no web session is AUTH_REQUIRED with re-login guidance', async () => {
   const plugin = createPlugin(webHost({ authed: false }));
   await assert.rejects(plugin.latest({ settings: {}, page: 1 }),
-    (error) => error.code === 'AUTH_REQUIRED' && /网页里登录/.test(error.message));
+    (error) => error.code === 'AUTH_REQUIRED' && /网页里登录/.test(error.message)
+      && /第 2（同域接口） 步 HTTP 403 accessDenied/.test(error.message)
+      && /第 4（令牌接口） 步 HTTP 500 generalException/.test(error.message));
   assert.equal((await plugin.profile({ settings: {} })).loggedIn, false);
 });
 
@@ -991,4 +1009,13 @@ test('onedrive 0.2.4: filled Client ID still uses device-code loginUi', async ()
   const ui = await plugin.loginUi({ settings: { clientId: 'client-1' } });
   assert.equal(ui.qrLogin, true);
   assert.equal(ui.webLoginUrl, undefined);
+});
+
+test('onedrive 0.2.5: cookie API denied falls through to drive-addressed Badger', async () => {
+  const host = webHost({ cookieApi: false });
+  const plugin = createPlugin(host);
+  const latest = await plugin.latest({ settings: {}, page: 1 });
+  assert.equal(latest.items.length, 3);
+  assert.ok(host.requests.some((r) => r.url.includes(
+    'my.microsoftpersonalcontent.com/_api/v2.0/drives/ABCDEF0123456789/items/root/children')));
 });

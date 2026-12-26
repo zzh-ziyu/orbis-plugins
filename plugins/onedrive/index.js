@@ -1,9 +1,9 @@
 // Orbis connector for browsing OneDrive and reading txt/epub files.
 // Auth (default): web login. loginUi opens onedrive.live.com in the host
 // web view and captures the Microsoft session cookies; API calls then go
-// to the OneDrive web backend (my.microsoftpersonalcontent.com/_api/v2.0,
-// the same Graph-shaped internal API the web UI uses) with a Badger token
-// minted from that session. No Entra app registration needed. This is an
+// to the OneDrive web backend (_api/v2.0, the Graph-shaped internal API
+// the web UI uses), same-domain cookie auth first, drive-addressed and
+// Badger-token forms as fallbacks. No Entra app registration needed. This is an
 // undocumented internal API: shapes are parsed defensively and errors say
 // which stage failed. Fallback: your own Microsoft Entra app. Sign in inside the plugin via
 // device-code login (loginUi/qrLoginStart/qrLoginPoll); the refresh token
@@ -535,10 +535,23 @@ export default function createPlugin(host) {
 
 
   // --- web-login transport -------------------------------------------------
-  // Graph-shaped paths are translated to the web backend. The Badger token
-  // is minted with the captured session cookies attached by the host cookie
-  // jar; an anonymous token (no/expired cookies) gets 401/403 from the API,
-  // which maps to AUTH_REQUIRED with re-login guidance.
+  // 0.2.4 assumed the Badger token was bound to the signed-in account; it
+  // is not: api-badgerp.svc.ms mints an ANONYMOUS session token (public
+  // sources + anonymous reproduction: Badger + /drive/root/children =
+  // HTTP 500 generalException, exactly the on-device failure). Badger only
+  // authorizes share-link redemption. The account session lives in the
+  // captured live.com cookies, so requests are tried in this order:
+  //   1. same-domain cookie API: onedrive.live.com/_api/v2.0/... (the host
+  //      cookie jar sends the login cookies; anonymous = 403 accessDenied)
+  //   2. drive-addressed API: parse cid/driveId from the signed-in page,
+  //      then /drives/{cid}/items/... on both hosts with Badger +
+  //      Prefer: autoredeem (the shape the web UI itself uses)
+  //   3. legacy Badger /drive/... on my.microsoftpersonalcontent.com
+  // The first strategy that succeeds is memoised; failures carry the stage
+  // name so a screenshot identifies which step broke.
+  let webDriveMemo = { id: '', expiresAt: 0 };
+  let webStrategyMemo = '';
+
   async function badgerToken(force = false) {
     if (!force && badgerMemo.token && badgerMemo.expiresAt > Date.now() + 30_000) {
       return badgerMemo.token;
@@ -559,34 +572,60 @@ export default function createPlugin(host) {
     const token = text(data?.token);
     if (response.status < 200 || response.status >= 300 || !token) {
       throw makeError('AUTH_REQUIRED',
-        '网页登录会话不可用（令牌接口 HTTP ' + response.status +
+        '网页登录第 1 步（换令牌）失败（HTTP ' + response.status +
         '）：请在插件里点登录，在网页里登录微软账号后返回再试');
     }
     badgerMemo = { token, expiresAt: Date.now() + 10 * 60_000 };
     return token;
   }
 
-  function webError(response) {
+  // Pull the signed-in OneDrive page with the captured cookies and extract
+  // the account drive id (cid). Returns '' when the page is a sign-in page
+  // or carries no recognisable id; never throws for shape reasons.
+  async function webDriveId() {
+    if (webDriveMemo.id && webDriveMemo.expiresAt > Date.now()) {
+      return webDriveMemo.id;
+    }
+    let body = '';
+    try {
+      const response = await request({
+        url: 'https://onedrive.live.com/',
+        method: 'GET',
+        headers: { Accept: 'text/html', Referer: 'https://onedrive.live.com/' },
+      });
+      if (response.status >= 200 && response.status < 300) body = response.body;
+    } catch { /* page probe is advisory; other strategies still run */ }
+    const match = body.match(/userhexcid["']?\s*[:=]\s*["']([0-9a-fA-F]{8,32})["']/)
+      || body.match(/["']cid["']\s*:\s*["']([0-9a-fA-F]{8,32})["']/)
+      || body.match(/[?&]cid=([0-9a-fA-F]{8,32})\b/)
+      || body.match(/["']driveId["']\s*:\s*["']([0-9a-fA-F]{8,32})["']/);
+    const id = match ? match[1].toUpperCase() : '';
+    if (id) webDriveMemo = { id, expiresAt: Date.now() + 10 * 60_000 };
+    return id;
+  }
+
+  function webStageError(stage, response) {
     const data = parseJson(response.body);
     const code = safeCode(data?.error?.code || data?.error?.innerError?.code);
+    const detail = 'HTTP ' + response.status +
+      (code !== 'unknown' ? '，' + code : '');
     if (response.status === 401 || response.status === 403) {
       return makeError('AUTH_REQUIRED',
-        '网页登录已失效或尚未登录（HTTP ' + response.status +
-        (code !== 'unknown' ? '，' + code : '') +
+        '网页登录第 ' + stage + ' 步未通过（' + detail +
         '）：请在插件里点登录，在网页里登录微软账号，看到 OneDrive 文件列表后返回再试');
     }
     if (response.status === 404) {
-      return makeError('NOT_FOUND', '文件或文件夹不存在，路径可能已变化');
+      return makeError('NOT_FOUND', '文件或文件夹不存在，路径可能已变化（第 ' + stage + ' 步，' + detail + '）');
     }
     if (response.status === 429) return rateLimited(response, '微软接口');
     if (response.status === 400) {
       return makeError('BAD_INPUT',
-        'OneDrive 拒绝了请求（HTTP 400' + (code !== 'unknown' ? '，' + code : '') +
+        'OneDrive 拒绝了请求（第 ' + stage + ' 步，' + detail +
         '）：请检查起始文件夹路径或搜索词');
     }
     return makeError('HTTP_ERROR',
-      'OneDrive 网页接口暂不可用（HTTP ' + response.status +
-      (code !== 'unknown' ? '，' + code : '') + '），接口形状可能已变化，请截图反馈');
+      'OneDrive 网页接口第 ' + stage + ' 步暂不可用（' + detail +
+      '），接口形状可能已变化，请截图反馈');
   }
 
   function webPath(path) {
@@ -598,19 +637,31 @@ export default function createPlugin(host) {
     return p;
   }
 
+  // /drive/... -> /drives/{cid}/items/... (web UI addressing).
+  function webDrivePath(path, driveId) {
+    let p = webPath(path);
+    if (p === '/drive' || p.startsWith('/drive?')) {
+      return '/drives/' + driveId + p.slice('/drive'.length);
+    }
+    p = p.replace(/^\/drive\/root(?=[/?:]|$)/, '/drives/' + driveId + '/items/root');
+    p = p.replace(/^\/drive\/items\//, '/drives/' + driveId + '/items/');
+    return p;
+  }
+
   async function webGraph(path) {
     const stored = await loadSession();
     if (stored?.loggedOut && stored.webMode) {
       throw makeError('AUTH_REQUIRED',
         '已退出登录：请在插件里点登录，在网页里重新登录微软账号');
     }
-    let url;
     if (/^https:\/\//i.test(path)) {
-      if (!path.startsWith('https://my.microsoftpersonalcontent.com/')) {
+      if (!path.startsWith('https://my.microsoftpersonalcontent.com/') &&
+          !path.startsWith('https://onedrive.live.com/')) {
         throw makeError('SOURCE_ERROR', 'OneDrive 返回了未声明域名的分页地址，已拒绝跟随');
       }
-      url = path;
-    } else if (/^\/me(\?|$)/.test(path)) {
+      return webFetch([{ stage: '分页', url: path, auth: 'badger' }]);
+    }
+    if (/^\/me(\?|$)/.test(path)) {
       // No /me on the web backend: synthesize from the drive owner.
       const drive = await webGraph('/drive?select=id,owner');
       const user = drive?.owner?.user || {};
@@ -620,34 +671,88 @@ export default function createPlugin(host) {
         userPrincipalName: text(user.email || user.userPrincipalName),
         mail: text(user.email),
       };
-    } else {
-      url = WEB_API + webPath(path);
     }
-    for (let attempt = 0; attempt < 2; attempt++) {
-      const token = await badgerToken(attempt === 1);
-      const response = await request({
-        url,
-        method: 'GET',
-        headers: { Accept: 'application/json', Authorization: 'Badger ' + token },
-      });
-      if ((response.status === 401 || response.status === 403) && attempt === 0) continue;
-      if (response.status < 200 || response.status >= 300) {
-        // Search endpoint shape varies by backend generation: retry the
-        // legacy view.search form once before giving up.
-        const searchMatch = url.match(/^(.*\/root)\/search\(q='(.*)'\)(\?.*)?$/);
-        if (searchMatch && [400, 404].includes(response.status)) {
-          return webGraph('/drive/root/view.search?q=' + searchMatch[2]);
+    const driveId = await webDriveId();
+    const candidates = [
+      { key: 'cookie', stage: '2（同域接口）',
+        url: 'https://onedrive.live.com/_api/v2.0' + webPath(path), auth: 'cookie' },
+    ];
+    if (driveId) {
+      candidates.push(
+        { key: 'drive-cookie', stage: '3（按驱动器接口）',
+          url: 'https://onedrive.live.com/_api/v2.0' + webDrivePath(path, driveId),
+          auth: 'cookie' },
+        { key: 'drive-badger', stage: '3（按驱动器接口）',
+          url: WEB_API + webDrivePath(path, driveId), auth: 'badger' },
+      );
+    }
+    candidates.push(
+      { key: 'badger', stage: '4（令牌接口）', url: WEB_API + webPath(path), auth: 'badger' },
+    );
+    // Winning strategy first on later calls.
+    candidates.sort((a, b) =>
+      (b.key === webStrategyMemo) - (a.key === webStrategyMemo));
+    return webFetch(candidates);
+  }
+
+  async function webFetch(candidates) {
+    let lastError = null;
+    const failures = [];
+    for (const candidate of candidates) {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const headers = {
+          Accept: 'application/json',
+          Prefer: 'autoredeem',
+          Referer: 'https://onedrive.live.com/',
+        };
+        if (candidate.auth === 'badger') {
+          headers.Authorization = 'Badger ' + await badgerToken(attempt === 1);
         }
-        throw webError(response);
+        const response = await request({ url: candidate.url, method: 'GET', headers });
+        if (response.status >= 200 && response.status < 300) {
+          const data = parseJson(response.body);
+          if (data === null && response.body.trim() !== 'null') {
+            lastError = makeError('PARSE_ERROR',
+              'OneDrive 网页接口第 ' + candidate.stage +
+              ' 步没有返回有效 JSON，接口形状可能已变化，请截图反馈');
+            break;
+          }
+          if (candidate.key) webStrategyMemo = candidate.key;
+          return data;
+        }
+        // Search endpoint shape varies by backend generation: retry the
+        // legacy view.search form once before moving on.
+        const searchMatch = candidate.url.match(/^(.*\/root)\/search\(q='(.*)'\)(\?.*)?$/);
+        if (searchMatch && [400, 404].includes(response.status) && attempt === 0) {
+          candidate.url = candidate.url.replace(/\/search\(q='.*'\)(\?.*)?$/,
+            '/view.search?q=' + searchMatch[2]);
+          continue;
+        }
+        if ((response.status === 401 || response.status === 403) &&
+            candidate.auth === 'badger' && attempt === 0) continue;
+        lastError = webStageError(candidate.stage, response);
+        const errData = parseJson(response.body);
+        failures.push('第 ' + candidate.stage + ' 步 HTTP ' + response.status +
+          ' ' + safeCode(errData?.error?.code));
+        break;
       }
-      const data = parseJson(response.body);
-      if (data === null && response.body.trim() !== 'null') {
-        throw makeError('PARSE_ERROR',
-          'OneDrive 网页接口没有返回有效 JSON，接口形状可能已变化，请截图反馈');
+      // A definitive client error (bad path/search) will not heal by
+      // switching strategy; auth/server failures fall through.
+      if (lastError && ['BAD_INPUT', 'NOT_FOUND', 'RATE_LIMITED'].includes(lastError.code)) {
+        throw lastError;
       }
-      return data;
     }
-    throw makeError('AUTH_REQUIRED', '网页登录已失效，请重新登录');
+    if (failures.length > 1) {
+      const summary = '（' + failures.join('；') + '）';
+      if (failures.some((f) => /HTTP 40[13] /.test(f))) {
+        throw makeError('AUTH_REQUIRED',
+          '网页登录未通过' + summary +
+          '：请在插件里点登录，在网页里登录微软账号，看到 OneDrive 文件列表后返回再试');
+      }
+      throw makeError('HTTP_ERROR',
+        'OneDrive 网页接口暂不可用' + summary + '，接口形状可能已变化，请截图反馈');
+    }
+    throw lastError || makeError('AUTH_REQUIRED', '网页登录已失效，请重新登录');
   }
 
   // path is a Graph-relative path, or an absolute @odata.nextLink which must
@@ -865,7 +970,7 @@ export default function createPlugin(host) {
         throw makeError('AUTH_REQUIRED',
           '已退出登录：请在插件里点登录，在网页里重新登录微软账号');
       }
-      await badgerToken();
+      // Auth is validated by the walk's own requests (staged errors).
     } else {
       await accessToken(input);
     }
@@ -1339,6 +1444,8 @@ export default function createPlugin(host) {
       const stored = await loadSession();
       if (stored?.loggedOut && stored.webMode) await clearSession(null);
       badgerMemo = { token: '', expiresAt: 0 };
+      webDriveMemo = { id: '', expiresAt: 0 };
+      webStrategyMemo = '';
       return {
         webLoginUrl: 'https://onedrive.live.com/',
         captureWebCookies: true,
@@ -1507,6 +1614,8 @@ export default function createPlugin(host) {
       }
       const hash = await settingsTokenHash(cfg);
       badgerMemo = { token: '', expiresAt: 0 };
+      webDriveMemo = { id: '', expiresAt: 0 };
+      webStrategyMemo = '';
       const cleared = await clearSession({
         loggedOut: true,
         webMode: !cfg.clientId,
