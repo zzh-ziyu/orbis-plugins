@@ -40,14 +40,14 @@
 //   GET  /emby/Users/{userId}           (profile verification)
 //   GET  /emby/Users/{userId}/Views
 //   GET  /emby/Users/{userId}/Items?...  (browse / search / favorites)
-//   GET  /emby/Users/{userId}/Items/{itemId}
+//   GET  /emby/Users/{userId}/Items?Ids=&Fields=  (single item, lean)
 //   GET  /emby/Shows/{seriesId}/Episodes?UserId=&StartIndex=&Limit=
 //   POST /emby/Items/{itemId}/PlaybackInfo?UserId=
 //   GET  /emby/Videos/{itemId}/stream.{container}?Static=true&api_key=
 //   POST|DELETE /emby/Users/{userId}/FavoriteItems/{itemId}
 /** @param {import('../../../orbis-connector-starter/sdk/fanfan.d.ts').Host} host */
 export default function createPlugin(host) {
-  const VERSION = '0.1.8';
+  const VERSION = '0.1.9';
   const DEFAULT_SERVER = 'https://c2.zdz.plus';
   const PAGE_SIZE = 24;
   const CHAPTER_PAGE = 200;
@@ -514,6 +514,12 @@ export default function createPlugin(host) {
     if (token) detail = detail.split(token).join('***');
     const lower = detail.toLowerCase();
     const suffix = detail ? `（${detail}）` : '';
+    if (/超过大小限制|超出.*限制|响应.*(过大|上限|大小)|too large|maxbytes|size limit|entity too large/i.test(detail)) {
+      return host.error('HTTP_ERROR',
+        `Emby 返回的数据过大，超过 Orbis 响应大小限制（服务器 ${base}）${suffix}。`
+        + '这不是连接问题：该条目元数据异常庞大，插件已精简请求字段，'
+        + '仍超限请截图反馈，并注明是哪个条目。');
+    }
     if (/cert|ssl|tls|handshake|self[- ]signed|unable to verify|证书/.test(lower)) {
       return host.error('NETWORK_ERROR',
         `无法连接 Emby 服务器 ${base}：证书问题${suffix}。`
@@ -541,6 +547,11 @@ export default function createPlugin(host) {
       response = await host.request({
         url: base + path,
         method,
+        // Host standard response cap is below the sandbox maximum;
+        // declare 8 MiB (the default-sandbox ceiling in the SDK) so
+        // legitimately large listings are not cut off early. Field
+        // trimming below is still the primary size control.
+        maxBytes: 8 * 1024 * 1024,
         headers: {
           'Accept': 'application/json',
           'X-Emby-Authorization': await clientHeader(),
@@ -674,6 +685,13 @@ export default function createPlugin(host) {
   const ITEM_FIELDS = 'Genres,ProductionYear,CommunityRating,'
     + 'RunTimeTicks,DateCreated,DateLastMediaAdded,RecursiveItemCount,'
     + 'ChildCount,ImageTags,BackdropImageTags';
+
+  // Detail adds Overview/PremiereDate only. People is deliberately
+  // excluded: Emby has no people-count limit parameter, and a
+  // long-running series (e.g. The Simpsons) returns thousands of cast
+  // entries, blowing the host response-size cap and making the detail
+  // page unopenable. authors stays [] rather than risking that.
+  const DETAIL_FIELDS = ITEM_FIELDS + ',Overview,PremiereDate';
 
   // --- pagination -----------------------------------------------------------
   //
@@ -1028,9 +1046,17 @@ export default function createPlugin(host) {
     return id;
   }
 
-  async function fetchItem(input, current, itemId) {
-    const item = await request(input, current,
-      `/emby/Users/${encodeURIComponent(current.userId)}/Items/${encodeURIComponent(itemId)}`);
+  // Single-item fetch goes through the list endpoint with Ids + lean
+  // Fields: GET /Users/{id}/Items/{itemId} ignores Fields and returns
+  // the full DTO (People, MediaStreams, Chapters, ...), which exceeds
+  // the host response-size cap for cast-heavy series.
+  async function fetchItem(input, current, itemId, fields = DETAIL_FIELDS) {
+    const data = await request(input, current,
+      `/emby/Users/${encodeURIComponent(current.userId)}/Items`
+      + queryString({
+        Ids: itemId, Fields: fields, EnableUserData: 'true', Limit: 1,
+      }));
+    const item = Array.isArray(data?.Items) ? data.Items[0] : data;
     if (!item?.Id) {
       throw host.error('NOT_FOUND',
         `Emby 返回了空内容（服务器 ${current.server}），该条目可能已被删除`);
@@ -1302,11 +1328,9 @@ export default function createPlugin(host) {
     async detail(input) {
       const current = await requireSession(input);
       const item = await fetchItem(input, current, requireItemId(input));
-      const people = Array.isArray(item.People) ? item.People : [];
-      const authors = [...new Set(people
-        .filter((person) => person?.Type === 'Director' || person?.Type === 'Actor')
-        .map((person) => text(person.Name, 100))
-        .filter(Boolean))].slice(0, 20);
+      // No People fetch (see DETAIL_FIELDS): authors stays empty so
+      // cast-heavy series detail pages always open.
+      const authors = [];
       const description = text(item.Overview, 5000);
       return {
         ...toItem(current, item),
@@ -1319,7 +1343,7 @@ export default function createPlugin(host) {
       const current = await requireSession(input);
       const itemId = requireItemId(input);
       const pageNumber = page(input?.page);
-      const item = await fetchItem(input, current, itemId);
+      const item = await fetchItem(input, current, itemId, 'RunTimeTicks');
       if (item.Type !== 'Series') {
         return {
           items: [{
@@ -1574,7 +1598,7 @@ export default function createPlugin(host) {
     pageCache.clear();
     // Read back to confirm the sync actually landed.
     try {
-      const item = await fetchItem(input, current, itemId);
+      const item = await fetchItem(input, current, itemId, 'RunTimeTicks');
       const actual = item?.UserData?.IsFavorite;
       if (typeof actual === 'boolean' && actual !== expected) {
         throw host.error('HTTP_ERROR',

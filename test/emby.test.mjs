@@ -54,8 +54,8 @@ function mockHost({
       set: async (key, value) => { store.set(key, value); },
       remove: async (key) => { store.delete(key); },
     },
-    request: async ({url, method = 'GET', headers = {}, body}) => {
-      calls.push({url, method, headers, body});
+    request: async ({url, method = 'GET', headers = {}, body, maxBytes}) => {
+      calls.push({url, method, headers, body, maxBytes});
       if (networkDown) throw new Error(networkError);
       const json = (data, status = 200) => ({
         status, headers: {}, body: JSON.stringify(data),
@@ -120,13 +120,16 @@ function mockHost({
         if (method === 'DELETE') favorites.delete(favoriteMatch[1]);
         return json({});
       }
-      if (emptyDetail && /\/Items\/101$/.test(path)) {
-        return {status: 200, headers: {}, body: ''};
+      if (url.includes('/Items?') && url.includes('Ids=')) {
+        const ids = new URL(url).searchParams.get('Ids');
+        if (emptyDetail && ids === '101') {
+          return {status: 200, headers: {}, body: ''};
+        }
+        const found = ids === '101'
+          ? {...movie, UserData: {IsFavorite: favorites.has('101')}}
+          : ids === '202' ? series : null;
+        return json({Items: found ? [found] : [], TotalRecordCount: found ? 1 : 0});
       }
-      if (/\/Items\/101$/.test(path)) {
-        return json({...movie, UserData: {IsFavorite: favorites.has('101')}});
-      }
-      if (/\/Items\/202$/.test(path)) return json(series);
       if (url.includes('/Items?')) {
         if (listHandler) return json(listHandler(new URL(url)));
         const list = items || [movie, series];
@@ -139,7 +142,7 @@ function mockHost({
 
 test('emby plugin manifest and methods validate', () => {
   validateManifest(manifest, {unrestricted: true});
-  assert.equal(manifest.version, '0.1.8');
+  assert.equal(manifest.version, '0.1.9');
   assert.deepEqual(manifest.permissions.network.origins, ['https://c2.zdz.plus']);
   assert.match(manifest.description, /信任模式/);
   assert.match(manifest.description, /仅登录时回退/);
@@ -167,7 +170,7 @@ test('emby login, browse, detail, chapters, resolve, favorites', async () => {
     'http://192.168.1.10:8096/emby/Users/AuthenticateByName'));
   // Per-install random DeviceId, Version matches the manifest.
   assert.match(host.calls[0].headers['X-Emby-Authorization'],
-    /DeviceId="orbis-[^"]+", Version="0\.1\.8"/);
+    /DeviceId="orbis-[^"]+", Version="0\.1\.9"/);
   assert.doesNotMatch(host.calls[0].headers['X-Emby-Authorization'],
     /orbis-emby-plugin/);
 
@@ -208,7 +211,15 @@ test('emby login, browse, detail, chapters, resolve, favorites', async () => {
 
   const detail = await plugin.detail({itemId: '101', settings});
   validateResult('detail', detail, manifest, {itemId: '101'}, {unrestricted: true});
-  assert.deepEqual(detail.authors, ['导演甲', '演员乙']);
+  // People is never fetched (no count limit upstream; cast-heavy
+  // series would blow the host response cap), so authors stays [].
+  assert.deepEqual(detail.authors, []);
+  const detailCall = host.calls.find((call) => call.url.includes('Ids=101'));
+  assert.ok(detailCall, 'detail fetches single item via Ids query');
+  const detailFields = new URL(detailCall.url).searchParams.get('Fields');
+  assert.match(detailFields, /Overview/);
+  assert.doesNotMatch(detailFields, /People|MediaStreams|Chapters/);
+  assert.equal(detailCall.maxBytes, 8 * 1024 * 1024);
 
   const chapters = await plugin.chapters({itemId: '202', page: 1, settings});
   validateResult('chapters', chapters, manifest,
@@ -743,6 +754,14 @@ test('network errors distinguish unreachable, blocked, and certificate', async (
     ['unable to verify the first certificate', /证书问题/],
     ['ERR_CERT_AUTHORITY_INVALID', /证书问题/],
   ];
+  const oversize = createPlugin(mockHost({
+    networkDown: true, networkError: '来源响应超过大小限制',
+  }));
+  await assert.rejects(
+    oversize.profile({settings}),
+    (error) => error.code === 'HTTP_ERROR' && /数据过大/.test(error.message)
+      && /不是连接问题/.test(error.message)
+      && !/检查服务器地址与端口/.test(error.message));
   for (const [networkError, pattern] of cases) {
     const plugin = createPlugin(mockHost({networkDown: true, networkError}));
     await assert.rejects(
@@ -853,7 +872,8 @@ test('favorite change clears the list cache and list fields are complete', async
   const settings = {server: 'https://a.example.org'};
   await plugin.login({settings, values: {username: 'zhang', password: 'secret'}});
   const listCalls = () => host.calls
-    .filter((call) => call.url.includes('/Items?')).length;
+    .filter((call) => call.url.includes('/Items?')
+      && !call.url.includes('Ids=')).length;
 
   await plugin.latest({page: 1, settings});
   await plugin.latest({page: 2, settings});
