@@ -145,57 +145,7 @@
         "size": 47694
       },
       "updatedAt": "2026-12-26T11:29:38Z"
-    },
-    {
-      "id": "cn.zhang.orbis.onedrive",
-      "name": "OneDrive 书库",
-      "mediaType": "novel",
-      "version": "0.2.5",
-      "apiVersion": "0.1",
-      "author": "Zhang",
-      "description": "浏览 OneDrive 目录，整本阅读 txt/epub。默认网页登录：点登录在网页里登录微软账号即可，无需注册 Entra 应用（走 OneDrive 网页版内部接口，只读浏览）。填了 Entra 应用 Client ID 则改用设备码登录官方 Graph 接口（整个 OneDrive 只读 Files.Read）。起始文件夹只是浏览起点、不限制授权范围。",
-      "license": "UNLICENSED",
-      "languages": [
-        "zh-CN"
-      ],
-      "permissions": {
-        "network": {
-          "origins": [
-            "https://graph.microsoft.com",
-            "https://login.microsoftonline.com",
-            "https://microsoftgraph.chinacloudapi.cn",
-            "https://login.partner.microsoftonline.cn",
-            "https://graph.microsoft.us",
-            "https://login.microsoftonline.us",
-            "https://onedrive.live.com",
-            "https://*.live.com",
-            "https://*.sharepoint.com",
-            "https://*.onedrive.com",
-            "https://*.1drv.com",
-            "https://*.livefilestore.com",
-            "https://1drv.ms",
-            "https://onedrive.com",
-            "https://microsoft.com",
-            "https://my.microsoftpersonalcontent.com",
-            "https://*.microsoftpersonalcontent.com",
-            "https://api-badgerp.svc.ms",
-            "https://login.live.com",
-            "https://account.live.com"
-          ]
-        }
-      },
-      "download": {
-        "url": "https://gh-proxy.org/https://raw.githubusercontent.com/zzh-ziyu/orbis-plugins/main/dist/cn.zhang.orbis.onedrive.zip",
-        "mirrors": [
-          "https://raw.githubusercontent.com/zzh-ziyu/orbis-plugins/main/dist/cn.zhang.orbis.onedrive.zip",
-          "https://cdn.jsdelivr.net/gh/zzh-ziyu/orbis-plugins@main/dist/cn.zhang.orbis.onedrive.zip",
-          "https://zzh-ziyu.github.io/orbis-plugins/dist/cn.zhang.orbis.onedrive.zip"
-        ],
-        "sha256": "58c53523bd7a147991c61c5a7558a78c8e818863c9c02e08461139965a8300b2",
-        "size": 80599
-      },
-      "updatedAt": "2026-12-26T11:54:42Z"
     }
   ],
-  "updatedAt": "2026-12-26T11:54:42Z"
+  "updatedAt": "2026-12-26T12:02:12Z"
 }

@@ -31,7 +31,6 @@ https://raw.githubusercontent.com/zzh-ziyu/orbis-plugins/main/index.json
 | 我的小说库 | 直连 GitHub 私有小说库仓库：`catalog.json` 驱动搜索/详情/版本列表，整本 TXT 交 Orbis 原生阅读器。插件内网页登录 GitHub，或填只读令牌。无需自建服务器。 |
 | 爱丽丝书屋 | 全站浏览、搜索、分类/标签/状态筛选、章节阅读（阅读票据自动获取）；填入站点 access_token 后可看书架、读登录后章节，站点地址可切镜像域名。 |
 | Emby | 连接自建 Emby 服务器：最新入库、按媒体库/类型筛选、剧集按季选集、直连优先附转码 HLS 与外挂字幕、收藏同步。局域网地址需开启插件信任模式。 |
-| OneDrive 书库 | 浏览个人 OneDrive 目录（文件夹与 txt/epub 为条目，子文件夹在详情与相关里），整本阅读 txt/epub。cbz/pdf 等其他文件会在文件夹详情里列出，但暂不能在 Orbis 里读。 |
 
 ### 我的小说库配置
 
@@ -47,20 +46,6 @@ https://raw.githubusercontent.com/zzh-ziyu/orbis-plugins/main/index.json
 ### 爱丽丝书屋配置
 
 不填任何东西就能浏览、搜索和读免费章节。书架和登录后章节需要账号令牌：站点登录带图片验证码、令牌存在浏览器 localStorage 里，插件接管不了登录表单，所以要手动复制一次——浏览器登录爱丽丝书屋后打开开发者工具，在 localStorage 里复制 `access_token`（建议连 `refresh_token` 一起，过期后插件会自动续期），填进插件设置或登录表单。令牌只填插件，不要提交仓库、不要发聊天。默认走永久地址 alicesw.com；打不开时在设置里把站点地址换成 alicesw.homes 或 alicesw5/8/3 镜像域名。自定义域名只接受插件已声明的模式（alicesw.com / alicesw.homes / alicesw1~20.homes 及其子域），填其他域名会被拒绝，令牌不会发往未声明的域名；站点换了新镜像域名时需要更新插件。
-
-### OneDrive 书库配置
-
-**网页登录（默认，无需注册应用）**：点插件的「登录」，在 Orbis 内置网页里登录微软账号，看到 OneDrive 文件列表后返回即可浏览、读 txt/epub。会话 Cookie 由 Orbis 按插件隔离保存；这是完整的微软网页会话，插件只读浏览、不会修改或删除文件。走的是 OneDrive 网页版内部接口（非官方公开 API），微软改版时可能暂时失效，届时改用下面的设备码方式。起始文件夹在插件设置里填（例如 `Archive/04_阅读`，留空从根目录浏览），它只是浏览起点。
-
-**设备码登录（备选，官方 Graph 接口）**：在插件设置填了 Entra 应用 Client ID 后，登录自动改走设备码：
-
-1. 打开 https://entra.microsoft.com → 应用注册 → 新注册。支持的账户类型选「任何组织目录中的账户和个人 Microsoft 账户」，重定向 URI 可不填。
-2. 注册后记下「应用程序（客户端）ID」。在「身份验证」里把「允许公共客户端流」设为**是**。
-3. 在「API 权限」里添加 Microsoft Graph 委托权限 `Files.Read` 和 `User.Read`（只读，不需要管理员同意）。
-4. 插件设置填 Client ID 和起始文件夹，刷新令牌与 Client Secret 两栏留空。
-5. 点插件的「登录」：Orbis 会显示微软设备代码和网址，在浏览器打开、输入代码、登录并同意，插件自动保存刷新令牌，之后不用再管。
-
-设备码方式只读：只请求 `Files.Read`，不会修改或删除 OneDrive 里的任何文件。手动方式仍保留：在电脑上运行 `python3 scripts/onedrive_device_login.py --client-id <你的客户端ID>` 拿到刷新令牌填进设置（只填插件，不要提交仓库、不要发聊天）。
 
 ### Emby 配置
 
