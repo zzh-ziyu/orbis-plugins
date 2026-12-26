@@ -1,4 +1,4 @@
-// 爱丽丝书屋 (alicesw) Orbis plugin. Version 0.1.7.
+// 爱丽丝书屋 (alicesw) Orbis plugin. Version 0.1.8.
 //
 // Site API (verified 2026-12-25 against www.alicesw.homes):
 //   GET  /api/v1/books?page&page_size&sort&keyword&category_id&tag&status
@@ -175,7 +175,10 @@ export default function createPlugin(host) {
   // later edits the settings tokens, the new settings win.
   let sessionMemo = null;
   let sessionMemoSettingsHash = null; // settings hash the memo was built under
-  let loggedOutState = null; // {settingsHash, unknown} tombstone, in-memory
+  // {settingsHash, unknown, sessionHash, observedHash} tombstone, in-memory.
+  // It suppresses only the session/tokens present at logout: a different
+  // token filled in afterwards clears it (see loadSession).
+  let loggedOutState = null;
   // Bumped synchronously by logout/clear so a refresh (or login) that was
   // already in flight cannot resurrect the session when it completes.
   let sessionGeneration = 0;
@@ -193,21 +196,59 @@ export default function createPlugin(host) {
     return `${fingerprint(access)}:${fingerprint(refresh)}`;
   }
 
+  // host.storage.get may hand back the raw string we stored, an already
+  // parsed object, or null/undefined depending on the host version.
+  function parseStoredValue(raw) {
+    if (!raw) return null;
+    if (typeof raw === 'object') return Array.isArray(raw) ? null : raw;
+    if (typeof raw !== 'string') return null;
+    try {
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? parsed : null;
+    } catch { return null; }
+  }
+
+  // Fingerprint pair in the same format as settingsHashOf, so a session's
+  // own tokens can be compared against tokens later filled into settings.
+  function sessionHashOf(session) {
+    if (!session?.access && !session?.refresh) return '';
+    return `${fingerprint(session.access)}:${fingerprint(session.refresh)}`;
+  }
+
   async function readStoredSession() {
     try {
-      const raw = await host.storage?.get(SESSION_KEY);
-      const stored = raw ? JSON.parse(raw) : null;
-      return stored && typeof stored === 'object' ? stored : null;
+      return parseStoredValue(await host.storage?.get(SESSION_KEY));
     } catch { return null; }
   }
 
   async function loadSession(input) {
     const currentHash = settingsHashOf(input);
     if (loggedOutState) {
-      if (loggedOutState.unknown || loggedOutState.settingsHash === currentHash) {
-        return null; // do not resurrect from unchanged settings after logout
+      // No settings tokens right now: nothing to log in with, and merely
+      // clearing the settings must not lift the tombstone for the old
+      // tokens if they are pasted back unchanged.
+      if (!currentHash) return null;
+      const suppressed = [loggedOutState.settingsHash,
+        loggedOutState.sessionHash, loggedOutState.observedHash]
+        .filter(Boolean);
+      if (suppressed.includes(currentHash)) {
+        return null; // the old tokens themselves: still logged out
       }
-      loggedOutState = null; // settings tokens changed since logout: allow
+      if (loggedOutState.unknown && !suppressed.length) {
+        // Logout saw neither settings nor a session, so the first tokens
+        // seen afterwards are taken to be the old ones and suppressed;
+        // replacing them with different tokens then logs in again. This
+        // bounds the unknown tombstone instead of suppressing forever.
+        loggedOutState.observedHash = currentHash;
+        try {
+          await host.storage?.set(SESSION_KEY, JSON.stringify({
+            loggedOut: true, settingsHash: currentHash,
+          }));
+        } catch { /* in-memory tombstone still applies */ }
+        return null;
+      }
+      loggedOutState = null; // different (new) tokens since logout: allow
     }
     // Compare the settings hash on every call: any change (access or
     // refresh only) invalidates the memo.
@@ -216,8 +257,26 @@ export default function createPlugin(host) {
     sessionMemoSettingsHash = currentHash;
     const stored = await readStoredSession();
     if (stored?.loggedOut) {
-      if (stored.settingsHash === currentHash) return null;
-      // Settings changed since the persisted logout: tombstone is stale.
+      const suppressed = [stored.settingsHash, stored.sessionHash]
+        .filter(Boolean);
+      if (!currentHash || suppressed.includes(currentHash)) return null;
+      if (!suppressed.length) {
+        // Pre-0.1.8 unknown tombstone with nothing recorded: treat the
+        // first tokens seen as the old ones (and record them), so a
+        // later change to different tokens logs in instead of the
+        // tombstone suppressing every future token.
+        loggedOutState = {
+          settingsHash: '', unknown: true, sessionHash: '',
+          observedHash: currentHash,
+        };
+        try {
+          await host.storage?.set(SESSION_KEY, JSON.stringify({
+            loggedOut: true, settingsHash: currentHash,
+          }));
+        } catch { /* in-memory tombstone still applies */ }
+        return null;
+      }
+      // Different tokens since the persisted logout: tombstone is stale.
     } else if (stored?.access || stored?.refresh) {
       const usable = stored.origin === 'login'
         ? (stored.baseSettingsHash || '') === currentHash
@@ -250,13 +309,6 @@ export default function createPlugin(host) {
     } catch { /* non-fatal: settings tokens still work */ }
   }
 
-  async function clearStoredSession() {
-    sessionGeneration += 1;
-    refreshFlights.clear();
-    sessionMemo = null;
-    sessionMemoSettingsHash = null;
-    try { await host.storage?.remove(SESSION_KEY); } catch { /* ignore */ }
-  }
 
   // ---- HTTP ------------------------------------------------------------------
   const KNOWN_CODES = new Set([
@@ -380,6 +432,12 @@ export default function createPlugin(host) {
         message || `站点请求太频繁，约 ${Math.ceil(retryAfterMs / 1000)} 秒后再试`,
         {...extra, retryAfterMs});
     }
+    if (isTicketResult(result)) {
+      // A reader-ticket rejection (401 or 403) is not an account-login
+      // failure; keep it distinct so callers can refetch the ticket.
+      throw makeError('ACCESS_DENIED',
+        message || '阅读票据失效，请稍后再试（与账号登录无关）', extra);
+    }
     if (result.status === 401 || Number(result.envelopeCode) === 401
       || isAuthFailure(result)) {
       throw makeError('AUTH_REQUIRED',
@@ -406,7 +464,8 @@ export default function createPlugin(host) {
   // invalid. Network / rate-limit / server failures throw distinctly so
   // they are never mistaken for an invalid token.
   const refreshFlights = new Map();
-  async function refreshSession(input, session, {persist = true} = {}) {
+  async function refreshSession(input, session,
+    {persist = true, allowLoggedOut = false, generation} = {}) {
     if (!session?.refresh) return null;
     const generationAtStart = sessionGeneration;
     const site = base(input);
@@ -453,8 +512,12 @@ export default function createPlugin(host) {
     const next = await flight;
     // A logout/clear during the flight wins: return the renewed session
     // to the already-running caller but never persist it back.
+    // allowLoggedOut is for an explicit login() after a logout: the
+    // tombstone predates it, while a logout during the flight still wins
+    // via the generation check.
     if (next && persist && generationAtStart === sessionGeneration
-      && !loggedOutState) {
+      && (generation === undefined || generation === sessionGeneration)
+      && (!loggedOutState || allowLoggedOut)) {
       await saveSession(next,
         settingsHashOf(input) || session.baseSettingsHash || '',
         generationAtStart);
@@ -468,6 +531,7 @@ export default function createPlugin(host) {
   async function api(input, path, {
     method = 'GET', body, auth = false, headers = {},
     session: sessionOverride, persistRefresh = true, onSessionRenewed,
+    refreshAllowLoggedOut = false, refreshGeneration,
   } = {}) {
     const site = base(input); // validates custom domain before any token is sent
     let session = sessionOverride
@@ -484,7 +548,9 @@ export default function createPlugin(host) {
     });
     let access = session?.access || '';
     if (auth && session && !access && session.refresh) {
-      const renewed = await refreshSession(input, session, {persist: persistRefresh});
+      const renewed = await refreshSession(input, session,
+        {persist: persistRefresh, allowLoggedOut: refreshAllowLoggedOut,
+          generation: refreshGeneration});
       if (renewed) {
         session = renewed;
         access = renewed.access;
@@ -500,7 +566,9 @@ export default function createPlugin(host) {
       && isAuthFailure(result)) {
       // Covers HTTP 401 and envelope code:401 alike. Ticket errors are
       // excluded by isAuthFailure so the reader can refetch its ticket.
-      const renewed = await refreshSession(input, session, {persist: persistRefresh});
+      const renewed = await refreshSession(input, session,
+        {persist: persistRefresh, allowLoggedOut: refreshAllowLoggedOut,
+          generation: refreshGeneration});
       if (renewed) {
         session = renewed;
         access = renewed.access;
@@ -601,8 +669,8 @@ export default function createPlugin(host) {
     if (!flight) {
       flight = (async () => {
         try {
-          const raw = await host.storage?.get(TICKET_KEY);
-          const stored = raw ? JSON.parse(raw) : null;
+          const stored = parseStoredValue(
+            await host.storage?.get(TICKET_KEY));
           if (ticketUsable(stored, site, accountFp)
             && generation === ticketGeneration) {
             ticketMemo = stored;
@@ -1237,23 +1305,47 @@ export default function createPlugin(host) {
         settingsHash: `${fingerprint(access)}:${fingerprint(refresh)}`,
         baseSettingsHash,
       };
-      // Validate first, persist only on success. A network/rate-limit
-      // failure is reported distinctly and leaves any prior session alone;
-      // an auth failure clears the stored session.
+      // Validate before replacing any prior session: pasting a wrong new
+      // token must not destroy a working login. The one exception is a
+      // refresh rotation: the server may revoke the old refresh token the
+      // moment it issues new ones, so a rotated session is persisted
+      // immediately, before the next network call can fail and lose it.
+      // If validation then fails on auth grounds, the prior session is
+      // restored; on a network failure the rotated session stays.
+      const priorMemo = sessionMemo;
+      const priorMemoHash = sessionMemoSettingsHash;
+      const priorLoggedOut = loggedOutState;
+      let priorStored = null;
+      let persistedRenewed = false;
+      const notePersistedRenewed = () => {
+        if (generationAtStart !== sessionGeneration) return;
+        persistedRenewed = true;
+        loggedOutState = null; // explicit login supersedes the tombstone
+      };
       try {
+        priorStored = await readStoredSession();
         if (!access && refresh) {
-          const renewed = await refreshSession(input, session, {persist: false});
+          const renewed = await refreshSession(input, session, {
+            persist: true, allowLoggedOut: true,
+            generation: generationAtStart,
+          });
           if (!renewed) {
             throw makeError('AUTH_REQUIRED', 'refresh_token 无效或已过期，请重新从浏览器复制');
           }
           session = renewed;
+          notePersistedRenewed();
         }
         let renewedDuringValidate = null;
         const raw = await api(input, '/users/me', {
           auth: true,
           session,
-          persistRefresh: false,
-          onSessionRenewed: (renewed) => { renewedDuringValidate = renewed; },
+          persistRefresh: true,
+          refreshAllowLoggedOut: true,
+          refreshGeneration: generationAtStart,
+          onSessionRenewed: (renewed) => {
+            renewedDuringValidate = renewed;
+            notePersistedRenewed();
+          },
         });
         const me = meIdentity(raw);
         if (!me) {
@@ -1279,37 +1371,71 @@ export default function createPlugin(host) {
           ...(nickname ? {nickname} : {}),
         };
       } catch (error) {
-        if (error?.code === 'AUTH_REQUIRED' && !error.supersededByLogout) {
-          await clearStoredSession();
+        if (error?.code === 'AUTH_REQUIRED' && !error.supersededByLogout
+          && persistedRenewed
+          && generationAtStart === sessionGeneration) {
+          // Auth failure after a rotation had already replaced the prior
+          // session on disk: put the prior session back. Without a
+          // rotation nothing was touched, so the prior session simply
+          // stays as it was.
+          sessionMemo = priorMemo;
+          sessionMemoSettingsHash = priorMemoHash;
+          loggedOutState = priorLoggedOut;
+          try {
+            if (priorStored) {
+              await host.storage?.set(SESSION_KEY,
+                JSON.stringify(priorStored));
+            } else {
+              await host.storage?.remove(SESSION_KEY);
+            }
+          } catch { /* memo restored; storage best-effort */ }
         }
         throw error;
       }
     },
 
     async logout(input) {
+      // Capture the outgoing session BEFORE clearing the memo (reading
+      // sessionMemo after nulling it always yielded null, so a logout
+      // without settings in the input recorded nothing and the resulting
+      // unknown tombstone suppressed every later token).
+      const memoBefore = sessionMemo;
+      const currentHash = settingsHashOf(input || {});
       // Synchronously invalidate in-flight refresh/login persistence and
       // raise the tombstone before any await, so nothing completing
       // during logout can resurrect the session.
       sessionGeneration += 1;
       refreshFlights.clear();
-      loggedOutState = {settingsHash: '', unknown: true};
+      loggedOutState = {
+        settingsHash: currentHash
+          || memoBefore?.baseSettingsHash || memoBefore?.settingsHash || '',
+        unknown: !(currentHash || memoBefore?.baseSettingsHash
+          || memoBefore?.settingsHash),
+        sessionHash: sessionHashOf(memoBefore),
+        observedHash: '',
+      };
       sessionMemo = null;
       sessionMemoSettingsHash = null;
-      const currentHash = settingsHashOf(input || {});
       const stored = await readStoredSession();
       const knownHash = currentHash
-        || sessionMemo?.baseSettingsHash || sessionMemo?.settingsHash
+        || memoBefore?.baseSettingsHash || memoBefore?.settingsHash
         || stored?.baseSettingsHash || stored?.settingsHash || '';
-      // Tombstone: unchanged settings tokens must not immediately log the
-      // user back in. Editing the settings tokens (or logging in again)
-      // clears it. When the host passes no settings at all, suppression is
-      // in-memory only for this process.
-      loggedOutState = {settingsHash: knownHash, unknown: !knownHash};
+      const sessionHash = sessionHashOf(memoBefore)
+        || sessionHashOf(stored) || stored?.sessionHash || '';
+      // Tombstone: the old tokens must not immediately log the user back
+      // in, but filling in different (new) tokens clears it — including
+      // when the host passed no settings to logout, since the outgoing
+      // session's own fingerprint is recorded for comparison.
+      loggedOutState = {
+        settingsHash: knownHash, unknown: !knownHash,
+        sessionHash, observedHash: '',
+      };
       sessionMemo = null;
       sessionMemoSettingsHash = null;
       try {
         await host.storage?.set(SESSION_KEY, JSON.stringify({
           loggedOut: true, settingsHash: knownHash,
+          ...(sessionHash ? {sessionHash} : {}),
         }));
       } catch { /* ignore */ }
       await clearTicket();
@@ -1555,45 +1681,84 @@ export default function createPlugin(host) {
       if (!chapterId) throw makeError('BAD_INPUT', '缺少章节 id');
       const chapterPath = `/chapters/${encodeURIComponent(chapterId)}`;
       const session = await loadSession(input);
-      const fetchChapter = async (ticket) => {
-        const headers = {'X-Reader-Client': 'web-reader-1', 'X-Reader-Token': ticket};
-        if (!session?.access && !session?.refresh) {
-          return api(input, chapterPath, {headers});
+      // Classify a chapter failure instead of treating every 401 as a
+      // stale reader ticket (which blocked the anonymous fallback):
+      //  - ticket: server code/message names the reader ticket -> clear
+      //    it, refetch once, retry the same way;
+      //  - locked: VIP/paid/unlock chapter -> AUTH_REQUIRED, anonymous
+      //    reading cannot help;
+      //  - auth: access_token rejected (token code, or a bare 401) ->
+      //    retry anonymously so free chapters stay readable; only if
+      //    anonymous is also refused is it AUTH_REQUIRED (login chapter).
+      function classifyChapterError(error) {
+        if (!error) return null;
+        const code = String(error.serverCode ?? '');
+        const message = error.serverMessage || '';
+        if (/ticket/i.test(code)
+          || /READER_TICKET|阅读票据|浏览器正常访问/.test(`${code} ${message}`)) {
+          return 'ticket';
         }
+        if (/VIP|PAYMENT|PAID|UNLOCK|SUBSCRIPTION|PREMIUM/i.test(code)
+          || /付费章节|需要解锁|解锁后|会员专享|VIP章节/.test(message)) {
+          return 'locked';
+        }
+        if (error.code === 'AUTH_REQUIRED') return 'auth';
+        return null;
+      }
+      // An auth refusal that explicitly names login/the token, as opposed
+      // to a bare 401 with no code or message (which, anonymously, could
+      // still be a stale ticket the server did not label).
+      function explicitAuthError(error) {
+        const code = String(error?.serverCode ?? '');
+        const message = error?.serverMessage || '';
+        return /UNAUTHORIZED|AUTH|TOKEN|LOGIN/i.test(code)
+          || /登录|登陆|令牌|token|unauthorized/i.test(message);
+      }
+      let ticket = await readerTicket(input);
+      let useAuth = Boolean(session?.access || session?.refresh);
+      let ticketRetried = false;
+      let data;
+      for (;;) {
         try {
-          return await api(input, chapterPath, {auth: true, headers});
+          data = await api(input, chapterPath, {
+            ...(useAuth ? {auth: true} : {}),
+            headers: {
+              'X-Reader-Client': 'web-reader-1',
+              'X-Reader-Token': ticket,
+            },
+          });
+          break;
         } catch (error) {
-          // A ticket failure (401 any, or 403 with a ticket code) is handled
-          // by the outer refetch; only a plain auth failure falls back to
-          // anonymous reading for free chapters.
-          if (isTicketRetryError(error)) throw error;
-          if (error?.code === 'AUTH_REQUIRED') {
-            return api(input, chapterPath, {headers});
+          const kind = classifyChapterError(error);
+          if (kind === 'ticket' && !ticketRetried) {
+            // Stale ticket: clear (only if still the failed one) and
+            // refetch exactly once, then judge the retry on its merits.
+            ticketRetried = true;
+            await clearTicket(ticket);
+            ticket = await readerTicket(input);
+            continue;
+          }
+          if (kind === 'locked') {
+            throw makeError('AUTH_REQUIRED',
+              '这一章需要登录或解锁：先在插件设置里填 access_token，付费章还要在站点上解锁',
+              {status: error.status, serverCode: error.serverCode,
+                serverMessage: error.serverMessage});
+          }
+          if (kind === 'auth' && useAuth) {
+            useAuth = false; // stale access_token: anonymous fallback
+            continue;
+          }
+          if (kind === 'auth' && !ticketRetried
+            && !explicitAuthError(error)) {
+            // Bare anonymous 401: one ticket refetch before concluding
+            // the chapter needs login.
+            ticketRetried = true;
+            await clearTicket(ticket);
+            ticket = await readerTicket(input);
+            continue;
           }
           throw error;
         }
-      };
-      function isTicketRetryError(error) {
-        if (!error) return false;
-        if (error.status === 401) return true;
-        if (error.status === 403) {
-          return /ticket/i.test(String(error.serverCode ?? ''))
-            || /READER_TICKET|阅读票据|浏览器正常访问/.test(error.serverMessage || error.message || '');
-        }
-        return /READER_TICKET|阅读票据|浏览器正常访问/
-          .test(`${error.serverCode ?? ''} ${error.serverMessage || error.message || ''}`);
-      }
-      let ticket = await readerTicket(input);
-      let data;
-      try {
-        data = await fetchChapter(ticket);
-      } catch (error) {
-        if (!isTicketRetryError(error)) throw error;
-        // Stale ticket: clear (only if still the failed one) and refetch
-        // exactly once, then judge the second result on its own merits.
-        await clearTicket(ticket);
-        ticket = await readerTicket(input);
-        data = await fetchChapter(ticket);
       }
       const chapter = (data && typeof data === 'object')
         ? (data.chapter && typeof data.chapter === 'object'

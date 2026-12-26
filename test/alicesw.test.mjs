@@ -219,7 +219,7 @@ const emptyBooksPage = () => jsonResp(
   {total: 0, page: 1, page_size: 24, total_pages: 0, books: []});
 
 test('alicesw 0.1.7: custom domain whitelist, tokens never leave declared hosts', async () => {
-  assert.equal(manifest.version, '0.1.7');
+  assert.equal(manifest.version, '0.1.8');
   const host = hostWith(() => emptyBooksPage());
   const plugin = createPlugin(host);
   for (const bad of [
@@ -1079,4 +1079,291 @@ test('alicesw rescan: login values/fields/data shapes, detail has no undefined',
     if (value && typeof value === 'object') Object.values(value).forEach(scan);
   };
   scan(detail);
+});
+
+// ---- 0.1.8 fixes (mock only, no real tokens) ------------------------------
+
+test('alicesw 0.1.8: unknown logout tombstone only suppresses old tokens', async () => {
+  const host = hostWith(({url, headers}) => {
+    if (url.includes('/users/me')) {
+      return ['Bearer good-token', 'Bearer good-token-2']
+        .includes(headers.Authorization)
+        ? jsonResp({username: 'zzh'}) : rawResp(401, {});
+    }
+    return rawResp(404, {});
+  });
+  const plugin = createPlugin(host);
+  const settings = {accessToken: 'good-token'};
+  assert.equal((await plugin.profile({settings})).loggedIn, true);
+  // Host passes no settings to logout: the outgoing (settings-derived,
+  // never persisted) session must still be recorded via the memo.
+  await plugin.logout({});
+  const tombstone = JSON.parse(host.store.get('alicesw.session'));
+  assert.equal(tombstone.loggedOut, true);
+  assert.ok(tombstone.settingsHash, 'memo hash captured before clearing');
+  assert.ok(tombstone.sessionHash, 'outgoing session fingerprint recorded');
+  const meCalls = host.calls.filter((c) => c.url.includes('/users/me')).length;
+  assert.equal((await plugin.profile({settings})).loggedIn, false,
+    'old tokens stay logged out');
+  assert.equal(host.calls.filter((c) => c.url.includes('/users/me')).length,
+    meCalls);
+  // Clearing settings does not lift the tombstone for the old tokens.
+  assert.equal((await plugin.profile({})).loggedIn, false);
+  assert.equal((await plugin.profile({settings})).loggedIn, false);
+  // A different token filled in afterwards logs in again.
+  assert.equal(
+    (await plugin.profile({settings: {accessToken: 'good-token-2'}}))
+      .loggedIn, true, 'new token after unknown-tombstone logout works');
+
+  // Logout with nothing known at all: first tokens seen are suppressed as
+  // the presumed old ones, different tokens after that are allowed.
+  const host2 = hostWith(({url, headers}) => {
+    if (url.includes('/users/me')) {
+      return ['Bearer good-token', 'Bearer good-token-2']
+        .includes(headers.Authorization)
+        ? jsonResp({username: 'zzh'}) : rawResp(401, {});
+    }
+    return rawResp(404, {});
+  });
+  const plugin2 = createPlugin(host2);
+  await plugin2.logout({});
+  assert.equal((await plugin2.profile({settings})).loggedIn, false);
+  assert.equal(
+    (await plugin2.profile({settings: {accessToken: 'good-token-2'}}))
+      .loggedIn, true, 'unknown tombstone does not suppress forever');
+});
+
+test('alicesw 0.1.8: failed login keeps prior session, rotation persists before network failure', async () => {
+  let meNetworkFails = false;
+  const host = hostWith(({url, headers, body}) => {
+    if (url.includes('/auth/refresh')) {
+      const refresh = JSON.parse(body).refresh_token;
+      if (refresh === 'r-new') {
+        return jsonResp({access_token: 'rotated-token', refresh_token: 'r-rotated'});
+      }
+      if (refresh === 'r-bad-rot') {
+        return jsonResp({access_token: 'bad-rotated', refresh_token: 'r-bad-rotated'});
+      }
+      return rawResp(401, {code: 'INVALID_REFRESH', message: 'bad refresh'});
+    }
+    if (url.includes('/users/me')) {
+      if (meNetworkFails
+        && headers.Authorization === 'Bearer rotated-token') {
+        throw new Error('socket hangup');
+      }
+      return ['Bearer good-token', 'Bearer rotated-token']
+        .includes(headers.Authorization)
+        ? jsonResp({username: 'zzh'})
+        : rawResp(401, {code: 'INVALID_TOKEN', message: '令牌坏了'});
+    }
+    return rawResp(404, {});
+  });
+  const plugin = createPlugin(host);
+  await plugin.login({accessToken: 'good-token'});
+
+  // Pasting a wrong new token must not destroy the working session.
+  await assert.rejects(() => plugin.login({accessToken: 'bad-token'}),
+    (error) => error.code === 'AUTH_REQUIRED');
+  assert.equal(JSON.parse(host.store.get('alicesw.session')).access,
+    'good-token', 'prior session kept after auth-failed login');
+  assert.equal((await plugin.profile({})).loggedIn, true);
+
+  // Auth failure after a rotation also restores the prior session.
+  await assert.rejects(
+    () => plugin.login({accessToken: 'expired', refreshToken: 'r-bad-rot'}),
+    (error) => error.code === 'AUTH_REQUIRED');
+  assert.equal(JSON.parse(host.store.get('alicesw.session')).access,
+    'good-token', 'prior session restored after rotated auth failure');
+  assert.equal((await plugin.profile({})).loggedIn, true);
+
+  // Rotation succeeds, then /users/me hits a network failure: the rotated
+  // session must already be persisted, not lost with the old refresh.
+  meNetworkFails = true;
+  await assert.rejects(
+    () => plugin.login({accessToken: 'expired', refreshToken: 'r-new'}),
+    (error) => error.code === 'NETWORK_ERROR');
+  const stored = JSON.parse(host.store.get('alicesw.session'));
+  assert.equal(stored.access, 'rotated-token');
+  assert.equal(stored.refresh, 'r-rotated');
+  meNetworkFails = false;
+  assert.equal((await plugin.profile({})).loggedIn, true,
+    'rotated session usable after network failure during login');
+
+  // Refresh-only login: same persist-before-validate guarantee.
+  const host2 = hostWith(({url, headers}) => {
+    if (url.includes('/auth/refresh')) {
+      return jsonResp({access_token: 'rotated-token', refresh_token: 'r-rotated'});
+    }
+    if (url.includes('/users/me')) throw new Error('dns failed');
+    return rawResp(404, {});
+  });
+  const plugin2 = createPlugin(host2);
+  await assert.rejects(() => plugin2.login({refreshToken: 'r-new'}),
+    (error) => error.code === 'NETWORK_ERROR');
+  assert.equal(JSON.parse(host2.store.get('alicesw.session')).refresh,
+    'r-rotated', 'refresh-only rotation persisted before network failure');
+});
+
+test('alicesw 0.1.8: read distinguishes ticket, token and locked-chapter 401s', async () => {
+  // Stale access_token (labelled and bare 401 alike): anonymous fallback
+  // reads the free chapter, ticket is not refetched.
+  for (const payload of [
+    {code: 'INVALID_TOKEN', message: '令牌已过期'}, {},
+  ]) {
+    let ticketCount = 0;
+    let chapterCalls = 0;
+    const host = hostWith(({url, headers}) => {
+      if (url.includes('/reader/ticket')) {
+        ticketCount += 1;
+        return ticketOk();
+      }
+      if (url.includes('/chapters/1')) {
+        chapterCalls += 1;
+        return headers.Authorization
+          ? rawResp(401, payload)
+          : jsonResp({can_read: true, content: '<p>免费正文</p>'});
+      }
+      return rawResp(404, {});
+    });
+    const plugin = createPlugin(host);
+    const read = await plugin.read({
+      itemId: '1', chapterId: '1', settings: {accessToken: 'stale-token'}});
+    assert.equal(read.blocks[0].text, '免费正文', JSON.stringify(payload));
+    assert.equal(chapterCalls, 2, 'auth attempt then anonymous retry');
+    assert.equal(ticketCount, 1, 'token 401 does not refetch the ticket');
+  }
+
+  // Ticket-labelled 401 with a session: refetch ticket, keep auth.
+  let ticketCount = 0;
+  const authSeen = [];
+  const ticketHost = hostWith(({url, headers}) => {
+    if (url.includes('/reader/ticket')) {
+      ticketCount += 1;
+      return jsonResp({token: `ticket-${ticketCount}`, expires_in: 1200});
+    }
+    if (url.includes('/chapters/1')) {
+      authSeen.push(headers.Authorization || '');
+      return headers['X-Reader-Token'] === 'ticket-2'
+        ? jsonResp({can_read: true, content: '<p>正文</p>'})
+        : rawResp(401, {code: 'READER_TICKET_EXPIRED', error: '阅读票据失效'});
+    }
+    return rawResp(404, {});
+  });
+  const ticketRead = await createPlugin(ticketHost).read({
+    itemId: '1', chapterId: '1', settings: {accessToken: 'good-token'}});
+  assert.equal(ticketRead.blocks[0].text, '正文');
+  assert.equal(ticketCount, 2);
+  assert.deepEqual(authSeen, ['Bearer good-token', 'Bearer good-token'],
+    'ticket retry keeps the account token');
+
+  // Locked chapter: AUTH_REQUIRED straight away, no anonymous retry.
+  let lockedChapterCalls = 0;
+  const lockedHost = hostWith(({url}) => {
+    if (url.includes('/reader/ticket')) return ticketOk();
+    if (url.includes('/chapters/1')) {
+      lockedChapterCalls += 1;
+      return rawResp(403, {code: 'VIP_REQUIRED', message: '付费章节需要解锁'});
+    }
+    return rawResp(404, {});
+  });
+  await assert.rejects(
+    () => createPlugin(lockedHost).read({
+      itemId: '1', chapterId: '1', settings: {accessToken: 'good-token'}}),
+    (error) => error.code === 'AUTH_REQUIRED'
+      && error.serverCode === 'VIP_REQUIRED');
+  assert.equal(lockedChapterCalls, 1, 'locked chapter skips anonymous retry');
+
+  // Login-required chapter: stale token falls back to anonymous, which is
+  // refused explicitly -> AUTH_REQUIRED, no ticket refetch.
+  let loginTicketCount = 0;
+  const loginHost = hostWith(({url, headers}) => {
+    if (url.includes('/reader/ticket')) {
+      loginTicketCount += 1;
+      return ticketOk();
+    }
+    if (url.includes('/chapters/1')) {
+      return headers.Authorization
+        ? rawResp(401, {code: 'INVALID_TOKEN', message: '令牌已过期'})
+        : rawResp(401, {code: 'LOGIN_REQUIRED', message: '请先登录'});
+    }
+    return rawResp(404, {});
+  });
+  await assert.rejects(
+    () => createPlugin(loginHost).read({
+      itemId: '1', chapterId: '1', settings: {accessToken: 'stale-token'}}),
+    (error) => error.code === 'AUTH_REQUIRED'
+      && error.serverCode === 'LOGIN_REQUIRED');
+  assert.equal(loginTicketCount, 1);
+
+  // Bare anonymous 401 may be an unlabelled stale ticket: refetch once.
+  let bareTicketCount = 0;
+  const bareHost = hostWith(({url, headers}) => {
+    if (url.includes('/reader/ticket')) {
+      bareTicketCount += 1;
+      return jsonResp({token: `ticket-${bareTicketCount}`, expires_in: 1200});
+    }
+    if (url.includes('/chapters/1')) {
+      return headers['X-Reader-Token'] === 'ticket-2'
+        ? jsonResp({can_read: true, content: '<p>正文</p>'})
+        : rawResp(401, {});
+    }
+    return rawResp(404, {});
+  });
+  const bareRead = await createPlugin(bareHost)
+    .read({itemId: '1', chapterId: '1'});
+  assert.equal(bareRead.blocks[0].text, '正文');
+  assert.equal(bareTicketCount, 2);
+});
+
+test('alicesw 0.1.8: host.storage.get may return parsed objects', async () => {
+  let ticketCount = 0;
+  const host = hostWith(({url, headers}) => {
+    if (url.includes('/reader/ticket')) {
+      ticketCount += 1;
+      return ticketOk();
+    }
+    if (url.includes('/chapters/1')) {
+      return jsonResp({can_read: true, content: '<p>正文</p>'});
+    }
+    if (url.includes('/users/me')) {
+      return headers.Authorization === 'Bearer good-token'
+        ? jsonResp({username: 'zzh'}) : rawResp(401, {});
+    }
+    return rawResp(404, {});
+  });
+  // Host variant that returns already-parsed objects from storage.get.
+  const rawGet = host.storage.get;
+  host.storage.get = async (key) => {
+    const value = await rawGet(key);
+    return typeof value === 'string' ? JSON.parse(value) : value;
+  };
+  const plugin = createPlugin(host);
+  await plugin.login({accessToken: 'good-token'});
+  await plugin.read({itemId: '1', chapterId: '1'});
+  assert.equal(ticketCount, 1);
+
+  // Fresh instance: session and ticket both come back as objects.
+  const plugin2 = createPlugin(host);
+  assert.equal((await plugin2.profile({})).loggedIn, true,
+    'object session from storage.get is honoured');
+  const read = await plugin2.read({itemId: '1', chapterId: '1'});
+  assert.equal(read.blocks[0].text, '正文');
+  assert.equal(ticketCount, 1, 'object ticket from storage.get is reused');
+
+  // Object seeded directly (never a string), plus null stays logged out.
+  const host2 = hostWith(({url, headers}) => {
+    if (url.includes('/users/me')) {
+      return headers.Authorization === 'Bearer good-token'
+        ? jsonResp({username: 'zzh'}) : rawResp(401, {});
+    }
+    return rawResp(404, {});
+  });
+  host2.store.set('alicesw.session', {
+    access: 'good-token', refresh: '', origin: 'login',
+    settingsHash: 'seeded', baseSettingsHash: '',
+  });
+  const rawGet2 = host2.storage.get;
+  host2.storage.get = async (key) => (await rawGet2(key)) ?? null;
+  assert.equal(
+    (await createPlugin(host2).profile({})).loggedIn, true);
 });

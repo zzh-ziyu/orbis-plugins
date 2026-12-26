@@ -179,10 +179,10 @@ const tokenOk = { status: 200, headers: {}, body: JSON.stringify({
 const json = (value, status = 200, headers = {}) =>
   ({ status, headers, body: JSON.stringify(value) });
 
-test('manifest declares download/device-login origins and accountProfile, version 0.2.1', () => {
+test('manifest declares download/device-login origins and accountProfile, version 0.2.2', () => {
   const manifest = JSON.parse(readFileSync(
     new URL('../plugins/onedrive/manifest.json', import.meta.url), 'utf8'));
-  assert.equal(manifest.version, '0.2.1');
+  assert.equal(manifest.version, '0.2.2');
   for (const origin of ['https://*.1drv.com', 'https://*.livefilestore.com',
     'https://1drv.ms', 'https://onedrive.com', 'https://microsoft.com',
     'https://graph.microsoft.com', 'https://login.microsoftonline.com',
@@ -784,4 +784,112 @@ test('shape discipline: dedupe, total, omitted optionals, truncated title', asyn
   assert.ok(!('url' in item), 'missing webUrl is omitted, not faked');
   assert.ok(!('lastUpdate' in item), 'invalid date is omitted');
   assert.equal(new Set(item.tags).size, item.tags.length);
+});
+
+
+// --- 0.2.2 regressions ---
+
+const sha16 = (material) =>
+  createHash('sha256').update(material).digest('hex').slice(0, 16);
+
+test('legacy settings-token hash migrates; rotated token wins over settings', async () => {
+  const legacyHash = sha16(['client-1', 'refresh-1'].join('\u0000'));
+  const newHash = sha16(['client-1', 'common', 'global', 'refresh-1'].join('\u0000'));
+  assert.notEqual(legacyHash, newHash);
+
+  // Access token still valid: no refresh, stored hash migrated in place.
+  const storage = new Map([['onedrive.session', JSON.stringify({
+    clientId: 'client-1', settingsTokenHash: legacyHash,
+    accessToken: 'access-1', refreshToken: 'refresh-rotated',
+    expiresAt: Date.now() + 3600_000 })]]);
+  let tokenCalls = 0;
+  const plugin = createPlugin(genericHost(async ({ url }) => {
+    if (url.includes('login.microsoftonline.com')) { tokenCalls += 1; return tokenOk; }
+    return json({ value: [txt] });
+  }, storage));
+  assert.equal((await plugin.latest({ ...input, page: 1 })).items.length, 1);
+  assert.equal(tokenCalls, 0);
+  assert.equal(JSON.parse(storage.get('onedrive.session')).settingsTokenHash, newHash);
+
+  // Access token expired: refresh must use the rotated token, not the
+  // stale settings token the legacy hash was computed from.
+  const bodies = [];
+  const storage2 = new Map([['onedrive.session', JSON.stringify({
+    clientId: 'client-1', tenant: 'common', cloud: 'global',
+    settingsTokenHash: legacyHash, accessToken: 'access-old',
+    refreshToken: 'refresh-rotated', expiresAt: 0 })]]);
+  const plugin2 = createPlugin(genericHost(async ({ url, body }) => {
+    if (url.includes('login.microsoftonline.com')) { bodies.push(body); return tokenOk; }
+    return json({ value: [txt] });
+  }, storage2));
+  assert.equal((await plugin2.latest({ ...input, page: 1 })).items.length, 1);
+  assert.equal(bodies.length, 1);
+  assert.match(bodies[0], /refresh_token=refresh-rotated/);
+  assert.equal(JSON.parse(storage2.get('onedrive.session')).settingsTokenHash, newHash);
+
+  // Legacy logout tombstone still blocks the unchanged settings token.
+  const storage3 = new Map([['onedrive.session', JSON.stringify({
+    loggedOut: true, clientId: 'client-1', settingsTokenHash: legacyHash })]]);
+  const plugin3 = createPlugin(genericHost(async () => json({ value: [txt] }), storage3));
+  assert.deepEqual(await plugin3.profile({ ...input }),
+    { loggedIn: false, message: '已退出登录' });
+  await assert.rejects(plugin3.latest({ ...input, page: 1 }),
+    (e) => e.code === 'AUTH_REQUIRED' && /已退出登录/.test(e.message));
+  assert.equal(JSON.parse(storage3.get('onedrive.session')).settingsTokenHash, newHash);
+});
+
+test('walk cache: paging latest/chapters does not re-walk; key isolates settings', async () => {
+  let childrenCalls = 0;
+  const plugin = createPlugin(genericHost(async ({ url }) => {
+    if (url.includes('login.microsoftonline.com')) return tokenOk;
+    if (url.includes('/children')) {
+      childrenCalls += 1;
+      return json({ value: url.includes('/items/folder1/') ? [txt, epub] : [folder, txt] });
+    }
+    if (url.includes('/items/folder1?')) return json(folder);
+    return json({}, 404);
+  }));
+  await plugin.latest({ ...input, page: 1 });
+  const afterFirstLatest = childrenCalls;
+  assert.ok(afterFirstLatest >= 2, 'first latest walks root + subfolder');
+  await plugin.latest({ ...input, page: 2 });
+  assert.equal(childrenCalls, afterFirstLatest, 'second latest page reuses walk');
+
+  await plugin.chapters({ ...input, itemId: 'd:folder1', page: 1 });
+  const afterFirstChapters = childrenCalls;
+  assert.ok(afterFirstChapters > afterFirstLatest);
+  await plugin.chapters({ ...input, itemId: 'd:folder1', page: 2 });
+  assert.equal(childrenCalls, afterFirstChapters,
+    'second chapters page reuses walk (only item meta is re-fetched)');
+
+  // Different settings token (another account) must not reuse the tree.
+  await plugin.latest({
+    settings: { ...input.settings, refreshToken: 'refresh-other' }, page: 1 });
+  assert.ok(childrenCalls > afterFirstChapters, 'changed settings token re-walks');
+});
+
+test('storage.get returning a parsed object (or null) still loads the session', async () => {
+  const session = {
+    clientId: 'client-1', tenant: 'common', cloud: 'global',
+    settingsTokenHash: sha16(['client-1', 'common', 'global', ''].join('\u0000')),
+    accessToken: 'access-1', refreshToken: 'refresh-9',
+    expiresAt: Date.now() + 3600_000,
+    account: { id: 'a1', displayName: '对象账号' } };
+  let tokenCalls = 0;
+  const host = genericHost(async ({ url }) => {
+    if (url.includes('login.microsoftonline.com')) { tokenCalls += 1; return tokenOk; }
+    if (url.includes('/me?')) return json({ id: 'a1', displayName: '对象账号' });
+    return json({ value: [txt] });
+  });
+  host.storage.get = async () => session; // already-parsed object, not a string
+  const plugin = createPlugin(host);
+  const noToken = { settings: { clientId: 'client-1', rootPath: 'Archive/04_阅读' } };
+  assert.equal((await plugin.latest({ ...noToken, page: 1 })).items.length, 1);
+  assert.equal(tokenCalls, 0, 'stored access token from object session is used');
+  assert.equal((await plugin.profile({ ...noToken })).nickname, '对象账号');
+
+  const nullHost = genericHost(async () => json({ value: [] }));
+  nullHost.storage.get = async () => null;
+  const plugin2 = createPlugin(nullHost);
+  assert.equal((await plugin2.profile({ settings: { clientId: 'client-1' } })).loggedIn, false);
 });

@@ -14,7 +14,7 @@
 export default function createPlugin(host) {
   const API = 'https://api.github.com';
   const PAGE_SIZE = 30;
-  const PLUGIN_VERSION = '0.3.4';
+  const PLUGIN_VERSION = '0.3.5';
   const MEMO_TTL_MS = 600_000; // 10 minutes, same as the host-cache TTL below
   // Hosts declared in manifest.json network origins; an explicit catalog
   // cover URL is only honoured when it points at one of these.
@@ -377,13 +377,18 @@ export default function createPlugin(host) {
   // ID formulas (cover mirror filenames are <book id>.jpg, keep in sync):
   //   book id    = 'b_' + stableHex(title + '\u0000' + author + '\u0000' + firstPath)
   //                title/author normalized as above (author array joined '、'),
-  //                firstPath = normalized files[0] in catalog order (before
-  //                edition sorting), or normalized book.path when files is
-  //                missing. Full 16 hex chars.
+  //                firstPath = first of the normalized file paths sorted in
+  //                plain code-unit (lexicographic) order -- NOT catalog
+  //                order, so reordering files in catalog.json never changes
+  //                the id (or the cover filename). book.path is used when
+  //                files is missing. Full 16 hex chars. Cover sync must
+  //                replicate exactly: sorted(normalized paths)[0].
   //   edition id = 'e_' + stableHex(full normalized path)  (16 hex chars;
   //                hashing only the filename stem collided across books)
   function transform(rawBooks) {
     const books = [];
+    const seenIds = new Set();
+    const seenPaths = new Set();
     let skipped = 0;
     for (const raw of rawBooks) {
       if (!isRecord(raw)) { skipped++; continue; }
@@ -403,6 +408,15 @@ export default function createPlugin(host) {
         if (!files.includes(path)) files.push(path);
       }
       if (!files.length) { skipped++; continue; }
+      // Duplicate entries (same book id, or sharing any file path with an
+      // earlier kept book) keep only the first occurrence.
+      const id = 'b_' + stableHex(
+        title + '\u0000' + author + '\u0000' + [...files].sort()[0]);
+      if (seenIds.has(id) || files.some((path) => seenPaths.has(path))) {
+        skipped++; continue;
+      }
+      seenIds.add(id);
+      for (const path of files) seenPaths.add(path);
       const editions = files.map((path) => {
         const filename = path.split('/').pop();
         return {
@@ -413,13 +427,13 @@ export default function createPlugin(host) {
           format: extensionOf(filename) || 'txt',
         };
       });
-      // Natural order (第2册 before 第10册) for display; the book ID below
-      // still hashes files[0] in catalog order, so sorting editions does
-      // not change book IDs or cover-mirror filenames.
+      // Natural order (第2册 before 第10册) for display only; the book ID
+      // hashes the code-unit-sorted first path (see formula above), which
+      // is independent of both catalog order and this display order.
       editions.sort((a, b) =>
         a.path.localeCompare(b.path, 'zh-CN', { numeric: true, sensitivity: 'base' }));
       books.push({
-        id: 'b_' + stableHex(title + '\u0000' + author + '\u0000' + files[0]),
+        id,
         title,
         // Explicit catalog cover, kept verbatim; honoured in coverUrl()
         // only when it is an https URL on a declared origin. A relative
@@ -466,42 +480,67 @@ export default function createPlugin(host) {
   // writer): validate the full shape transform() produces, and discard the
   // whole entry on any mismatch so a poisoned cache cannot crash listing
   // or stick around. An empty array is not served either (a genuinely
-  // empty catalog simply refetches).
-  function isValidCachedBooks(parsed) {
-    if (!Array.isArray(parsed) || !parsed.length) return false;
+  // empty catalog simply refetches). Duplicate book/edition ids are NOT a
+  // bad shape: later duplicates are dropped before judging, so a cache
+  // written from a catalog with duplicate entries still serves instead of
+  // forcing a cold refetch. Returns the deduped books, or null.
+  function validCachedBooks(parsed) {
+    if (!Array.isArray(parsed) || !parsed.length) return null;
+    const books = [];
     const bookIds = new Set();
     for (const book of parsed) {
-      if (!isRecord(book)) return false;
-      if (!/^b_[0-9a-f]{16}$/.test(book.id || '') || bookIds.has(book.id)) return false;
+      if (isRecord(book) && /^b_[0-9a-f]{16}$/.test(book.id || '') &&
+          bookIds.has(book.id)) continue;
+      if (!isRecord(book)) return null;
+      if (!/^b_[0-9a-f]{16}$/.test(book.id || '')) return null;
       bookIds.add(book.id);
-      if (typeof book.title !== 'string' || !book.title) return false;
+      if (typeof book.title !== 'string' || !book.title) return null;
       for (const field of ['cover', 'author', 'category', 'status', 'note',
         'chapters', 'last', 'archived_on']) {
-        if (typeof book[field] !== 'string') return false;
+        if (typeof book[field] !== 'string') return null;
       }
-      if (book.note.length > 8000) return false;
+      if (book.note.length > 8000) return null;
       if (!Array.isArray(book.authors) ||
-          !book.authors.every((a) => typeof a === 'string')) return false;
+          !book.authors.every((a) => typeof a === 'string')) return null;
       if (!Array.isArray(book.tags) ||
-          !book.tags.every((t) => typeof t === 'string')) return false;
+          !book.tags.every((t) => typeof t === 'string')) return null;
       if (book.chars !== undefined &&
           !(typeof book.chars === 'number' && Number.isFinite(book.chars) && book.chars >= 0)) {
-        return false;
+        return null;
       }
-      if (!Array.isArray(book.editions) || !book.editions.length) return false;
+      if (!Array.isArray(book.editions) || !book.editions.length) return null;
       const editionIds = new Set();
+      const editions = [];
       for (const edition of book.editions) {
-        if (!isRecord(edition)) return false;
-        if (!/^e_[0-9a-f]{16}$/.test(edition.id || '') || editionIds.has(edition.id)) return false;
+        if (isRecord(edition) && /^e_[0-9a-f]{16}$/.test(edition.id || '') &&
+            editionIds.has(edition.id)) continue;
+        if (!isRecord(edition)) return null;
+        if (!/^e_[0-9a-f]{16}$/.test(edition.id || '')) return null;
         editionIds.add(edition.id);
-        if (typeof edition.title !== 'string' || !edition.title) return false;
-        if (typeof edition.filename !== 'string' || !edition.filename) return false;
+        if (typeof edition.title !== 'string' || !edition.title) return null;
+        if (typeof edition.filename !== 'string' || !edition.filename) return null;
         if (typeof edition.path !== 'string' || !edition.path ||
-            normalizePath(edition.path) !== edition.path) return false;
-        if (edition.format !== undefined && typeof edition.format !== 'string') return false;
+            normalizePath(edition.path) !== edition.path) return null;
+        if (edition.format !== undefined && typeof edition.format !== 'string') return null;
+        editions.push(edition);
       }
+      if (!editions.length) return null;
+      books.push(editions.length === book.editions.length
+        ? book : { ...book, editions });
     }
-    return true;
+    return books.length ? books : null;
+  }
+
+  // host.cache.get (this plugin's only persisted read; it uses no
+  // host.storage) may hand back the stored JSON string, an already-parsed
+  // value (array), or null/undefined -- accept string|array|null alike.
+  function parseCachedBooks(cached) {
+    let parsed = cached;
+    if (typeof cached === 'string') {
+      if (!cached) return null;
+      try { parsed = JSON.parse(cached); } catch { return null; }
+    }
+    return validCachedBooks(parsed);
   }
 
   let booksMemo = null;
@@ -522,10 +561,7 @@ export default function createPlugin(host) {
     let cachedBooks = null;
     try {
       const cached = await host.cache?.get(cacheKey, { encoding: 'utf8' });
-      if (typeof cached === 'string' && cached) {
-        const parsed = JSON.parse(cached);
-        if (isValidCachedBooks(parsed)) cachedBooks = parsed;
-      }
+      cachedBooks = parseCachedBooks(cached);
     } catch { /* cache is optional (Orbis v0.1.2+) and may be corrupt */ }
 
     if (cachedBooks) {
@@ -578,8 +614,8 @@ export default function createPlugin(host) {
   //    library; any other library gets no cover (host placeholder, no
   //    broken image, no cross-library covers). coverRepo 'none' disables.
   // Privacy, honestly: hashed filenames only avoid listing book titles in
-  // plain text. Anyone who guesses a book's title, author and first file
-  // path can recompute its id and fetch that cover; treat covers as public.
+  // plain text. Anyone who guesses a book's title, author and sorted-first
+  // file path can recompute its id and fetch that cover; treat covers as public.
   function coverUrl(input, book) {
     const { repo, coverRepo } = config(input);
     if (coverRepo === 'none') return '';

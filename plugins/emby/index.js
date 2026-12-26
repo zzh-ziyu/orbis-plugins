@@ -45,7 +45,7 @@
 //   POST|DELETE /emby/Users/{userId}/FavoriteItems/{itemId}
 /** @param {import('../../../orbis-connector-starter/sdk/fanfan.d.ts').Host} host */
 export default function createPlugin(host) {
-  const VERSION = '0.1.5';
+  const VERSION = '0.1.6';
   const DEFAULT_SERVER = 'https://c2.zdz.plus';
   const PAGE_SIZE = 24;
   const CHAPTER_PAGE = 200;
@@ -61,8 +61,11 @@ export default function createPlugin(host) {
   // bound to server + user + query + credential fingerprint.
   const PAGE_CACHE_TTL_MS = 5 * 60 * 1000;
   const PAGE_CACHE_MAX = 8;
-  // Enough to fill a page even if the server caps Limit at 1.
-  const MAX_CONTINUATION_REQUESTS = 250;
+  // Cap continuation requests per page fetch: a server that caps Limit
+  // at 1 (or ignores paging) must not amplify one page into hundreds of
+  // requests. If the budget runs out before the page/total is filled,
+  // the result carries the existing partial/truncated warning instead.
+  const MAX_CONTINUATION_REQUESTS = 5;
   const TYPE_WHITELIST = {movie: 'Movie', series: 'Series'};
 
   function text(value, max) {
@@ -230,10 +233,14 @@ export default function createPlugin(host) {
 
   // --- storage helpers ------------------------------------------------------
 
+  // Host storage.get may return the stored JSON string or an already
+  // parsed object (host-dependent); accept string | object | null.
   async function storageGetJson(key) {
     try {
       const raw = await host.storage?.get(key);
-      return raw ? JSON.parse(raw) : null;
+      if (!raw) return null;
+      if (typeof raw === 'object') return raw;
+      return typeof raw === 'string' ? JSON.parse(raw) : null;
     } catch { return null; }
   }
 
@@ -261,7 +268,7 @@ export default function createPlugin(host) {
     if (deviceIdMemo) return deviceIdMemo;
     let stored = null;
     try { stored = await host.storage?.get(DEVICE_ID_KEY); } catch { /* ignore */ }
-    if (stored && /^[A-Za-z0-9-]{8,64}$/.test(stored)) {
+    if (typeof stored === 'string' && /^[A-Za-z0-9-]{8,64}$/.test(stored)) {
       deviceIdMemo = stored;
       return deviceIdMemo;
     }
@@ -557,7 +564,8 @@ export default function createPlugin(host) {
 
   // List fields stay lean: no Overview (detail fetches it), no People.
   const ITEM_FIELDS = 'Genres,ProductionYear,CommunityRating,'
-    + 'RunTimeTicks,DateCreated,RecursiveItemCount,ImageTags';
+    + 'RunTimeTicks,DateCreated,DateLastMediaAdded,RecursiveItemCount,'
+    + 'ChildCount,ImageTags,BackdropImageTags';
 
   // --- pagination -----------------------------------------------------------
   //
@@ -631,9 +639,9 @@ export default function createPlugin(host) {
 
   // Serve one page from a cache entry, extending it with continuation
   // requests when the page reaches past what is cached.
-  async function serveFromCache(key, entry, pageNumber, size, fetchPage) {
+  async function serveFromCache(key, entry, pageNumber, size, fetchPage, attemptsUsed = 0) {
     const offset = (pageNumber - 1) * size;
-    let attempts = 0;
+    let attempts = attemptsUsed;
     while (offset + size > entry.baseOffset + entry.items.length
       && !entry.complete && !entry.exhausted
       && attempts < MAX_CONTINUATION_REQUESTS) {
@@ -762,7 +770,9 @@ export default function createPlugin(host) {
         complete: Boolean(total) && offset + collected.length >= total,
         exhausted,
       };
-      return serveFromCache(key, entry, pageNumber, size, fetchPage);
+      // Carry the spent budget over so one page fetch never exceeds
+      // MAX_CONTINUATION_REQUESTS continuation requests in total.
+      return serveFromCache(key, entry, pageNumber, size, fetchPage, attempts);
     }
     const reachable = offset + collected.length;
     let warning = '';
@@ -1396,6 +1406,9 @@ export default function createPlugin(host) {
       `/emby/Users/${encodeURIComponent(current.userId)}`
       + `/FavoriteItems/${encodeURIComponent(itemId)}`,
       {method: expected ? 'POST' : 'DELETE'});
+    // Favorite state changed: drop cached list pages so library/latest
+    // re-request instead of showing the stale favorite state.
+    pageCache.clear();
     // Read back to confirm the sync actually landed.
     try {
       const item = await fetchItem(input, current, itemId);

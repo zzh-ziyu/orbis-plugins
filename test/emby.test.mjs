@@ -33,6 +33,7 @@ function mockHost({
   emptyDetail = false,
   listHandler = null,
   networkError = 'socket hang up',
+  storageAsObject = false,
 } = {}) {
   const store = new Map();
   const calls = [];
@@ -43,7 +44,13 @@ function mockHost({
     runtime: {platform: 'test', apiVersion: '0.1', unrestricted, userAgent: 'test'},
     error: (code, message) => Object.assign(new Error(message), {code}),
     storage: {
-      get: async (key) => store.get(key) ?? null,
+      // storageAsObject simulates a host whose storage.get returns the
+      // already-parsed object instead of the stored JSON string.
+      get: async (key) => {
+        const value = store.get(key) ?? null;
+        if (!storageAsObject || typeof value !== 'string') return value;
+        try { return JSON.parse(value); } catch { return value; }
+      },
       set: async (key, value) => { store.set(key, value); },
       remove: async (key) => { store.delete(key); },
     },
@@ -132,7 +139,7 @@ function mockHost({
 
 test('emby plugin manifest and methods validate', () => {
   validateManifest(manifest, {unrestricted: true});
-  assert.equal(manifest.version, '0.1.5');
+  assert.equal(manifest.version, '0.1.6');
   assert.deepEqual(manifest.permissions.network.origins, ['https://c2.zdz.plus']);
   assert.match(manifest.description, /信任模式/);
   assert.match(manifest.description, /仅登录时回退/);
@@ -157,7 +164,7 @@ test('emby login, browse, detail, chapters, resolve, favorites', async () => {
     'http://192.168.1.10:8096/emby/Users/AuthenticateByName'));
   // Per-install random DeviceId, Version matches the manifest.
   assert.match(host.calls[0].headers['X-Emby-Authorization'],
-    /DeviceId="orbis-[^"]+", Version="0\.1\.5"/);
+    /DeviceId="orbis-[^"]+", Version="0\.1\.6"/);
   assert.doesNotMatch(host.calls[0].headers['X-Emby-Authorization'],
     /orbis-emby-plugin/);
 
@@ -689,4 +696,90 @@ test('logout is effective and profile carries the account identity', async () =>
     plugin.latest({page: 1, settings}),
     (error) => error.code === 'AUTH_REQUIRED');
   assert.equal(host.calls.length, callsAfterLogout); // token never reused
+});
+
+test('continuation requests are capped when the server ignores paging', async () => {
+  const settings = {server: 'https://a.example.org'};
+  const all = manyItems(60);
+  const listCalls = (host) => host.calls
+    .filter((call) => call.url.includes('/Items?')).length;
+
+  // Limit capped at 1: filling a 24-item page would need 23 extra
+  // requests; the budget clamps it and the short page warns.
+  const cappedHost = mockHost({
+    listHandler: (url) => {
+      const start = Number(url.searchParams.get('StartIndex'));
+      return {Items: all.slice(start, start + 1), TotalRecordCount: 60};
+    },
+  });
+  const capped = createPlugin(cappedHost);
+  await capped.login({settings, values: {username: 'zhang', password: 'secret'}});
+  const cappedPage = await capped.latest({page: 1, settings});
+  assert.equal(listCalls(cappedHost), 6); // 1 initial + 5 continuation max
+  assert.equal(cappedPage.items.length, 6);
+  assert.equal(cappedPage.total, 60);
+  assert.match(cappedPage.warning, /共 60 条/);
+  assert.equal(cappedPage.message, cappedPage.warning);
+
+  // Overshoot + duplicates: server ignores StartIndex/Limit and always
+  // returns the same first 30 of 60. Extending past the cache must stop
+  // (duplicate rows) with a truncated warning, not loop.
+  const dupHost = mockHost({
+    listHandler: () => ({Items: all.slice(0, 30), TotalRecordCount: 60}),
+  });
+  const dup = createPlugin(dupHost);
+  await dup.login({settings, values: {username: 'zhang', password: 'secret'}});
+  await dup.latest({page: 1, settings});
+  const dupPage2 = await dup.latest({page: 2, settings});
+  assert.ok(listCalls(dupHost) <= 6, `list calls ${listCalls(dupHost)}`);
+  assert.match(dupPage2.warning, /共 60 条，但只取到 30 条/);
+});
+
+test('favorite change clears the list cache and list fields are complete', async () => {
+  const all = [movie, ...manyItems(59)
+    .map((item) => ({...item, Id: String(Number(item.Id) + 1000)}))];
+  const host = mockHost({
+    // Overshoot page 1 populates the local-pagination cache.
+    listHandler: () => ({Items: all, TotalRecordCount: all.length}),
+  });
+  const plugin = createPlugin(host);
+  const settings = {server: 'https://a.example.org'};
+  await plugin.login({settings, values: {username: 'zhang', password: 'secret'}});
+  const listCalls = () => host.calls
+    .filter((call) => call.url.includes('/Items?')).length;
+
+  await plugin.latest({page: 1, settings});
+  await plugin.latest({page: 2, settings});
+  assert.equal(listCalls(), 1); // page 2 served from cache
+  const fields = decodeURIComponent(
+    host.calls.find((call) => call.url.includes('/Items?')).url);
+  for (const field of ['ChildCount', 'BackdropImageTags', 'DateLastMediaAdded']) {
+    assert.match(fields, new RegExp(field));
+  }
+
+  await plugin.addToLibrary({itemId: '101', settings});
+  await plugin.latest({page: 1, settings});
+  assert.equal(listCalls(), 2); // re-requested after favorite change
+  await plugin.latest({page: 2, settings});
+  assert.equal(listCalls(), 2); // cache repopulated
+
+  await plugin.removeFromLibrary({itemId: '101', settings});
+  const library = await plugin.library({page: 1, settings});
+  assert.ok(library.items.length > 0);
+  assert.equal(listCalls(), 3); // library also re-requests, no stale state
+});
+
+test('storage.get returning a parsed object still yields the session', async () => {
+  const host = mockHost({storageAsObject: true});
+  const settings = {server: 'https://a.example.org'};
+  const first = createPlugin(host);
+  await first.login({settings, values: {username: 'zhang', password: 'secret'}});
+  // Fresh instance: no in-memory memo, session must come from storage,
+  // where get returns an object rather than a JSON string.
+  const second = createPlugin(host);
+  const profile = await second.profile({settings});
+  assert.equal(profile.loggedIn, true);
+  assert.equal(profile.username, 'Zhang');
+  const latest = await second.latest({page: 1, settings});
+  assert.equal(latest.items.length, 2);
 });

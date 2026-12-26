@@ -61,6 +61,11 @@ export default function createPlugin(host) {
   let sessionSaveError = null;
   let cryptoFallback = false;
   let ownDriveCache = { key: '', id: null };
+  // Short-TTL memo of recursive walks so paging latest/chapters does not
+  // re-walk the tree (up to 60/120 Graph pages) on every page.
+  const WALK_CACHE_TTL_MS = 60_000;
+  const WALK_CACHE_MAX = 20;
+  const walkCache = new Map();
 
   function makeError(code, message, extra) {
     if (typeof host?.error === 'function') return host.error(code, message, extra);
@@ -206,7 +211,11 @@ export default function createPlugin(host) {
     try {
       if (typeof host.storage?.get !== 'function') return null;
       const raw = await host.storage.get(SESSION_KEY);
-      const parsed = raw ? JSON.parse(raw) : null;
+      // Hosts differ: storage.get may return the stored string or an
+      // already-parsed object (or null). Accept both.
+      const parsed = typeof raw === 'string'
+        ? (raw ? JSON.parse(raw) : null)
+        : (raw && typeof raw === 'object' ? raw : null);
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
         sessionMemo = parsed;
         return parsed;
@@ -238,6 +247,7 @@ export default function createPlugin(host) {
   async function clearSession(tombstone) {
     sessionMemo = tombstone || null;
     tokenFlights.clear();
+    walkCache.clear();
     ownDriveCache = { key: '', id: null };
     try {
       if (tombstone && typeof host.storage?.set === 'function') {
@@ -292,8 +302,14 @@ export default function createPlugin(host) {
     return 'fnv:' + h1.toString(16) + '.' + h2.toString(16) + '.' + s.length;
   }
 
-  async function settingsTokenHash(cfg) {
-    const material = [cfg.clientId, cfg.tenant, cfg.cloud, cfg.refreshToken].join('\u0000');
+  async function settingsTokenHash(cfg, legacy = false) {
+    // Legacy (pre-tenant/cloud) material was [clientId, refreshToken];
+    // sessions stored by older versions carry that hash and must still
+    // match, or the rotated refresh token would be discarded in favour
+    // of the stale settings token (upgrade = logged out).
+    const material = (legacy
+      ? [cfg.clientId, cfg.refreshToken]
+      : [cfg.clientId, cfg.tenant, cfg.cloud, cfg.refreshToken]).join('\u0000');
     try {
       if (typeof host.crypto?.sha256 !== 'function') throw new Error('no crypto');
       return (await host.crypto.sha256(material, 'hex')).slice(0, 16);
@@ -301,6 +317,22 @@ export default function createPlugin(host) {
       cryptoFallback = true;
       return fingerprint(material);
     }
+  }
+
+  // Resolve the current settings-token hash against a stored session.
+  // Returns { hash, matches }: matches is true when the stored hash is
+  // the current hash OR the legacy hash; a legacy match is migrated in
+  // place to the current hash so later reads take the fast path.
+  async function resolveSettingsHash(cfg, stored) {
+    const hash = await settingsTokenHash(cfg);
+    if (!stored?.settingsTokenHash || stored.settingsTokenHash === hash) {
+      return { hash, matches: stored?.settingsTokenHash === hash };
+    }
+    const legacy = await settingsTokenHash(cfg, true);
+    if (stored.settingsTokenHash !== legacy) return { hash, matches: false };
+    stored.settingsTokenHash = hash;
+    await saveSession(stored);
+    return { hash, matches: true };
   }
 
   function sessionMatchesCfg(session, cfg) {
@@ -406,12 +438,12 @@ export default function createPlugin(host) {
   async function accessToken(input, forceRefresh = false) {
     const cfg = config(input);
     const stored = await loadSession();
-    const hash = await settingsTokenHash(cfg);
+    const { hash, matches: hashMatches } = await resolveSettingsHash(cfg, stored);
     if (stored?.loggedOut) {
       const sameBinding = stored.clientId === cfg.clientId &&
         (stored.tenant || 'common') === cfg.tenant &&
         (stored.cloud || 'global') === cfg.cloud;
-      if (sameBinding && stored.settingsTokenHash === hash) {
+      if (sameBinding && hashMatches) {
         throw makeError('AUTH_REQUIRED',
           '已退出登录：设置里仍填有刷新令牌，未自动恢复登录；' +
           '重新点登录授权，或删掉/更换设置里的刷新令牌');
@@ -420,8 +452,7 @@ export default function createPlugin(host) {
       await clearSession(null);
     }
     const sameBinding = sessionMatchesCfg(stored, cfg);
-    const settingsReplaced = Boolean(cfg.refreshToken) &&
-      stored?.settingsTokenHash !== hash;
+    const settingsReplaced = Boolean(cfg.refreshToken) && !hashMatches;
     if (!forceRefresh && sameBinding && !settingsReplaced &&
         stored.accessToken && stored.expiresAt > Date.now() + 60_000) {
       return stored.accessToken;
@@ -632,7 +663,7 @@ export default function createPlugin(host) {
   // Bounded breadth-first walk below a starting folder (ref null = the
   // configured rootPath / drive root). Caps depth, folder listings, total
   // Graph pages and collected items; truncated reports any cap hit.
-  async function walk(input, startRef, { maxDepth, maxFolders, pageBudget, maxItems }) {
+  async function walkUncached(input, startRef, { maxDepth, maxFolders, pageBudget, maxItems }) {
     const budget = { pagesLeft: pageBudget };
     const queue = [{ ref: startRef, depth: 0, relPath: '' }];
     const visited = new Set();
@@ -674,6 +705,45 @@ export default function createPlugin(host) {
       }
     }
     return { items, truncated };
+  }
+
+  // Cached walk: same account/start/bounds within the TTL reuse the
+  // result (paging must not re-walk). Auth is validated first so a
+  // cached tree is never served after logout/expiry; the key isolates
+  // client/tenant/cloud, settings token, account/refresh identity,
+  // rootPath and the start item. Directory changes surface after <=60s.
+  async function walk(input, startRef, bounds) {
+    const cfg = config(input);
+    await accessToken(input);
+    const stored = await loadSession();
+    const identity = accountKey(stored?.account) ||
+      fingerprint(stored?.refreshToken || cfg.refreshToken || '');
+    const key = [cfg.clientId, cfg.tenant, cfg.cloud,
+      await settingsTokenHash(cfg), identity, cfg.rootPath,
+      startRef ? (startRef.driveId || '') + '\u0000' + startRef.id : 'root',
+      bounds.maxDepth, bounds.maxFolders, bounds.pageBudget, bounds.maxItems,
+    ].join('\u0000');
+    const now = Date.now();
+    for (const [k, entry] of walkCache) {
+      if (entry.expiresAt <= now) walkCache.delete(k);
+    }
+    let entry = walkCache.get(key);
+    if (!entry) {
+      entry = {
+        expiresAt: now + WALK_CACHE_TTL_MS,
+        promise: walkUncached(input, startRef, bounds).catch((error) => {
+          if (walkCache.get(key) === entry) walkCache.delete(key);
+          throw error;
+        }),
+      };
+      walkCache.set(key, entry);
+      while (walkCache.size > WALK_CACHE_MAX) {
+        walkCache.delete(walkCache.keys().next().value);
+      }
+    }
+    const { items, truncated } = await entry.promise;
+    // Copies: callers sort/annotate rows and must not mutate the cache.
+    return { items: items.map((item) => ({ ...item })), truncated };
   }
 
   // --- item mapping ----------------------------------------------------------
@@ -1018,11 +1088,10 @@ export default function createPlugin(host) {
       return { loggedIn: false, message: text(error?.message, 200) };
     }
     const stored = await loadSession();
-    const hash = await settingsTokenHash(cfg);
+    const { matches: hashMatches } = await resolveSettingsHash(cfg, stored);
     if (stored?.loggedOut && stored.clientId === cfg.clientId &&
         (stored.tenant || 'common') === cfg.tenant &&
-        (stored.cloud || 'global') === cfg.cloud &&
-        stored.settingsTokenHash === hash) {
+        (stored.cloud || 'global') === cfg.cloud && hashMatches) {
       return { loggedIn: false, message: '已退出登录' };
     }
     const hasCredentials = Boolean(cfg.refreshToken) ||

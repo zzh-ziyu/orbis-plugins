@@ -109,8 +109,8 @@ function defaultHandler(state = {}) {
 
 const tokenSettings = { repo: 'someone/novel-library', branch: 'main', githubToken: 'mock-token-1' };
 
-test('manifest is 0.3.4 and declares the LFS media origin', () => {
-  assert.equal(manifest.version, '0.3.4');
+test('manifest is 0.3.5 and declares the LFS media origin', () => {
+  assert.equal(manifest.version, '0.3.5');
   assert.ok(manifest.permissions.network.origins.includes('https://media.githubusercontent.com'));
 });
 
@@ -229,7 +229,7 @@ test('switching tokens does not serve the previous identity cache', async () => 
   assert.equal(keys.length, 2);
   assert.notEqual(keys[0], keys[1]);
   for (const key of keys) {
-    assert.match(key, /:v0\.3\.4:/);
+    assert.match(key, /:v0\.3\.5:/);
     assert.doesNotMatch(key, /mock-token/);
   }
   const catalogCalls = host.calls.filter((call) => call.url.includes('/contents/catalog.json'));
@@ -695,4 +695,73 @@ test('network failures surface as NETWORK_ERROR', async () => {
   const malformed = createPlugin(mockHost(() => null));
   await assert.rejects(malformed.latest({ page: 1, settings: tokenSettings }),
     (error) => error.code === 'NETWORK_ERROR');
+});
+
+test('book id hashes sorted-first path: files order does not change id', async () => {
+  const files = ['已完结/《多册书》/第2册.txt', '已完结/《多册书》/第10册.txt',
+    '已完结/《多册书》/第1册.txt'];
+  const mk = (fs) => createPlugin(mockHost(defaultHandler({ catalog: [
+    { title: '多册书', author: '作者甲', files: fs }] })));
+  const a = await mk(files).latest({ page: 1, settings: tokenSettings });
+  const b = await mk([...files].reverse()).latest({ page: 1, settings: tokenSettings });
+  assert.equal(a.items[0].id, b.items[0].id);
+});
+
+test('duplicate catalog entries dedupe by id or shared path, first wins', async () => {
+  const catalog = [
+    { title: '甲书', author: '作者甲', files: ['已完结/《甲书》/a.txt', '已完结/《甲书》/b.txt'] },
+    // Exact duplicate.
+    { title: '甲书', author: '作者甲', files: ['已完结/《甲书》/a.txt', '已完结/《甲书》/b.txt'] },
+    // Same id (same title/author/sorted-first path), extra edition: dropped.
+    { title: '甲书', author: '作者甲', files: ['已完结/《甲书》/a.txt', '已完结/《甲书》/c.txt'] },
+    // Different book sharing a file path: dropped.
+    { title: '乙书', author: '作者乙', files: ['已完结/《甲书》/b.txt'] },
+    { title: '丙书', author: '作者丙', files: ['已完结/《丙书》/a.txt'] },
+  ];
+  const plugin = createPlugin(mockHost(defaultHandler({ catalog })));
+  const { items } = await plugin.latest({ page: 1, settings: tokenSettings });
+  assert.deepEqual(items.map((item) => item.title).sort(), ['丙书', '甲书']);
+  const kept = items.find((item) => item.title === '甲书');
+  const { items: chapters } = await plugin.chapters(
+    { page: 1, itemId: kept.id, settings: tokenSettings });
+  assert.equal(chapters.length, 2); // first occurrence's editions, no c.txt
+});
+
+test('cache with duplicate book ids serves deduped, no cold refetch', async () => {
+  const sharedCache = new Map();
+  const first = createPlugin(mockHost(defaultHandler(), sharedCache));
+  await first.latest({ page: 1, settings: tokenSettings });
+  const [key] = [...sharedCache.keys()];
+  const stored = JSON.parse(sharedCache.get(key));
+  stored.push(stored[0], stored[0]); // duplicate ids in cache
+  sharedCache.set(key, JSON.stringify(stored));
+
+  const host = mockHost(defaultHandler(), sharedCache);
+  const plugin = createPlugin(host);
+  const { items } = await plugin.latest({ page: 1, settings: tokenSettings });
+  assert.equal(items.length, 5);
+  assert.equal(new Set(items.map((item) => item.id)).size, 5);
+  assert.equal(host.calls.filter((c) => c.url.includes('/contents/catalog.json')).length, 0);
+});
+
+test('cache.get returning parsed object (not string) is accepted', async () => {
+  const sharedCache = new Map();
+  const first = createPlugin(mockHost(defaultHandler(), sharedCache));
+  await first.latest({ page: 1, settings: tokenSettings });
+  const [key] = [...sharedCache.keys()];
+  sharedCache.set(key, JSON.parse(sharedCache.get(key))); // already-parsed array
+
+  const host = mockHost(defaultHandler(), sharedCache);
+  const plugin = createPlugin(host);
+  const { items } = await plugin.latest({ page: 1, settings: tokenSettings });
+  assert.equal(items.length, 5);
+  assert.equal(host.calls.filter((c) => c.url.includes('/contents/catalog.json')).length, 0);
+
+  // null / junk object returns fall through to a fresh fetch, never crash.
+  for (const junk of [null, undefined, { books: [] }, 42]) {
+    sharedCache.set(key, junk);
+    const fresh = createPlugin(mockHost(defaultHandler(), sharedCache));
+    const refetched = await fresh.latest({ page: 1, settings: tokenSettings });
+    assert.equal(refetched.items.length, 5, String(junk));
+  }
 });
