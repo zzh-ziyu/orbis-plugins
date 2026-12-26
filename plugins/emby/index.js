@@ -32,11 +32,9 @@ export default function createPlugin(host) {
   }
 
   function server(input) {
-    let raw = text(input?.settings?.server);
-    if (!raw) {
-      throw host.error('BAD_INPUT',
-        '先在插件设置里填 Emby 服务器地址，例如 http://192.168.1.10:8096');
-    }
+    // Settings defaults may not be passed on every call (notably login),
+    // so fall back to the default server when the field is empty.
+    let raw = text(input?.settings?.server) || 'https://c2.zdz.plus';
     if (!/^https?:\/\//i.test(raw)) raw = 'http://' + raw;
     raw = raw.replace(/\/+$/, '').replace(/\/emby$/i, '');
     const isPublicHttps = /^https:\/\/[^/]+/i.test(raw)
@@ -83,7 +81,7 @@ export default function createPlugin(host) {
     return current;
   }
 
-  async function request(input, current, path, {method = 'GET', body} = {}) {
+  async function request(input, current, path, {method = 'GET', body, authMessage} = {}) {
     const base = current?.server || server(input);
     const response = await host.request({
       url: base + path,
@@ -97,7 +95,7 @@ export default function createPlugin(host) {
       ...(body !== undefined ? {body: JSON.stringify(body)} : {}),
     });
     if (response.status === 401) {
-      throw host.error('AUTH_REQUIRED', 'Emby 登录已失效，请重新登录');
+      throw host.error('AUTH_REQUIRED', authMessage || 'Emby 登录已失效，请重新登录');
     }
     if (response.status === 403) throw host.error('ACCESS_DENIED', 'Emby 拒绝访问');
     if (response.status === 404) throw host.error('NOT_FOUND', 'Emby 上找不到这个内容');
@@ -222,14 +220,15 @@ export default function createPlugin(host) {
     },
 
     async login(input) {
-      const values = input?.values || input || {};
+      const values = input?.values || input?.fields || input?.data || input || {};
       const username = text(values.username);
       const password = String(values.password ?? '');
       if (!username) throw host.error('BAD_INPUT', '请输入 Emby 用户名');
       const base = server(input);
       const data = await request(input, {server: base},
         '/emby/Users/AuthenticateByName',
-        {method: 'POST', body: {Username: username, Pw: password}});
+        {method: 'POST', body: {Username: username, Pw: password},
+          authMessage: 'Emby 用户名或密码不对，请核对后重试'});
       if (!data?.AccessToken || !data?.User?.Id) {
         throw host.error('AUTH_REQUIRED', 'Emby 登录失败，请检查用户名和密码');
       }
