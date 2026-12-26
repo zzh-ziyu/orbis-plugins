@@ -139,11 +139,14 @@ function mockHost({
 
 test('emby plugin manifest and methods validate', () => {
   validateManifest(manifest, {unrestricted: true});
-  assert.equal(manifest.version, '0.1.7');
+  assert.equal(manifest.version, '0.1.8');
   assert.deepEqual(manifest.permissions.network.origins, ['https://c2.zdz.plus']);
   assert.match(manifest.description, /信任模式/);
   assert.match(manifest.description, /仅登录时回退/);
-  assert.match(manifest.description, /不会自动连接默认服务器/);
+  assert.match(manifest.description, /会话绑定的服务器/);
+  assert.match(manifest.description, /未登录不会自动连接默认服务器/);
+  assert.match(manifest.description, /发现页默认显示最近上映的电影/);
+  assert.match(manifest.description, /分类按媒体库划分/);
   assert.match(manifest.description, /API 密钥/);
   const plugin = createPlugin(mockHost());
   validateMethods(plugin, manifest);
@@ -164,7 +167,7 @@ test('emby login, browse, detail, chapters, resolve, favorites', async () => {
     'http://192.168.1.10:8096/emby/Users/AuthenticateByName'));
   // Per-install random DeviceId, Version matches the manifest.
   assert.match(host.calls[0].headers['X-Emby-Authorization'],
-    /DeviceId="orbis-[^"]+", Version="0\.1\.7"/);
+    /DeviceId="orbis-[^"]+", Version="0\.1\.8"/);
   assert.doesNotMatch(host.calls[0].headers['X-Emby-Authorization'],
     /orbis-emby-plugin/);
 
@@ -185,7 +188,23 @@ test('emby login, browse, detail, chapters, resolve, favorites', async () => {
   assert.doesNotMatch(decodeURIComponent(listCall.url), /Overview/);
 
   const filters = await plugin.filters({settings});
-  assert.deepEqual(Object.keys(filters.library.options), ['lib-movies', 'lib-tv']);
+  validateResult('filters', filters, manifest, {}, {unrestricted: true});
+  assert.deepEqual(Object.keys(filters), ['items']);
+  assert.deepEqual(Object.keys(filters.items), ['library', 'type', 'sort']);
+  assert.equal(filters.items.library.title, '分类');
+  assert.equal(filters.items.library.default, '');
+  assert.deepEqual(filters.items.library.options,
+    {'': '全部', 'lib-movies': '电影', 'lib-tv': '剧集'});
+  assert.equal(filters.items.type.title, '类型');
+  assert.equal(filters.items.type.default, 'Movie');
+  assert.deepEqual(filters.items.type.options,
+    {'': '全部', Movie: '电影', Series: '剧集'});
+  assert.equal(filters.items.sort.title, '排序');
+  assert.equal(filters.items.sort.default, 'premiere');
+  assert.deepEqual(filters.items.sort.options, {
+    premiere: '最近上映', added: '最近入库',
+    rating: '评分最高', year: '年份最新',
+  });
 
   const detail = await plugin.detail({itemId: '101', settings});
   validateResult('detail', detail, manifest, {itemId: '101'}, {unrestricted: true});
@@ -391,7 +410,8 @@ test('login 401, network failure, and profile/filters distinguish states', async
     down.filters({settings: {...settings, userId: 'user-1'}}),
     (error) => error.code === 'NETWORK_ERROR');
 
-  // Not logged in: profile says so, filters degrade to the type filter.
+  // Not logged in: profile says so, filters return the full static
+  // groups (分类 = 全部 only) so the category panel still renders.
   const fresh = createPlugin(mockHost());
   const freshProfile = await fresh.profile(
     {settings: {server: 'https://a.example.org'}});
@@ -399,7 +419,12 @@ test('login 401, network failure, and profile/filters distinguish states', async
   assert.equal(freshProfile.server, 'https://a.example.org');
   assert.match(freshProfile.message, /未登录 https:\/\/a\.example\.org/);
   const filters = await fresh.filters({settings: {server: 'https://a.example.org'}});
-  assert.deepEqual(Object.keys(filters), ['type']);
+  validateResult('filters', filters, manifest, {}, {unrestricted: true});
+  assert.deepEqual(Object.keys(filters.items), ['library', 'type', 'sort']);
+  assert.deepEqual(filters.items.library.options, {'': '全部'});
+  assert.equal(filters.items.library.default, '');
+  assert.equal(filters.items.type.default, 'Movie');
+  assert.equal(filters.items.sort.default, 'premiere');
 });
 
 test('item mapping filters bad rows and falls back for covers', async () => {
@@ -425,6 +450,75 @@ test('item mapping filters bad rows and falls back for covers', async () => {
     (error) => error.code === 'BAD_INPUT');
   const typed = await plugin.latest({page: 1, settings, filter: {type: 'movie'}});
   assert.ok(typed.items.length > 0);
+});
+
+test('discover defaults to recent-premiere movies; filters and search honor choices', async () => {
+  const settings = {server: 'https://a.example.org'};
+  // Fresh plugin per case so the page cache cannot mask the request.
+  async function capture(run) {
+    const host = mockHost();
+    const plugin = createPlugin(host);
+    await plugin.login(
+      {settings, values: {username: 'zhang', password: 'secret'}});
+    host.calls.length = 0;
+    await run(plugin);
+    const call = host.calls.find((row) => row.url.includes('/Items?'));
+    assert.ok(call, 'expected an Items request');
+    return new URL(call.url).searchParams;
+  }
+
+  // No filter / empty filter: 最近上映的电影.
+  for (const input of [{page: 1, settings}, {page: 1, settings, filter: {}}]) {
+    const params = await capture((plugin) => plugin.latest(input));
+    assert.equal(params.get('IncludeItemTypes'), 'Movie');
+    assert.equal(params.get('SortBy'), 'PremiereDate');
+    assert.equal(params.get('SortOrder'), 'Descending');
+    assert.equal(params.get('ParentId'), null);
+  }
+
+  // Explicit choices (host FilterValues array form): type '' = 全部.
+  const all = await capture((plugin) => plugin.latest({
+    page: 1, settings,
+    filter: {library: ['lib-tv'], type: [''], sort: ['added']},
+  }));
+  assert.equal(all.get('ParentId'), 'lib-tv');
+  assert.equal(all.get('IncludeItemTypes'), 'Movie,Series');
+  assert.equal(all.get('SortBy'), 'DateCreated');
+  assert.equal(all.get('SortOrder'), 'Descending');
+
+  const seriesRated = await capture((plugin) => plugin.latest({
+    page: 1, settings, filter: {type: 'Series', sort: 'rating'},
+  }));
+  assert.equal(seriesRated.get('IncludeItemTypes'), 'Series');
+  assert.equal(seriesRated.get('SortBy'), 'CommunityRating');
+  assert.equal(seriesRated.get('SortOrder'), 'Descending');
+
+  const byYear = await capture((plugin) => plugin.latest({
+    page: 1, settings, filter: {sort: 'year'},
+  }));
+  assert.equal(byYear.get('IncludeItemTypes'), 'Movie'); // type default kept
+  assert.equal(byYear.get('SortBy'), 'ProductionYear');
+
+  // Search is not restricted to the discover movie default.
+  const search = await capture((plugin) => plugin.search(
+    {page: 1, settings, query: '测试'}));
+  assert.equal(search.get('IncludeItemTypes'), 'Movie,Series');
+  assert.equal(search.get('SortBy'), 'SortName');
+  assert.equal(search.get('SortOrder'), 'Ascending');
+  assert.equal(search.get('SearchTerm'), '测试');
+
+  const searchTyped = await capture((plugin) => plugin.search(
+    {page: 1, settings, query: '测试', filter: {type: ['Series']}}));
+  assert.equal(searchTyped.get('IncludeItemTypes'), 'Series');
+
+  // Unknown sort key is a bad input, not a silent fallback.
+  const host = mockHost();
+  const plugin = createPlugin(host);
+  await plugin.login(
+    {settings, values: {username: 'zhang', password: 'secret'}});
+  await assert.rejects(
+    plugin.latest({page: 1, settings, filter: {sort: 'bogus'}}),
+    (error) => error.code === 'BAD_INPUT');
 });
 
 test('empty detail body and cross-origin transcoding URL handling', async () => {
@@ -490,7 +584,13 @@ test('non-login calls without settings.server never connect to the default', asy
   await assert.rejects(plugin.latest({page: 1}), unconfigured);
   await assert.rejects(plugin.search({page: 1, query: 'x'}), unconfigured);
   await assert.rejects(plugin.detail({itemId: '101'}), unconfigured);
-  await assert.rejects(plugin.filters({}), unconfigured);
+  // filters() is static when logged out: full groups, no connection.
+  const unconfiguredFilters = await plugin.filters({});
+  validateResult('filters', unconfiguredFilters, manifest, {},
+    {unrestricted: true});
+  assert.deepEqual(Object.keys(unconfiguredFilters.items),
+    ['library', 'type', 'sort']);
+  assert.deepEqual(unconfiguredFilters.items.library.options, {'': '全部'});
   // An API key with no configured server is not sent to / bound to default.
   await assert.rejects(
     plugin.latest({page: 1, settings: {server: '', apiKey: 'mock-api-key'}}),

@@ -84,10 +84,10 @@
       "id": "cn.zhang.orbis.emby",
       "name": "Emby",
       "mediaType": "video",
-      "version": "0.1.7",
+      "version": "0.1.8",
       "apiVersion": "0.1",
       "author": "Zhang",
-      "description": "连接 Emby 服务器（默认 c2.zdz.plus 仅登录时回退，登录时明示将连接的地址；未在设置填写地址时浏览等操作不会自动连接默认服务器）：发现页最新入库，浏览/搜索电影与剧集，按季选集播放（直连优先，可转码 HLS），收藏同步到 Emby。非默认地址（自己的公网 HTTPS、局域网或 http）不在声明域名内，需在插件详情开启信任模式（宽松网络）；http 为明文传输。改地址后旧登录会话失效；API 密钥模式下密钥会出现在媒体 URL 中，建议账号登录。",
+      "description": "连接 Emby 服务器（默认 c2.zdz.plus 仅登录时回退，登录时明示将连接的地址；登录后未在设置填写地址时浏览自动使用会话绑定的服务器，未登录不会自动连接默认服务器）：发现页默认显示最近上映的电影，分类按媒体库划分，可切换类型与排序；浏览/搜索电影与剧集，按季选集播放（直连优先，可转码 HLS），收藏同步到 Emby。非默认地址（自己的公网 HTTPS、局域网或 http）不在声明域名内，需在插件详情开启信任模式（宽松网络）；http 为明文传输。改地址后旧登录会话失效；API 密钥模式下密钥会出现在媒体 URL 中，建议账号登录。",
       "license": "UNLICENSED",
       "languages": [
         "zh-CN"
@@ -106,10 +106,10 @@
           "https://cdn.jsdelivr.net/gh/zzh-ziyu/orbis-plugins@main/dist/cn.zhang.orbis.emby.zip",
           "https://zzh-ziyu.github.io/orbis-plugins/dist/cn.zhang.orbis.emby.zip"
         ],
-        "sha256": "b5f239d40c8286099a55b99c16b9324e40a2cdb2db7889cc1bb0249f948ecf3e",
-        "size": 64714
+        "sha256": "ec154887cec122c8e0654efe8dcbeba8f17cee885a8b757e5c69541cb20a56bc",
+        "size": 67077
       },
-      "updatedAt": "2026-12-26T11:29:38Z"
+      "updatedAt": "2026-12-26T11:36:51Z"
     },
     {
       "id": "cn.zhang.orbis.novel-library",
@@ -192,5 +192,5 @@
       "updatedAt": "2026-12-26T11:29:38Z"
     }
   ],
-  "updatedAt": "2026-12-26T11:29:38Z"
+  "updatedAt": "2026-12-26T11:36:51Z"
 }

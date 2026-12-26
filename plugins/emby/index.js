@@ -47,7 +47,7 @@
 //   POST|DELETE /emby/Users/{userId}/FavoriteItems/{itemId}
 /** @param {import('../../../orbis-connector-starter/sdk/fanfan.d.ts').Host} host */
 export default function createPlugin(host) {
-  const VERSION = '0.1.7';
+  const VERSION = '0.1.8';
   const DEFAULT_SERVER = 'https://c2.zdz.plus';
   const PAGE_SIZE = 24;
   const CHAPTER_PAGE = 200;
@@ -69,6 +69,13 @@ export default function createPlugin(host) {
   // the result carries the existing partial/truncated warning instead.
   const MAX_CONTINUATION_REQUESTS = 5;
   const TYPE_WHITELIST = {movie: 'Movie', series: 'Series'};
+  // Discover sort keys (filters()) -> Emby SortBy fields, all descending.
+  const SORT_WHITELIST = {
+    premiere: 'PremiereDate',
+    added: 'DateCreated',
+    rating: 'CommunityRating',
+    year: 'ProductionYear',
+  };
 
   function text(value, max) {
     const s = String(value ?? '').trim();
@@ -938,6 +945,16 @@ export default function createPlugin(host) {
     return Array.isArray(value) ? text(value[0]) : text(value);
   }
 
+  // The host sends FilterValues as Record<string, string[]>; a key that
+  // is present with '' (全部） is an explicit choice and must not be
+  // confused with the key being absent (use the group default).
+  function hasFilter(input, key) {
+    const filter = input?.filter;
+    return Boolean(filter) && typeof filter === 'object'
+      && Object.prototype.hasOwnProperty.call(filter, key)
+      && filter[key] !== undefined && filter[key] !== null;
+  }
+
   function typeFilter(input) {
     const raw = firstFilter(input, 'type');
     if (!raw) return '';
@@ -946,13 +963,63 @@ export default function createPlugin(host) {
     return canonical;
   }
 
-  function browseExtra(input) {
+  function sortFilter(input) {
+    const raw = firstFilter(input, 'sort');
+    if (!raw) return '';
+    const field = SORT_WHITELIST[raw.toLowerCase()];
+    if (!field) throw badInput(`不支持的排序筛选：${text(raw, 40)}`);
+    return field;
+  }
+
+  // Discover (latest) defaults mirror the filters() group defaults:
+  // movies only, newest premiere first. An explicit type '' means
+  // 全部 (Movie,Series); an absent type/sort falls back to the default.
+  // Search passes discover=false: no movie restriction and name order
+  // unless the filter explicitly picks a type/sort.
+  function browseExtra(input, discover) {
     const library = firstFilter(input, 'library');
     const type = typeFilter(input);
-    return {
-      ...(library ? {ParentId: library} : {}),
-      ...(type ? {IncludeItemTypes: type} : {}),
-    };
+    const sort = sortFilter(input);
+    const extra = {};
+    if (library) extra.ParentId = library;
+    if (type) {
+      extra.IncludeItemTypes = type;
+    } else if (hasFilter(input, 'type')) {
+      extra.IncludeItemTypes = 'Movie,Series';
+    } else if (discover) {
+      extra.IncludeItemTypes = 'Movie';
+    }
+    if (sort) {
+      extra.SortBy = sort;
+      extra.SortOrder = 'Descending';
+    } else if (discover) {
+      extra.SortBy = SORT_WHITELIST.premiere;
+      extra.SortOrder = 'Descending';
+    }
+    return extra;
+  }
+
+  // Contract shape is {items: {<key>: FilterGroup}} (fanfan.d.ts
+  // filters()); returning the groups bare leaves the host category
+  // panel empty. Group order: 分类 (libraries) / 类型 / 排序.
+  function filterGroups(libraries = {}) {
+    return {items: {
+      library: {
+        title: '分类', default: '', min: 0, max: 1,
+        options: {'': '全部', ...libraries},
+      },
+      type: {
+        title: '类型', default: 'Movie', min: 0, max: 1,
+        options: {'': '全部', Movie: '电影', Series: '剧集'},
+      },
+      sort: {
+        title: '排序', default: 'premiere', min: 0, max: 1,
+        options: {
+          premiere: '最近上映', added: '最近入库',
+          rating: '评分最高', year: '年份最新',
+        },
+      },
+    }};
   }
 
   function requireItemId(input, key = 'itemId') {
@@ -1189,15 +1256,10 @@ export default function createPlugin(host) {
     },
 
     async latest(input) {
-      // SortBy stays DateCreated: DateLastMediaAdded support varies by
-      // Emby version and an ignored/invalid sort field cannot be detected
-      // from the response, so the known-good ordering is kept. Items
-      // still surface DateLastMediaAdded as lastUpdate when present.
-      return listItems(input, {
-        SortBy: 'DateCreated',
-        SortOrder: 'Descending',
-        ...browseExtra(input),
-      });
+      // Discover default: 最近上映的电影 (Movie + PremiereDate desc),
+      // matching the filters() defaults; explicit filter choices win.
+      // Items without a PremiereDate sort last server-side.
+      return listItems(input, browseExtra(input, true));
     },
 
     async search(input) {
@@ -1205,21 +1267,23 @@ export default function createPlugin(host) {
         SearchTerm: text(input?.query),
         SortBy: 'SortName',
         SortOrder: 'Ascending',
-        ...browseExtra(input),
+        ...browseExtra(input, false),
       });
     },
 
     async filters(input) {
-      const options = {type: {title: '类型', options: {Movie: '电影', Series: '剧集'}}};
       let current;
       try {
         current = await requireSession(input);
       } catch (error) {
-        // Filled address but not logged in yet (or session invalidated
-        // by an address change): type filter only. Unconfigured /
-        // malformed / trust problems throw instead of being masked,
-        // and nothing connects to the default server.
-        if (error?.code === 'AUTH_REQUIRED' && !error?.unconfigured) return options;
+        // Not logged in (unconfigured, filled address without a
+        // session, or session invalidated by an address change):
+        // full static groups with 分类 = 全部 only, so the category
+        // panel still renders; nothing connects to any server.
+        // Malformed / trust problems throw instead of being masked.
+        if (error?.code === 'AUTH_REQUIRED' || error?.unconfigured) {
+          return filterGroups();
+        }
         throw error;
       }
       // Unreachable server throws here instead of looking like logged out.
@@ -1232,10 +1296,7 @@ export default function createPlugin(host) {
           libraries[String(view.Id)] = text(view.Name, 80);
         }
       }
-      if (Object.keys(libraries).length) {
-        options.library = {title: '媒体库', options: libraries};
-      }
-      return options;
+      return filterGroups(libraries);
     },
 
     async detail(input) {
