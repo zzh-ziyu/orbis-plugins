@@ -1,0 +1,29 @@
+{
+  "apiVersion": "0.1",
+  "author": "Zhang",
+  "baseUrl": "https://emby.example.invalid",
+  "description": "连接自建 Emby 服务器：发现页最新入库，浏览/搜索电影与剧集，按季选集播放（直连优先，可转码 HLS），收藏同步到 Emby。服务器地址在设置里填；局域网或 http 地址需在插件详情开启信任模式（宽松网络）。",
+  "entry": "index.js",
+  "features": [
+    "browse",
+    "filters",
+    "account",
+    "library",
+    "bookshelf"
+  ],
+  "id": "cn.zhang.orbis.emby",
+  "languages": [
+    "zh-CN"
+  ],
+  "license": "UNLICENSED",
+  "mediaType": "video",
+  "name": "Emby",
+  "permissions": {
+    "network": {
+      "origins": [
+        "https://emby.example.invalid"
+      ]
+    }
+  },
+  "version": "0.1.0"
+}
