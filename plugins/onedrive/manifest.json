@@ -2,12 +2,14 @@
   "apiVersion": "0.1",
   "author": "Zhang",
   "baseUrl": "https://graph.microsoft.com",
-  "description": "浏览个人 OneDrive 目录，整本阅读 txt/epub。填 Entra 应用 Client ID 后在插件内设备码登录。",
+  "description": "浏览 OneDrive 目录，整本阅读 txt/epub。填 Entra 应用 Client ID 后在插件内设备码登录；授权为整个 OneDrive 只读（Files.Read），起始文件夹只是浏览起点、不限制授权范围。支持租户与世纪互联云环境配置。",
   "entry": "index.js",
   "features": [
     "browse",
+    "filters",
     "account",
-    "related"
+    "related",
+    "accountProfile"
   ],
   "id": "cn.zhang.orbis.onedrive",
   "languages": [
@@ -21,12 +23,21 @@
       "origins": [
         "https://graph.microsoft.com",
         "https://login.microsoftonline.com",
+        "https://microsoftgraph.chinacloudapi.cn",
+        "https://login.partner.microsoftonline.cn",
+        "https://graph.microsoft.us",
+        "https://login.microsoftonline.us",
         "https://onedrive.live.com",
         "https://*.live.com",
         "https://*.sharepoint.com",
-        "https://*.onedrive.com"
+        "https://*.onedrive.com",
+        "https://*.1drv.com",
+        "https://*.livefilestore.com",
+        "https://1drv.ms",
+        "https://onedrive.com",
+        "https://microsoft.com"
       ]
     }
   },
-  "version": "0.2.0"
+  "version": "0.2.1"
 }

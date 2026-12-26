@@ -18,6 +18,13 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 # jsDelivr are unreliable there, and VPN fake-ip trips Orbis's LAN check).
 # Orbis verifies each zip against the sha256 in index.json.
 BASE_URL = "https://gh-proxy.org/https://raw.githubusercontent.com/zzh-ziyu/orbis-plugins/main/"
+# Fallback download mirrors (index schema: download.mirrors) so a gh-proxy
+# outage does not make every plugin uninstallable.
+MIRROR_BASES = [
+    "https://raw.githubusercontent.com/zzh-ziyu/orbis-plugins/main/",
+    "https://cdn.jsdelivr.net/gh/zzh-ziyu/orbis-plugins@main/",
+    "https://zzh-ziyu.github.io/orbis-plugins/",
+]
 INDEX_NAME = "Zhang 的 Orbis 插件"
 INDEX_DESCRIPTION = "个人 Orbis 连接器订阅目录。插件只提供连接逻辑，不含书籍与令牌；私有书库仍保持私有。"
 
@@ -74,8 +81,18 @@ def main() -> int:
         manifest_path = os.path.join(plugin_dir, "manifest.json")
         if not os.path.isdir(plugin_dir) or not os.path.isfile(manifest_path):
             continue
+        extra = sorted(set(os.listdir(plugin_dir)) - {"manifest.json", "index.js"})
+        if extra:
+            print(f"WARNING {name}: files not packaged (only manifest.json+index.js ship): {extra}")
         with open(manifest_path, encoding="utf-8") as handle:
             manifest = json.load(handle)
+        for field in ("id", "name", "mediaType", "version", "apiVersion", "author"):
+            if not manifest.get(field):
+                raise SystemExit(f"{name}/manifest.json: missing required field {field!r}")
+        try:
+            origins = manifest["permissions"]["network"]["origins"]
+        except (KeyError, TypeError):
+            raise SystemExit(f"{name}/manifest.json: missing permissions.network.origins")
         plugin_id = manifest["id"]
         if plugin_id in seen:
             raise SystemExit(f"duplicate plugin id: {plugin_id}")
@@ -96,9 +113,10 @@ def main() -> int:
             "description": manifest.get("description", ""),
             "license": manifest.get("license", "UNLICENSED"),
             "languages": manifest.get("languages", ["zh-CN"]),
-            "permissions": {"network": {"origins": manifest["permissions"]["network"]["origins"]}},
+            "permissions": {"network": {"origins": origins}},
             "download": {
                 "url": BASE_URL + "dist/" + zip_name,
+                "mirrors": [base + "dist/" + zip_name for base in MIRROR_BASES],
                 "sha256": sha256,
                 "size": len(zip_bytes),
             },
@@ -124,6 +142,12 @@ def main() -> int:
     with open(index_path, "w", encoding="utf-8") as handle:
         json.dump(index, handle, ensure_ascii=False, indent=2)
         handle.write("\n")
+    # Remove stale dist zips for plugins that no longer exist.
+    keep = {f"{entry['id']}.zip" for entry in entries}
+    for stale in sorted(set(os.listdir(dist_dir)) - keep):
+        if stale.endswith(".zip"):
+            os.remove(os.path.join(dist_dir, stale))
+            print(f"removed stale dist/{stale}")
     print(f"index.json: {len(entries)} plugin(s)")
     return 0
 

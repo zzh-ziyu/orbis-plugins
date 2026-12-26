@@ -7,10 +7,10 @@
       "id": "cn.zhang.orbis.alicesw",
       "name": "爱丽丝书屋",
       "mediaType": "novel",
-      "version": "0.1.6",
+      "version": "0.1.7",
       "apiVersion": "0.1",
       "author": "Zhang",
-      "description": "爱丽丝书屋全站插件：发现页为热度周榜，浏览、搜索、分类与标签筛选、章节阅读；填入站点 access_token 后可看书架、读登录后章节。默认永久地址 alicesw.com，站点地址可在设置里切换镜像域名。",
+      "description": "爱丽丝书屋全站插件：发现页为热度周榜，浏览、搜索、分类与标签筛选、章节阅读；填入站点 access_token 后可看书架、读登录后章节。默认永久地址 alicesw.com，站点地址可在设置里切换镜像域名；自定义域名只接受已声明模式（alicesw.com、*.alicesw.com、alicesw.homes、*.alicesw.homes、alicesw1~20.homes 含 www），未声明域名会被拒绝、令牌不会发往未声明域名。",
       "license": "UNLICENSED",
       "languages": [
         "zh-CN"
@@ -70,19 +70,24 @@
       },
       "download": {
         "url": "https://gh-proxy.org/https://raw.githubusercontent.com/zzh-ziyu/orbis-plugins/main/dist/cn.zhang.orbis.alicesw.zip",
-        "sha256": "33e245c9fec186dfa6167e85989d6c67d7db3e8b269a620062387d38cdefeb21",
-        "size": 32203
+        "mirrors": [
+          "https://raw.githubusercontent.com/zzh-ziyu/orbis-plugins/main/dist/cn.zhang.orbis.alicesw.zip",
+          "https://cdn.jsdelivr.net/gh/zzh-ziyu/orbis-plugins@main/dist/cn.zhang.orbis.alicesw.zip",
+          "https://zzh-ziyu.github.io/orbis-plugins/dist/cn.zhang.orbis.alicesw.zip"
+        ],
+        "sha256": "9c9e4b46877d41f4382d187f76379302036b5eaf11ca1168b5b041258b8c0efc",
+        "size": 85655
       },
-      "updatedAt": "2026-12-25T15:23:26Z"
+      "updatedAt": "2026-12-26T06:42:00Z"
     },
     {
       "id": "cn.zhang.orbis.emby",
       "name": "Emby",
       "mediaType": "video",
-      "version": "0.1.4",
+      "version": "0.1.5",
       "apiVersion": "0.1",
       "author": "Zhang",
-      "description": "连接 Emby 服务器（默认 c2.zdz.plus，可在设置改地址）：发现页最新入库，浏览/搜索电影与剧集，按季选集播放（直连优先，可转码 HLS），收藏同步到 Emby。局域网或 http 地址需在插件详情开启信任模式（宽松网络）。",
+      "description": "连接 Emby 服务器（默认 c2.zdz.plus 仅登录时回退，登录时明示将连接的地址；未在设置填写地址时浏览等操作不会自动连接默认服务器）：发现页最新入库，浏览/搜索电影与剧集，按季选集播放（直连优先，可转码 HLS），收藏同步到 Emby。非默认地址（自己的公网 HTTPS、局域网或 http）不在声明域名内，需在插件详情开启信任模式（宽松网络）；http 为明文传输。改地址后旧登录会话失效；API 密钥模式下密钥会出现在媒体 URL 中，建议账号登录。",
       "license": "UNLICENSED",
       "languages": [
         "zh-CN"
@@ -90,23 +95,27 @@
       "permissions": {
         "network": {
           "origins": [
-            "https://c2.zdz.plus",
-            "https://emby.example.invalid"
+            "https://c2.zdz.plus"
           ]
         }
       },
       "download": {
         "url": "https://gh-proxy.org/https://raw.githubusercontent.com/zzh-ziyu/orbis-plugins/main/dist/cn.zhang.orbis.emby.zip",
-        "sha256": "25d8abfe65b650166f3ebae245e83e8695c14d22b74059dbbd01371c36814d64",
-        "size": 20701
+        "mirrors": [
+          "https://raw.githubusercontent.com/zzh-ziyu/orbis-plugins/main/dist/cn.zhang.orbis.emby.zip",
+          "https://cdn.jsdelivr.net/gh/zzh-ziyu/orbis-plugins@main/dist/cn.zhang.orbis.emby.zip",
+          "https://zzh-ziyu.github.io/orbis-plugins/dist/cn.zhang.orbis.emby.zip"
+        ],
+        "sha256": "3561796f02d0961092133e6a8c5f8fd54a8f8b5987514146b3bf98bbda20d8e6",
+        "size": 59687
       },
-      "updatedAt": "2026-12-26T06:12:32Z"
+      "updatedAt": "2026-12-26T06:42:00Z"
     },
     {
       "id": "cn.zhang.orbis.novel-library",
       "name": "我的小说库",
       "mediaType": "novel",
-      "version": "0.3.3",
+      "version": "0.3.4",
       "apiVersion": "0.1",
       "author": "Zhang",
       "description": "直连 GitHub 私有小说库仓库（catalog.json + 整本 TXT），插件内网页登录 GitHub 或填只读令牌，无需自建服务器。",
@@ -119,6 +128,7 @@
           "origins": [
             "https://api.github.com",
             "https://raw.githubusercontent.com",
+            "https://media.githubusercontent.com",
             "https://github.com",
             "https://gh-proxy.org"
           ]
@@ -126,19 +136,24 @@
       },
       "download": {
         "url": "https://gh-proxy.org/https://raw.githubusercontent.com/zzh-ziyu/orbis-plugins/main/dist/cn.zhang.orbis.novel-library.zip",
-        "sha256": "a7935fc5b2efb8308e30845653efa7125f544721348e359df49fa227eb28f0d5",
-        "size": 15563
+        "mirrors": [
+          "https://raw.githubusercontent.com/zzh-ziyu/orbis-plugins/main/dist/cn.zhang.orbis.novel-library.zip",
+          "https://cdn.jsdelivr.net/gh/zzh-ziyu/orbis-plugins@main/dist/cn.zhang.orbis.novel-library.zip",
+          "https://zzh-ziyu.github.io/orbis-plugins/dist/cn.zhang.orbis.novel-library.zip"
+        ],
+        "sha256": "4812028b3d479a8e8a5c537c95ce6a3cb78287a4d9ea1b34565755d5d85ee938",
+        "size": 42841
       },
-      "updatedAt": "2026-12-25T17:00:02Z"
+      "updatedAt": "2026-12-26T06:42:00Z"
     },
     {
       "id": "cn.zhang.orbis.onedrive",
       "name": "OneDrive 书库",
       "mediaType": "novel",
-      "version": "0.2.0",
+      "version": "0.2.1",
       "apiVersion": "0.1",
       "author": "Zhang",
-      "description": "浏览个人 OneDrive 目录，整本阅读 txt/epub。填 Entra 应用 Client ID 后在插件内设备码登录。",
+      "description": "浏览 OneDrive 目录，整本阅读 txt/epub。填 Entra 应用 Client ID 后在插件内设备码登录；授权为整个 OneDrive 只读（Files.Read），起始文件夹只是浏览起点、不限制授权范围。支持租户与世纪互联云环境配置。",
       "license": "UNLICENSED",
       "languages": [
         "zh-CN"
@@ -148,20 +163,34 @@
           "origins": [
             "https://graph.microsoft.com",
             "https://login.microsoftonline.com",
+            "https://microsoftgraph.chinacloudapi.cn",
+            "https://login.partner.microsoftonline.cn",
+            "https://graph.microsoft.us",
+            "https://login.microsoftonline.us",
             "https://onedrive.live.com",
             "https://*.live.com",
             "https://*.sharepoint.com",
-            "https://*.onedrive.com"
+            "https://*.onedrive.com",
+            "https://*.1drv.com",
+            "https://*.livefilestore.com",
+            "https://1drv.ms",
+            "https://onedrive.com",
+            "https://microsoft.com"
           ]
         }
       },
       "download": {
         "url": "https://gh-proxy.org/https://raw.githubusercontent.com/zzh-ziyu/orbis-plugins/main/dist/cn.zhang.orbis.onedrive.zip",
-        "sha256": "2fed74424631cfb696a468fed9e330ca7189f507d70bf25aa77588d5c244943b",
-        "size": 17676
+        "mirrors": [
+          "https://raw.githubusercontent.com/zzh-ziyu/orbis-plugins/main/dist/cn.zhang.orbis.onedrive.zip",
+          "https://cdn.jsdelivr.net/gh/zzh-ziyu/orbis-plugins@main/dist/cn.zhang.orbis.onedrive.zip",
+          "https://zzh-ziyu.github.io/orbis-plugins/dist/cn.zhang.orbis.onedrive.zip"
+        ],
+        "sha256": "68316552eaf1a43d93efa5ab0e83e9fe163069163dac77eef77f1615955730c5",
+        "size": 61815
       },
-      "updatedAt": "2026-12-25T13:57:18Z"
+      "updatedAt": "2026-12-26T06:42:00Z"
     }
   ],
-  "updatedAt": "2026-12-26T06:12:32Z"
+  "updatedAt": "2026-12-26T06:42:00Z"
 }

@@ -1,4 +1,4 @@
-// 爱丽丝书屋 (alicesw) Orbis plugin.
+// 爱丽丝书屋 (alicesw) Orbis plugin. Version 0.1.7.
 //
 // Site API (verified 2026-12-25 against www.alicesw.homes):
 //   GET  /api/v1/books?page&page_size&sort&keyword&category_id&tag&status
@@ -16,6 +16,15 @@
 // a data URI from a POST, which login fields cannot display. The plugin
 // therefore takes the tokens directly (settings or the login form) and
 // refreshes them itself.
+//
+// Security note (0.1.7 audit): a custom domain is only accepted when it
+// matches a host pattern declared in manifest.json (alicesw.com and its
+// subdomains, alicesw.homes and its subdomains, alicesw1~20.homes, each
+// with optional www). Anything else is rejected with BAD_INPUT before any
+// request is made, so tokens are never sent to an undeclared domain. The
+// manifest keeps *.alicesw.com / *.alicesw.homes because mirror subdomains
+// are not enumerable in advance; the numbered homes mirrors are listed
+// explicitly since the wildcard does not cover them.
 /** @param {import('../../../orbis-connector-starter/sdk/fanfan.d.ts').Host} host */
 export default function createPlugin(host) {
   const SITES = {
@@ -29,20 +38,18 @@ export default function createPlugin(host) {
   const CHAPTER_PAGE = 200;
   const SESSION_KEY = 'alicesw.session';
   const TICKET_KEY = 'alicesw.readerTicket';
+  const CHAPTERS_TTL_MS = 90_000;
+  const FILTERS_TTL_MS = 10 * 60_000;
+  const BLOCK_TTL_MS = 5 * 60_000;
 
-  function base(input) {
-    // Custom domain wins over the preset radio. Accept "alicesw7.homes",
-    // "www.alicesw7.homes" or a full URL; keep only the hostname.
-    const custom = String(input?.settings?.customSite || '').trim()
-      .replace(/^https?:\/\//i, '').split(/[/?#]/)[0].replace(/:\d+$/, '').toLowerCase();
-    if (/^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(custom)) return 'https://' + custom;
-    const raw = String(input?.settings?.site || input?.activeOrigin || '').replace(/\/+$/, '');
-    if (Object.hasOwn(SITES, raw)) return raw;
-    const bare = raw.replace('https://www.', 'https://');
-    for (const site of Object.keys(SITES)) {
-      if (site.replace('https://www.', 'https://') === bare) return site;
-    }
-    return 'https://www.alicesw.com';
+  function text(value, max) {
+    const s = String(value ?? '').trim();
+    if (!max || s.length <= max) return s;
+    let cut = s.slice(0, max);
+    // Never leave a lone high surrogate at the cut point.
+    const last = cut.charCodeAt(cut.length - 1);
+    if (last >= 0xd800 && last <= 0xdbff) cut = cut.slice(0, -1);
+    return cut;
   }
 
   function page(value) {
@@ -50,103 +57,7 @@ export default function createPlugin(host) {
     return Number.isSafeInteger(n) && n >= 1 ? n : 1;
   }
 
-  function text(value, max) {
-    const s = String(value ?? '').trim();
-    return max && s.length > max ? s.slice(0, max) : s;
-  }
-
-  // ---- session (access/refresh tokens) ------------------------------------
-  let sessionMemo = null;
-  async function loadSession(input) {
-    if (sessionMemo) return sessionMemo;
-    let stored = null;
-    try {
-      const raw = await host.storage?.get(SESSION_KEY);
-      if (raw) stored = JSON.parse(raw);
-    } catch { /* storage unavailable: fall through to settings */ }
-    const settingsAccess = text(input?.settings?.accessToken);
-    const settingsRefresh = text(input?.settings?.refreshToken);
-    // A token the user just pasted into settings wins over a stored session
-    // that was derived from older settings values.
-    const settingsHash = settingsAccess ? settingsAccess.slice(-12) : '';
-    if (stored?.access && (!settingsAccess || stored.settingsHash === settingsHash)) {
-      sessionMemo = stored;
-    } else if (settingsAccess || settingsRefresh) {
-      sessionMemo = {access: settingsAccess, refresh: settingsRefresh, settingsHash};
-    } else {
-      sessionMemo = stored?.access || stored?.refresh ? stored : null;
-    }
-    return sessionMemo;
-  }
-
-  async function saveSession(session) {
-    sessionMemo = session;
-    try {
-      await host.storage?.set(SESSION_KEY, JSON.stringify(session));
-    } catch { /* non-fatal: settings tokens still work */ }
-  }
-
-  async function refreshSession(input, session) {
-    if (!session?.refresh) return null;
-    const response = await host.request({
-      url: base(input) + '/api/v1/auth/refresh',
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({refresh_token: session.refresh}),
-    });
-    if (response.status < 200 || response.status >= 300) return null;
-    let data;
-    try { data = JSON.parse(response.body)?.data; } catch { return null; }
-    if (!data?.access_token) return null;
-    const next = {
-      access: data.access_token,
-      refresh: data.refresh_token || session.refresh,
-      settingsHash: session.settingsHash || '',
-    };
-    await saveSession(next);
-    return next;
-  }
-
-  // ---- HTTP ----------------------------------------------------------------
-  async function api(input, path, {method = 'GET', body, auth = false, headers = {}} = {}) {
-    const session = auth ? await loadSession(input) : null;
-    const attempt = async (access) => host.request({
-      url: base(input) + '/api/v1' + path,
-      method,
-      headers: {
-        Accept: 'application/json',
-        ...(body !== undefined ? {'Content-Type': 'application/json'} : {}),
-        ...(access ? {Authorization: 'Bearer ' + access} : {}),
-        ...headers,
-      },
-      ...(body !== undefined ? {body: JSON.stringify(body)} : {}),
-    });
-    let response = await attempt(session?.access);
-    if (auth && response.status === 401 && session?.refresh) {
-      const renewed = await refreshSession(input, session);
-      if (renewed) response = await attempt(renewed.access);
-    }
-    if (response.status === 401) {
-      throw host.error('AUTH_REQUIRED', '请先在插件设置里填入爱丽丝书屋的 access_token（登录后章节和书架需要）');
-    }
-    if (response.status === 404) throw host.error('NOT_FOUND', '站点上没有这本书或章节');
-    if (response.status === 429) throw host.error('RATE_LIMITED', '站点请求太频繁，稍等一会儿再试');
-    let parsed = null;
-    try { parsed = JSON.parse(response.body); } catch { /* handled below */ }
-    if (response.status < 200 || response.status >= 300 || !parsed) {
-      const message = text(parsed?.message || parsed?.error);
-      throw host.error('HTTP_ERROR', message || `站点暂时不可用（HTTP ${response.status}）`);
-    }
-    if (parsed.code !== undefined && parsed.code !== 200 && parsed.code !== '200') {
-      throw host.error('HTTP_ERROR', text(parsed.message || parsed.error) || '站点返回了错误');
-    }
-    return parsed.data;
-  }
-
-  // ---- reader ticket ---------------------------------------------------------
-  // The chapter endpoint rejects direct calls with READER_TICKET_REQUIRED.
-  // The web reader first POSTs a signed ticket request: FNV-1a based sig
-  // over client/ts/nonce, no secret involved.
+  // FNV-1a, also used for the reader-ticket signature below.
   function fnv1a(value) {
     let hash = 0x811c9dc5;
     for (let i = 0; i < value.length; i++) {
@@ -157,92 +68,969 @@ export default function createPlugin(host) {
   }
   const hex8 = (n) => (n >>> 0).toString(16).padStart(8, '0');
 
-  let ticketMemo = null;
-  async function readerTicket(input) {
-    const site = base(input);
-    if (ticketMemo?.site === site && Date.now() < ticketMemo.expiresAt - 60_000) {
-      return ticketMemo.token;
-    }
-    try {
-      const raw = await host.storage?.get(TICKET_KEY);
-      const stored = raw ? JSON.parse(raw) : null;
-      if (stored?.site === site && Date.now() < stored.expiresAt - 60_000) {
-        ticketMemo = stored;
-        return stored.token;
-      }
-    } catch { /* fall through to a fresh ticket */ }
-    const client = 'web-reader-1';
-    const ts = Math.floor(Date.now() / 1000);
-    let nonce = '';
-    for (let i = 0; i < 16; i++) nonce += '0123456789abcdef'[Math.floor(Math.random() * 16)];
-    const a = fnv1a(`nb-rtk-v1:${client}:${ts}:${nonce}`);
-    const o = fnv1a(`nb-rtk-v1#:${nonce}:${ts}:${client}:${a.toString(16)}`);
-    const data = await api(input, '/reader/ticket', {
-      method: 'POST',
-      body: {ts, nonce, sig: hex8(a) + hex8(o)},
-      headers: {'X-Reader-Client': client},
-    });
-    if (!data?.token) throw host.error('HTTP_ERROR', '站点没有发阅读票据，稍后再试');
-    ticketMemo = {
-      site,
-      token: data.token,
-      expiresAt: Date.now() + Math.max(60, Number(data.expires_in) || 1200) * 1000,
-    };
-    try { await host.storage?.set(TICKET_KEY, JSON.stringify(ticketMemo)); } catch { /* ignore */ }
-    return ticketMemo.token;
+  // Non-reversible fingerprint for comparing tokens / binding caches to an
+  // account without storing token fragments.
+  function fingerprint(value) {
+    const s = String(value ?? '');
+    if (!s) return '';
+    let djb = 5381;
+    for (let i = 0; i < s.length; i++) djb = ((djb << 5) + djb + s.charCodeAt(i)) >>> 0;
+    return `${hex8(fnv1a(s))}${hex8(djb)}.${s.length}`;
   }
 
-  // ---- mapping ---------------------------------------------------------------
-  function coverUrl(input, book) {
-    const raw = text(book?.cover_url);
-    if (!raw) return undefined;
-    const media = raw.match(/\/api\/v1\/media\/([0-9a-f]{16,})/i);
-    if (media) return `https://img.321cdn.com/api/v1/media/t/256/${media[1]}`;
-    if (raw.startsWith('https://img.321cdn.com/')) return raw;
-    if (raw.startsWith('/')) return base(input) + raw;
+  function makeError(code, message, extra = {}) {
+    const error = host.error(code, message,
+      extra.retryAfterMs ? {retryAfterMs: extra.retryAfterMs} : undefined);
+    if (extra.status !== undefined) error.status = extra.status;
+    if (extra.serverCode !== undefined) error.serverCode = extra.serverCode;
+    if (extra.serverMessage !== undefined) error.serverMessage = extra.serverMessage;
+    if (extra.retryAfterMs !== undefined) error.retryAfterMs = extra.retryAfterMs;
+    return error;
+  }
+
+  // ---- declared-host whitelist ---------------------------------------------
+  // Mirrors manifest.json permissions.network.origins (API hosts only; the
+  // image CDN img.321cdn.com is declared for resources, never for tokens).
+  function isDeclaredHost(hostname) {
+    const h = String(hostname || '').toLowerCase().replace(/\.$/, '');
+    if (!h || h.length > 253) return false;
+    if (h === 'alicesw.com' || h.endsWith('.alicesw.com')) return true;
+    if (h === 'alicesw.homes' || h.endsWith('.alicesw.homes')) return true;
+    return /^(www\.)?alicesw([1-9]|1[0-9]|20)\.homes$/.test(h);
+  }
+
+  function isDeclaredImageHost(hostname) {
+    return isDeclaredHost(hostname)
+      || String(hostname || '').toLowerCase() === 'img.321cdn.com';
+  }
+
+  // Parse "alicesw7.homes", "www.alicesw7.homes" or a full http(s) URL down
+  // to a bare hostname. Returns null for anything malformed (userinfo,
+  // spaces, non-http schemes, bad labels, bad port).
+  function parseHostname(value) {
+    let raw = text(value);
+    if (!raw || /\s/.test(raw)) return null;
+    const scheme = raw.match(/^([a-z][a-z0-9+.-]*):\/\//i);
+    if (scheme) {
+      if (!/^https?$/i.test(scheme[1])) return null;
+      raw = raw.slice(scheme[0].length);
+    } else if (raw.includes('://')) {
+      return null;
+    }
+    const authority = raw.split(/[/?#]/)[0];
+    if (!authority || authority.includes('@')) return null;
+    const hostPort = authority.match(/^([a-z0-9.-]+)(?::(\d{1,5}))?$/i);
+    if (!hostPort) return null;
+    if (hostPort[2] && Number(hostPort[2]) > 65535) return null;
+    const hostname = hostPort[1].toLowerCase().replace(/\.$/, '');
+    if (!/^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/.test(hostname)) {
+      return null;
+    }
+    return hostname;
+  }
+
+  function base(input) {
+    // Custom domain wins over the preset radio, but only when it matches a
+    // declared pattern. An undeclared custom domain is a hard BAD_INPUT:
+    // silently falling back (or worse, using it) would either confuse the
+    // user or leak tokens to an undeclared host.
+    const custom = text(input?.settings?.customSite ?? input?.customSite);
+    if (custom) {
+      const hostname = parseHostname(custom);
+      if (!hostname || !isDeclaredHost(hostname)) {
+        throw makeError('BAD_INPUT',
+          `自定义域名「${custom.slice(0, 80)}」未声明/不支持：只支持已声明的 alicesw.com、*.alicesw.com、alicesw.homes、*.alicesw.homes、alicesw1~20.homes（含 www），令牌不会发往未声明域名`);
+      }
+      return 'https://' + hostname;
+    }
+    // Priority: an explicitly chosen non-default preset site wins; the
+    // settings default (www.alicesw.com) must not shadow the host's
+    // activeOrigin, so a declared activeOrigin wins over the default.
+    // Undeclared candidates are never adopted.
+    const declared = (candidate) => {
+      const hostname = parseHostname(candidate);
+      return hostname && isDeclaredHost(hostname) ? hostname : null;
+    };
+    const preset = declared(input?.settings?.site);
+    if (preset && preset !== 'www.alicesw.com' && preset !== 'alicesw.com') {
+      return 'https://' + preset;
+    }
+    const passthrough = declared(input?.site);
+    if (passthrough && passthrough !== 'www.alicesw.com'
+      && passthrough !== 'alicesw.com') {
+      return 'https://' + passthrough;
+    }
+    const active = declared(input?.activeOrigin) || declared(input?.origin);
+    if (active) return 'https://' + active;
+    if (passthrough) return 'https://' + passthrough;
+    if (preset) return 'https://' + preset;
+    return 'https://www.alicesw.com';
+  }
+
+  // ---- session (access/refresh tokens) --------------------------------------
+  // A session is {access, refresh, origin, settingsHash, baseSettingsHash}.
+  // settingsHash fingerprints BOTH settings tokens (access + refresh), so
+  // changing only the refresh token also invalidates the memo. A login
+  // session records the settings hash present at login time; if the user
+  // later edits the settings tokens, the new settings win.
+  let sessionMemo = null;
+  let sessionMemoSettingsHash = null; // settings hash the memo was built under
+  let loggedOutState = null; // {settingsHash, unknown} tombstone, in-memory
+  // Bumped synchronously by logout/clear so a refresh (or login) that was
+  // already in flight cannot resurrect the session when it completes.
+  let sessionGeneration = 0;
+
+  function settingsTokens(input) {
+    return {
+      access: text(input?.settings?.accessToken),
+      refresh: text(input?.settings?.refreshToken),
+    };
+  }
+
+  function settingsHashOf(input) {
+    const {access, refresh} = settingsTokens(input);
+    if (!access && !refresh) return '';
+    return `${fingerprint(access)}:${fingerprint(refresh)}`;
+  }
+
+  async function readStoredSession() {
+    try {
+      const raw = await host.storage?.get(SESSION_KEY);
+      const stored = raw ? JSON.parse(raw) : null;
+      return stored && typeof stored === 'object' ? stored : null;
+    } catch { return null; }
+  }
+
+  async function loadSession(input) {
+    const currentHash = settingsHashOf(input);
+    if (loggedOutState) {
+      if (loggedOutState.unknown || loggedOutState.settingsHash === currentHash) {
+        return null; // do not resurrect from unchanged settings after logout
+      }
+      loggedOutState = null; // settings tokens changed since logout: allow
+    }
+    // Compare the settings hash on every call: any change (access or
+    // refresh only) invalidates the memo.
+    if (sessionMemo && sessionMemoSettingsHash === currentHash) return sessionMemo;
+    sessionMemo = null;
+    sessionMemoSettingsHash = currentHash;
+    const stored = await readStoredSession();
+    if (stored?.loggedOut) {
+      if (stored.settingsHash === currentHash) return null;
+      // Settings changed since the persisted logout: tombstone is stale.
+    } else if (stored?.access || stored?.refresh) {
+      const usable = stored.origin === 'login'
+        ? (stored.baseSettingsHash || '') === currentHash
+        : currentHash
+          ? stored.settingsHash === currentHash
+          : !stored.origin; // legacy login session; settings-derived ones die with their settings
+      if (usable) {
+        sessionMemo = stored;
+        return sessionMemo;
+      }
+    }
+    const {access, refresh} = settingsTokens(input);
+    if (access || refresh) {
+      sessionMemo = {
+        access, refresh, origin: 'settings',
+        settingsHash: currentHash, baseSettingsHash: currentHash,
+      };
+      return sessionMemo;
+    }
+    return null;
+  }
+
+  async function saveSession(session, contextSettingsHash, generation) {
+    if (generation !== undefined && generation !== sessionGeneration) return;
+    sessionMemo = session;
+    sessionMemoSettingsHash = contextSettingsHash
+      ?? session.baseSettingsHash ?? session.settingsHash ?? '';
+    try {
+      await host.storage?.set(SESSION_KEY, JSON.stringify(session));
+    } catch { /* non-fatal: settings tokens still work */ }
+  }
+
+  async function clearStoredSession() {
+    sessionGeneration += 1;
+    refreshFlights.clear();
+    sessionMemo = null;
+    sessionMemoSettingsHash = null;
+    try { await host.storage?.remove(SESSION_KEY); } catch { /* ignore */ }
+  }
+
+  // ---- HTTP ------------------------------------------------------------------
+  const KNOWN_CODES = new Set([
+    'BAD_INPUT', 'AUTH_REQUIRED', 'ACCESS_DENIED', 'CAPTCHA_REQUIRED',
+    'NETWORK_ERROR', 'UNSUPPORTED_METHOD', 'RATE_LIMITED', 'NOT_FOUND',
+    'HTTP_ERROR', 'PARSE_ERROR', 'PERMISSION_DENIED', 'OUTPUT_INVALID',
+    'CANCELLED', 'TIMEOUT', 'SOURCE_ERROR', 'UNSUPPORTED_MEDIA',
+    'PAYMENT_REQUIRED', 'VIP_REQUIRED',
+  ]);
+
+  function parseRetryAfterMs(response, parsed) {
+    const headers = response?.headers || {};
+    const headerValue = headers['retry-after'] ?? headers['Retry-After'];
+    let ms = 0;
+    if (headerValue !== undefined) {
+      const seconds = Number(headerValue);
+      if (Number.isFinite(seconds) && seconds > 0) ms = seconds * 1000;
+      else {
+        const when = Date.parse(String(headerValue));
+        if (Number.isFinite(when)) ms = when - Date.now();
+      }
+    }
+    if (!ms && parsed && typeof parsed === 'object') {
+      const bodyMs = Number(parsed.retry_after_ms ?? parsed.retryAfterMs);
+      const bodySec = Number(parsed.retry_after ?? parsed.retryAfter);
+      if (Number.isFinite(bodyMs) && bodyMs > 0) ms = bodyMs;
+      else if (Number.isFinite(bodySec) && bodySec > 0) ms = bodySec * 1000;
+    }
+    if (!ms || !Number.isFinite(ms)) ms = 30_000;
+    return Math.min(300_000, Math.max(1000, Math.round(ms)));
+  }
+
+  // One raw request, parsed into {status, headers, parsed, data,
+  // serverCode, serverMessage, envelopeCode}. Transport failures become
+  // NETWORK_ERROR so callers can tell them apart from auth failures.
+  async function requestJson(url, {method = 'GET', headers = {}, body} = {}) {
+    let response;
+    try {
+      response = await host.request({
+        url, method, headers,
+        ...(body !== undefined ? {body: JSON.stringify(body)} : {}),
+      });
+    } catch (error) {
+      if (error && KNOWN_CODES.has(error.code)) throw error;
+      throw makeError('NETWORK_ERROR',
+        `网络请求失败，请检查网络后重试${error?.message ? `（${text(error.message, 120)}）` : ''}`);
+    }
+    let parsed = null;
+    const rawBody = typeof response?.body === 'string' ? response.body : '';
+    if (rawBody.trim()) {
+      try { parsed = JSON.parse(rawBody); } catch { parsed = null; }
+    }
+    const isEnvelope = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      && ('code' in parsed || 'data' in parsed || 'error' in parsed || 'message' in parsed);
+    const serverMessage = isEnvelope
+      ? text(parsed.message || parsed.msg
+        || (typeof parsed.error === 'string' ? parsed.error : parsed.error?.message))
+      : '';
+    const serverCode = isEnvelope
+      ? (parsed.code ?? parsed.error_code ?? parsed.errorCode
+        ?? (parsed.error && typeof parsed.error === 'object' ? parsed.error.code : undefined))
+      : undefined;
+    return {
+      status: Number(response?.status) || 0,
+      headers: response?.headers || {},
+      parsed,
+      rawBody,
+      data: isEnvelope ? ('data' in parsed ? parsed.data : null) : parsed,
+      serverCode,
+      serverMessage,
+      envelopeCode: isEnvelope ? parsed.code : undefined,
+    };
+  }
+
+  function isSuccessResult(result) {
+    if (result.status < 200 || result.status >= 300) return false;
+    // 204/205 (and any 2xx with an empty body) is a success, e.g. adding
+    // to the bookshelf; never report it as HTTP_ERROR/PARSE_ERROR.
+    if (result.status === 204 || result.status === 205
+      || !result.rawBody.trim()) {
+      return true;
+    }
+    const code = result.envelopeCode;
+    if (code === undefined || code === null) {
+      return result.parsed !== null;
+    }
+    const numeric = Number(code);
+    return numeric === 0 || (numeric >= 200 && numeric < 300)
+      || /^(success|ok)$/i.test(String(code));
+  }
+
+  function isTicketResult(result) {
+    const status = result.status;
+    const envelope = Number(result.envelopeCode);
+    if (!(status === 401 || status === 403 || envelope === 401 || envelope === 403)) {
+      return false;
+    }
+    return /ticket/i.test(String(result.serverCode ?? ''))
+      || /READER_TICKET|阅读票据|浏览器正常访问/.test(result.serverMessage || '');
+  }
+
+  function isAuthFailure(result) {
+    if (isTicketResult(result)) return false;
+    if (result.status === 401 || Number(result.envelopeCode) === 401) return true;
+    return /^(UNAUTHORIZED|AUTH_REQUIRED|TOKEN_EXPIRED|ACCESS_TOKEN_EXPIRED|INVALID_TOKEN)$/i
+      .test(String(result.serverCode ?? ''));
+  }
+
+  // Map a failed result to a plugin error, preserving the server code and
+  // message on the error object (serverCode / serverMessage / status).
+  function throwForResult(result, authMessage) {
+    const extra = {
+      status: result.status,
+      serverCode: result.serverCode,
+      serverMessage: result.serverMessage || undefined,
+    };
+    const message = result.serverMessage;
+    if (result.status === 429 || Number(result.envelopeCode) === 429) {
+      const retryAfterMs = parseRetryAfterMs(result, result.parsed);
+      throw makeError('RATE_LIMITED',
+        message || `站点请求太频繁，约 ${Math.ceil(retryAfterMs / 1000)} 秒后再试`,
+        {...extra, retryAfterMs});
+    }
+    if (result.status === 401 || Number(result.envelopeCode) === 401
+      || isAuthFailure(result)) {
+      throw makeError('AUTH_REQUIRED',
+        message || authMessage
+          || '请先在插件设置里填入爱丽丝书屋的 access_token（登录后章节和书架需要）',
+        extra);
+    }
+    if (result.status === 404 || Number(result.envelopeCode) === 404) {
+      throw makeError('NOT_FOUND', message || '站点上没有这本书或章节', extra);
+    }
+    if (result.status === 403 || Number(result.envelopeCode) === 403) {
+      throw makeError('ACCESS_DENIED', message || '站点拒绝了这次访问', extra);
+    }
+    if (result.status >= 200 && result.status < 300 && result.parsed === null
+      && result.rawBody.trim()) {
+      throw makeError('PARSE_ERROR', '站点返回了无法解析的数据，稍后再试', extra);
+    }
+    throw makeError('HTTP_ERROR',
+      message || `站点暂时不可用（HTTP ${result.status || '未知'}）`, extra);
+  }
+
+  // Refresh with single-flight: concurrent 401s share one refresh request.
+  // Returns the renewed session, or null when the refresh token itself is
+  // invalid. Network / rate-limit / server failures throw distinctly so
+  // they are never mistaken for an invalid token.
+  const refreshFlights = new Map();
+  async function refreshSession(input, session, {persist = true} = {}) {
+    if (!session?.refresh) return null;
+    const generationAtStart = sessionGeneration;
+    const site = base(input);
+    const key = `${site}|${fingerprint(session.refresh)}`;
+    let flight = refreshFlights.get(key);
+    if (!flight) {
+      flight = (async () => {
+        const result = await requestJson(site + '/api/v1/auth/refresh', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json', Accept: 'application/json'},
+          body: {refresh_token: session.refresh},
+        });
+        const data = (result.data && typeof result.data === 'object')
+          ? result.data : result.parsed;
+        const access = text(data?.access_token || data?.accessToken || data?.token);
+        if (isSuccessResult(result) && access) {
+          return {
+            ...session,
+            access,
+            refresh: text(data.refresh_token || data.refreshToken) || session.refresh,
+          };
+        }
+        const code = Number(result.envelopeCode);
+        if ([400, 401, 403].includes(result.status) || [400, 401, 403].includes(code)) {
+          return null; // refresh token invalid / revoked
+        }
+        // 429 / 5xx / malformed success: distinct from an invalid token.
+        try {
+          throwForResult(result, 'refresh_token 无效或已过期，请重新从浏览器复制');
+        } catch (error) {
+          if (error.code === 'HTTP_ERROR' || error.code === 'PARSE_ERROR') {
+            error.message = `令牌续期失败：${error.message}`;
+          }
+          throw error;
+        }
+        return null;
+      })();
+      refreshFlights.set(key, flight);
+      const cleanup = () => {
+        if (refreshFlights.get(key) === flight) refreshFlights.delete(key);
+      };
+      flight.then(cleanup, cleanup);
+    }
+    const next = await flight;
+    // A logout/clear during the flight wins: return the renewed session
+    // to the already-running caller but never persist it back.
+    if (next && persist && generationAtStart === sessionGeneration
+      && !loggedOutState) {
+      await saveSession(next,
+        settingsHashOf(input) || session.baseSettingsHash || '',
+        generationAtStart);
+    }
+    return next;
+  }
+
+  // auth: false = anonymous; true = send session if any (401 -> AUTH_REQUIRED);
+  // 'optional' = send session if any, fall back to anonymous on auth failure
+  // (public detail/chapters stay readable with a stale token).
+  async function api(input, path, {
+    method = 'GET', body, auth = false, headers = {},
+    session: sessionOverride, persistRefresh = true, onSessionRenewed,
+  } = {}) {
+    const site = base(input); // validates custom domain before any token is sent
+    let session = sessionOverride
+      ?? (auth ? await loadSession(input) : null);
+    const attempt = (access) => requestJson(site + '/api/v1' + path, {
+      method,
+      headers: {
+        Accept: 'application/json',
+        ...(body !== undefined ? {'Content-Type': 'application/json'} : {}),
+        ...(access ? {Authorization: 'Bearer ' + access} : {}),
+        ...headers,
+      },
+      ...(body !== undefined ? {body} : {}),
+    });
+    let access = session?.access || '';
+    if (auth && session && !access && session.refresh) {
+      const renewed = await refreshSession(input, session, {persist: persistRefresh});
+      if (renewed) {
+        session = renewed;
+        access = renewed.access;
+        onSessionRenewed?.(renewed);
+      } else if (auth !== 'optional') {
+        throw makeError('AUTH_REQUIRED', 'refresh_token 无效或已过期，请重新从浏览器复制');
+      } else {
+        session = null;
+      }
+    }
+    let result = await attempt(access);
+    if (!isSuccessResult(result) && auth && session?.refresh
+      && isAuthFailure(result)) {
+      // Covers HTTP 401 and envelope code:401 alike. Ticket errors are
+      // excluded by isAuthFailure so the reader can refetch its ticket.
+      const renewed = await refreshSession(input, session, {persist: persistRefresh});
+      if (renewed) {
+        session = renewed;
+        access = renewed.access;
+        onSessionRenewed?.(renewed);
+        result = await attempt(access);
+      } else if (auth === 'optional') {
+        access = '';
+        result = await attempt('');
+      }
+    }
+    if (!isSuccessResult(result) && auth === 'optional' && access
+      && isAuthFailure(result)) {
+      result = await attempt('');
+    }
+    if (isSuccessResult(result)) return result.data;
+    throwForResult(result);
+    return null; // unreachable
+  }
+
+  // ---- reader ticket ---------------------------------------------------------
+  // The chapter endpoint rejects direct calls with READER_TICKET_REQUIRED.
+  // The web reader first POSTs a signed ticket request: FNV-1a based sig
+  // over client/ts/nonce, no secret involved. The cached ticket is bound
+  // to site + account fingerprint, so switching accounts refetches it.
+  let ticketMemo = null;
+  let ticketGeneration = 0;
+  const ticketFlights = new Map();
+
+  // With expectedToken, only clear when the memo is still that (failed)
+  // ticket: a concurrent reader may already have fetched a fresh one.
+  async function clearTicket(expectedToken) {
+    if (expectedToken && ticketMemo?.token
+      && ticketMemo.token !== expectedToken) {
+      return;
+    }
+    ticketGeneration += 1;
+    ticketMemo = null;
+    try { await host.storage?.remove(TICKET_KEY); } catch { /* ignore */ }
+  }
+
+  function ticketExpiryMs(data) {
+    const now = Date.now();
+    const absolute = Number(data?.expires_at ?? data?.expiresAt);
+    if (Number.isFinite(absolute) && absolute > 0) {
+      const ms = absolute > 1e12 ? absolute : absolute * 1000;
+      if (ms > now) return Math.min(ms, now + 2 * 3600_000);
+    }
+    let ttlSec = Number(data?.expires_in ?? data?.expiresIn ?? data?.ttl);
+    if (!Number.isFinite(ttlSec) || ttlSec <= 0) ttlSec = 1200;
+    if (ttlSec > 86_400) ttlSec /= 1000; // milliseconds mistaken for seconds
+    ttlSec = Math.min(7200, Math.max(30, ttlSec));
+    return now + ttlSec * 1000;
+  }
+
+  function ticketUsable(ticket, site, accountFp) {
+    if (!ticket?.token || ticket.site !== site || ticket.accountFp !== accountFp) {
+      return false;
+    }
+    const issuedAt = Number(ticket.issuedAt) || 0;
+    const buffer = Math.min(60_000, Math.max(0, (ticket.expiresAt - issuedAt) / 4));
+    return Date.now() < ticket.expiresAt - buffer;
+  }
+
+  function serverTimeMs(result) {
+    const headers = result?.headers || {};
+    const dateHeader = headers.date ?? headers.Date ?? headers.DATE;
+    if (dateHeader) {
+      const parsed = Date.parse(String(dateHeader));
+      if (Number.isFinite(parsed)) return parsed;
+    }
+    const bodies = [result?.parsed, result?.data];
+    for (const body of bodies) {
+      if (!body || typeof body !== 'object') continue;
+      for (const key of ['server_time', 'serverTime', 'server_timestamp',
+        'timestamp', 'now', 'time', 'ts']) {
+        const value = body[key];
+        if (value === undefined || value === null || value === '') continue;
+        const numeric = Number(value);
+        if (Number.isFinite(numeric) && numeric > 0) {
+          return numeric > 1e12 ? numeric : numeric * 1000;
+        }
+        const parsed = Date.parse(String(value));
+        if (Number.isFinite(parsed)) return parsed;
+      }
+    }
+    return null;
+  }
+
+  async function readerTicket(input) {
+    const site = base(input);
+    const session = await loadSession(input);
+    const accountFp = session
+      ? fingerprint(session.access || session.refresh) : 'anon';
+    if (ticketUsable(ticketMemo, site, accountFp)) return ticketMemo.token;
+    const generation = ticketGeneration;
+    const key = `${site}|${accountFp}|${generation}`;
+    let flight = ticketFlights.get(key);
+    if (!flight) {
+      flight = (async () => {
+        try {
+          const raw = await host.storage?.get(TICKET_KEY);
+          const stored = raw ? JSON.parse(raw) : null;
+          if (ticketUsable(stored, site, accountFp)
+            && generation === ticketGeneration) {
+            ticketMemo = stored;
+            return stored.token;
+          }
+        } catch { /* fall through to a fresh ticket */ }
+        const client = 'web-reader-1';
+        const attempt = async (ts) => {
+          let nonce = '';
+          for (let i = 0; i < 16; i++) {
+            nonce += '0123456789abcdef'[Math.floor(Math.random() * 16)];
+          }
+          const a = fnv1a(`nb-rtk-v1:${client}:${ts}:${nonce}`);
+          const o = fnv1a(`nb-rtk-v1#:${nonce}:${ts}:${client}:${a.toString(16)}`);
+          return requestJson(site + '/api/v1/reader/ticket', {
+            method: 'POST',
+            headers: {
+              Accept: 'application/json', 'Content-Type': 'application/json',
+              'X-Reader-Client': client,
+            },
+            body: {ts, nonce, sig: hex8(a) + hex8(o)},
+          });
+        };
+        let result = await attempt(Math.floor(Date.now() / 1000));
+        if (!isSuccessResult(result)) {
+          // Clock skew: the signed ts is rejected (401/403/400). Retry
+          // exactly once with the server's own time (Date header or a
+          // timestamp in the body) instead of misreporting it as a
+          // login failure.
+          const serverMs = serverTimeMs(result);
+          const looksLikeSkew = [400, 401, 403, 408, 409, 422]
+            .includes(result.status)
+            || [400, 401, 403].includes(Number(result.envelopeCode))
+            || /time|clock|timestamp|ts\b|签名|时间|过期/i
+              .test(`${result.serverCode ?? ''} ${result.serverMessage || ''}`);
+          if (serverMs && looksLikeSkew
+            && Math.abs(serverMs - Date.now()) > 1000) {
+            result = await attempt(Math.floor(serverMs / 1000));
+          }
+        }
+        if (!isSuccessResult(result)) {
+          // A ticket failure is not an account-login failure.
+          if (result.status === 401 || result.status === 403
+            || [401, 403].includes(Number(result.envelopeCode))) {
+            throw makeError('ACCESS_DENIED',
+              result.serverMessage
+                || '阅读票据获取失败，请稍后再试（与账号登录无关）',
+              {status: result.status, serverCode: result.serverCode,
+                serverMessage: result.serverMessage || undefined});
+          }
+          throwForResult(result);
+        }
+        const data = result.data;
+        const token = text(data?.token || data?.reader_token || data?.ticket);
+        if (!token) throw makeError('HTTP_ERROR', '站点没有发阅读票据，稍后再试');
+        const memo = {
+          site, accountFp, token,
+          issuedAt: Date.now(), expiresAt: ticketExpiryMs(data),
+        };
+        if (generation === ticketGeneration) {
+          ticketMemo = memo;
+          try {
+            await host.storage?.set(TICKET_KEY, JSON.stringify(memo));
+          } catch { /* ignore */ }
+        }
+        return token;
+      })();
+      ticketFlights.set(key, flight);
+      const cleanup = () => {
+        if (ticketFlights.get(key) === flight) ticketFlights.delete(key);
+      };
+      flight.then(cleanup, cleanup);
+    }
+    return flight;
+  }
+
+  // ---- shape normalization ---------------------------------------------------
+  function validId(value) {
+    if (value === null || value === undefined) return '';
+    const s = String(value).trim();
+    if (!s || s === '0' || /^(undefined|null|nan)$/i.test(s)) return '';
+    return s;
+  }
+
+  function firstText(...values) {
+    for (const value of values) {
+      if (typeof value === 'string' || typeof value === 'number') {
+        const s = text(value);
+        if (s) return s;
+      } else if (value && typeof value === 'object') {
+        const s = text(value.name || value.title || value.label
+          || value.pen_name || value.nickname || value.username);
+        if (s) return s;
+      }
+    }
+    return '';
+  }
+
+  function toBool(value) {
+    if (typeof value === 'boolean') return value;
+    if (typeof value === 'number') return value !== 0;
+    if (typeof value === 'string') {
+      if (/^(true|1|yes|y|on)$/i.test(value.trim())) return true;
+      if (/^(false|0|no|n|off)$/i.test(value.trim())) return false;
+    }
     return undefined;
+  }
+
+  // Counts arrive as numbers or numeric strings ("12", "1,234", "12.5万").
+  // Anything else (objects, NaN, negatives, absurd magnitudes) becomes 0
+  // instead of leaking into chapterCount/wordCount/pagination.
+  function toCount(value) {
+    let n;
+    if (typeof value === 'number') {
+      n = value;
+    } else if (typeof value === 'string') {
+      const cleaned = value.trim().replace(/,/g, '');
+      const match = cleaned.match(/^(\d+(?:\.\d+)?)\s*(万|亿)?$/);
+      if (!match) return 0;
+      n = Number(match[1])
+        * (match[2] === '亿' ? 1e8 : match[2] === '万' ? 1e4 : 1);
+    } else {
+      return 0;
+    }
+    if (!Number.isFinite(n) || n <= 0 || n > 1e12) return 0;
+    return Math.floor(n);
+  }
+
+  // Tags keep their server id when present so tagIds stays consistent
+  // with the filters endpoint ids; bare names map to themselves.
+  function normalizeTagEntries(raw) {
+    const entries = [];
+    const seen = new Set();
+    const push = (value) => {
+      const name = firstText(value);
+      if (!name || seen.has(name)) return;
+      seen.add(name);
+      let id = name;
+      if (value && typeof value === 'object') {
+        const rawId = value.id ?? value.tag_id ?? value.tagId;
+        if (rawId === 0 || rawId === '0') id = '0';
+        else id = validId(rawId) || name;
+      }
+      entries.push({name, id});
+    };
+    for (const source of [raw?.tags, raw?.matched_tags, raw?.tag_names, raw?.book_tags]) {
+      if (Array.isArray(source)) source.forEach(push);
+      else if (typeof source === 'string') source.split(/[,，、|]/).forEach(push);
+    }
+    // Already-normalized books (pageResult -> toItem) carry tagIds.
+    if (raw?.tagIds && typeof raw.tagIds === 'object') {
+      for (const entry of entries) {
+        const kept = raw.tagIds[entry.name];
+        if (kept !== undefined && kept !== null && String(kept) !== '') {
+          entry.id = String(kept);
+        }
+      }
+    }
+    return entries;
+  }
+
+  function normalizeTags(raw) {
+    return normalizeTagEntries(raw).map((entry) => entry.name);
+  }
+
+  function isCompleteBook(raw) {
+    const flags = [raw?.is_finished, raw?.is_completed, raw?.finished, raw?.completed];
+    for (const flag of flags) {
+      const value = toBool(flag);
+      if (value !== undefined) return value;
+    }
+    if (typeof raw?.isComplete === 'boolean') return raw.isComplete;
+    const status = firstText(raw?.status, raw?.book_status, raw?.state).toLowerCase();
+    return /^(completed|complete|finished|finish|ended|end)$/.test(status)
+      || status.includes('完结') || status.includes('完本');
+  }
+
+  // Canonical book from any observed shape: plain book, {book: {...}}
+  // nesting, or flat shelf rows (book_id/book_title/book_author/...).
+  // Returns null when there is no usable id (never the string "undefined").
+  function normalizeBook(raw, {shelfRow = false} = {}) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const nested = (raw.book && typeof raw.book === 'object' && !Array.isArray(raw.book))
+      ? raw.book : null;
+    const merged = {...(nested || {})};
+    for (const [key, value] of Object.entries(raw)) {
+      if (key === 'book') continue;
+      if (merged[key] === undefined || merged[key] === null || merged[key] === '') {
+        merged[key] = value;
+      }
+    }
+    // In a shelf row, row.id is the shelf entry id, not the book id: a
+    // flat book_* row without book_id (and without a nested book) has no
+    // usable book id and must be filtered, not mapped onto the entry id.
+    if (shelfRow && !nested && !validId(merged.book_id)
+      && ['book_title', 'book_author', 'book_cover_url', 'book_status',
+        'book_synopsis', 'book_category_name']
+        .some((key) => merged[key] !== undefined)) {
+      return null;
+    }
+    const id = validId(nested ? (nested.id ?? merged.book_id ?? merged.id)
+      : (merged.book_id ?? merged.id ?? merged.bookId));
+    if (!id) return null;
+    const title = firstText(merged.title, merged.book_title, merged.name, merged.book_name);
+    const author = firstText(
+      merged.original_author, merged.author, merged.author_name,
+      merged.book_author, merged.book_author_name,
+      Array.isArray(merged.authors) ? merged.authors[0] : undefined,
+      merged.importer_name);
+    const category = firstText(
+      merged.category, merged.category_name, merged.book_category_name,
+      merged.book_category, merged.categoryName, merged.group_name);
+    const categoryIdRaw = (merged.category && typeof merged.category === 'object')
+      ? (merged.category.id ?? merged.category.category_id)
+      : (merged.category_id ?? merged.book_category_id ?? merged.categoryId);
+    const categoryId = (categoryIdRaw === 0 || categoryIdRaw === '0')
+      ? '0' : validId(categoryIdRaw);
+    const tagEntries = normalizeTagEntries(merged);
+    const firstCount = (...values) => {
+      for (const value of values) {
+        const count = toCount(value);
+        if (count) return count;
+      }
+      return 0;
+    };
+    const coverRaw = firstText(
+      merged.cover_url, merged.book_cover_url, merged.coverRaw,
+      typeof merged.cover === 'string' ? merged.cover : merged.cover?.url,
+      merged.book_cover, merged.image_url, merged.thumbnail_url, merged.coverUrl);
+    return {
+      id,
+      bookNo: validId(merged.book_no ?? merged.bookNo),
+      title,
+      missingTitle: !title,
+      author,
+      category,
+      categoryId,
+      tags: tagEntries.map((entry) => entry.name),
+      tagIds: Object.fromEntries(
+        tagEntries.map((entry) => [entry.name, entry.id])),
+      coverRaw,
+      synopsis: firstText(merged.synopsis, merged.book_synopsis,
+        merged.description, merged.intro, merged.book_description),
+      isComplete: isCompleteBook(merged),
+      chapterCount: firstCount(merged.chapter_count, merged.book_chapter_count,
+        merged.chapters_count, merged.total_chapters, merged.chapterCount),
+      wordCount: firstCount(merged.word_count, merged.book_word_count,
+        merged.words, merged.wordCount),
+      lastChapterAt: firstText(merged.last_chapter_at, merged.book_last_chapter_at,
+        merged.lastChapterAt, merged.updated_at, merged.last_update),
+      lastChapterTitle: firstText(merged.last_chapter_title,
+        merged.latest_chapter_title, merged.book_last_chapter_title,
+        merged.lastChapterTitle),
+    };
+  }
+
+  // List payloads arrive as a bare array or under books/items/list/rows/
+  // results/chapters/categories/tags/data/records, sometimes nested twice.
+  function unwrapList(data, depth = 0) {
+    if (Array.isArray(data)) return data;
+    if (!data || typeof data !== 'object' || depth > 3) return [];
+    for (const key of ['books', 'items', 'list', 'rows', 'results', 'chapters',
+      'categories', 'tags', 'records', 'data']) {
+      const value = data[key];
+      if (Array.isArray(value)) return value;
+      if (value && typeof value === 'object') {
+        const inner = unwrapList(value, depth + 1);
+        if (inner.length) return inner;
+      }
+    }
+    if (data.book && typeof data.book === 'object') return [data];
+    return [];
+  }
+
+  function unwrapPage(data) {
+    const rows = unwrapList(data);
+    // Pagination fields may sit on the outer object, in a pagination
+    // sub-object, or beside the rows in a nested container.
+    const containers = [];
+    const collect = (value, depth) => {
+      if (!value || typeof value !== 'object' || Array.isArray(value)
+        || depth > 3) {
+        return;
+      }
+      containers.push(value);
+      for (const key of ['pagination', 'page_info', 'meta', 'data']) {
+        collect(value[key], depth + 1);
+      }
+    };
+    collect(data, 0);
+    const pick = (...keys) => {
+      for (const container of containers) {
+        for (const key of keys) {
+          const value = container[key];
+          if (value !== undefined && value !== null && value !== '') {
+            return value;
+          }
+        }
+      }
+      return undefined;
+    };
+    const totalRaw = pick('total', 'total_count', 'count');
+    const totalPagesRaw = pick('total_pages', 'totalPages', 'pages');
+    const total = toCount(totalRaw);
+    const totalPages = toCount(totalPagesRaw);
+    // An explicitly reported total of 0 is still authoritative.
+    const totalKnown = totalRaw !== undefined
+      && (typeof totalRaw === 'number' || typeof totalRaw === 'string')
+      && Number.isFinite(Number(totalRaw)) && Number(totalRaw) >= 0;
+    const pageSize = toCount(pick('page_size', 'per_page', 'pageSize'))
+      || PAGE_SIZE;
+    return {rows, total, totalPages, pageSize, totalKnown};
+  }
+
+  // ---- cover / image URLs ------------------------------------------------------
+  // Only declared hosts (site patterns + img.321cdn.com) are ever returned;
+  // undeclared CDN URLs are dropped instead of producing a broken chain.
+  function normalizeImageUrl(input, rawValue, {thumbnail = false} = {}) {
+    let raw = text(rawValue);
+    if (!raw || /^data:/i.test(raw)) return undefined;
+    if (raw.startsWith('//')) raw = 'https:' + raw;
+    let hostname = null;
+    let pathPart = raw;
+    const absolute = raw.match(/^https?:\/\/([^/?#]+)([^?#]*)/i);
+    if (absolute) {
+      hostname = parseHostname(absolute[1]);
+      pathPart = absolute[2] || '/';
+      if (!hostname || !isDeclaredImageHost(hostname)) return undefined;
+    } else if (!raw.startsWith('/')) {
+      pathPart = '/' + raw.replace(/^\.?\//, '');
+    }
+    if (thumbnail) {
+      const media = pathPart.match(/\/api\/v1\/media\/(?:t\/\d+\/)?([0-9A-Za-z_-]{8,})/);
+      if (media) return `https://img.321cdn.com/api/v1/media/t/256/${media[1]}`;
+    }
+    if (absolute) {
+      // Upgrade http on declared hosts; keep https as-is (query preserved).
+      return 'https://' + hostname + raw.slice(raw.indexOf(absolute[1]) + absolute[1].length);
+    }
+    return base(input) + (raw.startsWith('/') ? raw : pathPart);
+  }
+
+  function coverResource(input, book) {
+    const url = normalizeImageUrl(input, book.coverRaw, {thumbnail: true});
+    if (!url) return undefined;
+    // Resource.headers contract allows Referer on a declared origin.
+    return {url, headers: {Referer: base(input) + '/'}};
   }
 
   function wordLabel(count) {
     const n = Number(count) || 0;
     if (!n) return '';
-    return n >= 10000 ? `${(n / 10000).toFixed(1).replace(/\.0$/, '')}万字` : `${n}字`;
+    return n >= 10000
+      ? `${(n / 10000).toFixed(1).replace(/\.0$/, '')}万字` : `${n}字`;
   }
 
-  function toItem(input, book) {
-    const author = text(book.original_author || book.author?.pen_name || book.author_name || book.importer_name);
-    const category = text(book.category?.name || book.category_name);
-    const tagNames = Array.isArray(book.tags)
-      ? book.tags.map((tag) => text(typeof tag === 'string' ? tag : tag?.name)).filter(Boolean)
-      : [];
-    const complete = book.status === 'completed' || book.is_finished === true;
-    const subtitle = [category, wordLabel(book.word_count), complete ? '已完结' : '连载中']
-      .filter(Boolean).join(' · ');
-    const cover = coverUrl(input, book);
+  function toItem(input, raw, {placeholderTitle} = {}) {
+    const book = normalizeBook(raw);
+    if (!book) return null;
+    const subtitle = [
+      book.category,
+      wordLabel(book.wordCount),
+      book.isComplete ? '已完结' : '连载中',
+      book.missingTitle ? '书名信息缺失' : '',
+    ].filter(Boolean).join(' · ');
+    const cover = coverResource(input, book);
+    // tags and tagIds must describe exactly the same set: build the
+    // final (deduped, truncated) list first, then map every entry.
+    const tagNames = [...new Set(
+      [book.category, ...book.tags].filter(Boolean))].slice(0, 16);
+    const tagIds = Object.fromEntries(tagNames.map((name) => [
+      name,
+      name === book.category && book.categoryId
+        ? book.categoryId
+        : (book.tagIds?.[name] ?? name),
+    ]));
     return {
-      id: String(book.id),
-      title: text(book.title, 200) || '未命名',
-      url: `${base(input)}/books/${book.book_no ?? book.id}`,
-      ...(cover ? {cover: {url: cover}} : {}),
-      ...(author ? {authors: [author]} : {}),
-      ...(text(book.synopsis) ? {description: text(book.synopsis, 600)} : {}),
+      id: book.id,
+      title: text(book.title, 200) || placeholderTitle || '未命名',
+      url: `${base(input)}/books/${encodeURIComponent(book.bookNo || book.id)}`,
+      ...(cover ? {cover} : {}),
+      ...(book.author ? {authors: [book.author]} : {}),
+      ...(book.synopsis ? {description: text(book.synopsis, 600)} : {}),
       ...(subtitle ? {subtitle} : {}),
-      tags: [...new Set([category, ...tagNames].filter(Boolean))].slice(0, 16),
-      tagIds: Object.fromEntries(tagNames.slice(0, 16).map((name) => [name, name])),
-      isComplete: complete,
-      ...(Number(book.chapter_count) ? {chapterCount: Number(book.chapter_count)} : {}),
-      ...(book.last_chapter_at ? {lastUpdate: String(book.last_chapter_at)} : {}),
+      tags: tagNames,
+      tagIds,
+      isComplete: book.isComplete,
+      ...(book.chapterCount ? {chapterCount: book.chapterCount} : {}),
+      ...(book.wordCount ? {wordCount: book.wordCount} : {}),
+      ...(book.lastChapterAt ? {lastUpdate: book.lastChapterAt} : {}),
+      ...(book.missingTitle ? {metadata: {missingTitle: true}} : {}),
     };
   }
 
-  function bookPage(input, data, pageNumber) {
-    const books = Array.isArray(data?.books) ? data.books : [];
-    const totalPages = Number(data?.total_pages) || 0;
-    return {
-      items: books.map((book) => toItem(input, book)),
-      nextPage: totalPages && pageNumber < totalPages ? pageNumber + 1
-        : books.length >= PAGE_SIZE ? pageNumber + 1 : null,
-    };
+  function pageResult(input, data, pageNumber, {countMissingTitles = false, shelfRows = false} = {}) {
+    const {rows, total, totalPages, pageSize, totalKnown} = unwrapPage(data);
+    const seen = new Set();
+    const books = [];
+    for (const row of rows) {
+      const book = normalizeBook(row, {shelfRow: shelfRows});
+      if (!book || seen.has(book.id)) continue;
+      seen.add(book.id);
+      books.push(book);
+    }
+    const missingTotal = books.filter((book) => book.missingTitle).length;
+    let missingIndex = 0;
+    const items = books.map((book) => {
+      let placeholderTitle;
+      if (book.missingTitle) {
+        missingIndex += 1;
+        placeholderTitle = countMissingTitles && missingTotal > 0
+          ? `未命名书籍（书名缺失 ${missingIndex}/${missingTotal}）`
+          : '未命名';
+      }
+      return toItem(input, book, {placeholderTitle});
+    }).filter(Boolean);
+    // Next page from total/total_pages when known: a last page that is
+    // exactly full (e.g. total=48, page 2 of 24) must not invent another
+    // page. Only fall back to the "full page" heuristic with no totals.
+    let nextPage = null;
+    if (totalPages) {
+      nextPage = pageNumber < totalPages ? pageNumber + 1 : null;
+    } else if (totalKnown) {
+      nextPage = pageNumber * pageSize < total ? pageNumber + 1 : null;
+    } else if (rows.length >= PAGE_SIZE && rows.length > 0) {
+      nextPage = pageNumber + 1;
+    }
+    return {items, nextPage};
   }
 
   function queryString(params) {
@@ -255,6 +1043,11 @@ export default function createPlugin(host) {
     return parts.length ? '?' + parts.join('&') : '';
   }
 
+  const firstFilter = (input, key) => {
+    const value = input?.filter?.[key];
+    return Array.isArray(value) ? text(value[0]) : text(value);
+  };
+
   const SORT_BY = {
     latest: 'last_chapter_at', hot: 'hot', popular: 'view_count',
     favorites: 'favorite_count', words: 'word_count', newest: 'created_at',
@@ -264,10 +1057,92 @@ export default function createPlugin(host) {
     sort_order: 'desc',
   });
 
-  const firstFilter = (input, key) => {
-    const value = input?.filter?.[key];
-    return Array.isArray(value) ? text(value[0]) : text(value);
+  // Short-TTL in-process memo with single-flight, keyed by caller.
+  function memoCache() {
+    const entries = new Map();
+    return {
+      async get(key, ttlMs, loader) {
+        const hit = entries.get(key);
+        if (hit && Date.now() < hit.expiresAt) return hit.promise;
+        const promise = Promise.resolve().then(loader);
+        entries.set(key, {promise, expiresAt: Date.now() + ttlMs});
+        promise.catch(() => {
+          if (entries.get(key)?.promise === promise) entries.delete(key);
+        });
+        return promise;
+      },
+      clear() { entries.clear(); },
+    };
+  }
+  const chaptersCache = memoCache();
+  const filtersCache = memoCache();
+  const blockCache = memoCache();
+
+  function optionMap(data) {
+    const options = {};
+    const rows = unwrapList(data);
+    if (!rows.length && data && typeof data === 'object' && !Array.isArray(data)) {
+      // Map shape {id: name}.
+      for (const [key, value] of Object.entries(data)) {
+        const name = firstText(value);
+        // id 0 is a real option (e.g. 全部), not a missing id.
+        if (name && (key === '0' || validId(key))) options[key] = name;
+      }
+      return options;
+    }
+    for (const row of rows) {
+      if (typeof row === 'string') {
+        if (text(row)) options[text(row)] = text(row);
+        continue;
+      }
+      if (!row || typeof row !== 'object') continue;
+      const name = firstText(row.name, row.title, row.label, row.tag_name,
+        row.category_name);
+      if (!name) continue;
+      const rawId = row.id ?? row.category_id ?? row.tag_id;
+      const id = (rawId === 0 || rawId === '0')
+        ? '0' : validId(rawId) || name;
+      options[id] = name;
+    }
+    return options;
+  }
+
+  const NAMED_ENTITIES = {
+    nbsp: ' ', lt: '<', gt: '>', quot: '"', apos: "'", amp: '&',
+    mdash: '—', ndash: '–', hellip: '…', lsquo: '‘', rsquo: '’',
+    ldquo: '“', rdquo: '”', copy: '©', reg: '®', trade: '™',
+    middot: '·', bull: '•', laquo: '«', raquo: '»', deg: '°',
+    times: '×', divide: '÷', plusmn: '±', micro: 'µ', para: '¶',
+    sect: '§', dagger: '†', Dagger: '‡', permil: '‰', prime: '′',
+    Prime: '″', larr: '←', uarr: '↑', rarr: '→', darr: '↓',
+    harr: '↔', minus: '−', infin: '∞', ne: '≠', le: '≤', ge: '≥',
+    alpha: 'α', beta: 'β', gamma: 'γ', pi: 'π', omega: 'ω',
+    Alpha: 'Α', Beta: 'Β', Gamma: 'Γ', Pi: 'Π', Omega: 'Ω',
   };
+
+  // /users/me identity: an empty object (or one with only blank fields)
+  // is not a logged-in account. Returns null without an identifier.
+  function meIdentity(raw) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const candidates = [raw.user, raw.profile, raw.data, raw];
+    for (const candidate of candidates) {
+      if (!candidate || typeof candidate !== 'object'
+        || Array.isArray(candidate)) {
+        continue;
+      }
+      const id = validId(candidate.id ?? candidate.user_id
+        ?? candidate.userId ?? candidate.uid);
+      const username = text(candidate.username || candidate.user_name
+        || candidate.account || candidate.handle);
+      const nickname = text(candidate.nickname || candidate.display_name
+        || candidate.displayName || candidate.name);
+      const email = text(candidate.email);
+      if (id || username || nickname || email) {
+        return {id, username, nickname, email};
+      }
+    }
+    return null;
+  }
 
   return {
     async settings() {
@@ -280,7 +1155,7 @@ export default function createPlugin(host) {
           },
           {
             key: 'customSite', title: '自定义域名', type: 'text',
-            description: '可选，填了优先于上面的站点地址。例如 alicesw7.homes 或 www.alicesw9.homes，不用带 https://。Orbis 沙箱只放行插件声明过的域名：已声明 alicesw.com、alicesw.homes 及 alicesw1~20.homes（含 www），换了全新域名需要更新插件。',
+            description: '可选，填了优先于上面的站点地址。例如 alicesw7.homes 或 www.alicesw9.homes，不用带 https://。只接受插件已声明的域名模式：alicesw.com、*.alicesw.com、alicesw.homes、*.alicesw.homes、alicesw1~20.homes（含 www）；填未声明域名会直接报错，令牌不会发往未声明域名，换了全新域名需要更新插件。',
             placeholder: 'alicesw7.homes',
           },
           {
@@ -319,99 +1194,277 @@ export default function createPlugin(host) {
     },
 
     async login(values) {
-      const access = text(values?.accessToken);
-      const refresh = text(values?.refreshToken);
+      // Host form shapes: fields at the top level, or nested under
+      // values / fields / data (each possibly carrying its own settings
+      // or site passthrough). Top level wins over nested layers.
+      const root = (values && typeof values === 'object') ? values : {};
+      const layers = [root, root.values, root.fields, root.data, root.input]
+        .filter((layer) => layer && typeof layer === 'object'
+          && !Array.isArray(layer));
+      const pick = (...keys) => {
+        for (const layer of layers) {
+          for (const key of keys) {
+            if (text(layer[key])) return text(layer[key]);
+            if (text(layer.settings?.[key])) return text(layer.settings[key]);
+          }
+        }
+        return '';
+      };
+      const settings = {};
+      for (const layer of [...layers].reverse()) {
+        if (layer.settings && typeof layer.settings === 'object') {
+          Object.assign(settings, layer.settings);
+        }
+      }
+      const input = {
+        ...root,
+        settings,
+        site: pick('site') || root.site,
+        customSite: pick('customSite') || root.customSite,
+        activeOrigin: pick('activeOrigin') || root.activeOrigin,
+        origin: pick('origin') || root.origin,
+      };
+      base(input); // reject undeclared custom domains before sending tokens
+      const access = pick('accessToken', 'access_token');
+      const refresh = pick('refreshToken', 'refresh_token');
+      const generationAtStart = sessionGeneration;
       if (!access && !refresh) {
-        throw host.error('BAD_INPUT', '请填入 access_token');
+        throw makeError('BAD_INPUT', '请填入 access_token');
       }
-      let session = {access, refresh, settingsHash: access ? access.slice(-12) : ''};
-      if (!access && refresh) {
-        session = await refreshSession(values, session) || session;
+      const baseSettingsHash = settingsHashOf(input);
+      let session = {
+        access, refresh, origin: 'login',
+        settingsHash: `${fingerprint(access)}:${fingerprint(refresh)}`,
+        baseSettingsHash,
+      };
+      // Validate first, persist only on success. A network/rate-limit
+      // failure is reported distinctly and leaves any prior session alone;
+      // an auth failure clears the stored session.
+      try {
+        if (!access && refresh) {
+          const renewed = await refreshSession(input, session, {persist: false});
+          if (!renewed) {
+            throw makeError('AUTH_REQUIRED', 'refresh_token 无效或已过期，请重新从浏览器复制');
+          }
+          session = renewed;
+        }
+        let renewedDuringValidate = null;
+        const raw = await api(input, '/users/me', {
+          auth: true,
+          session,
+          persistRefresh: false,
+          onSessionRenewed: (renewed) => { renewedDuringValidate = renewed; },
+        });
+        const me = meIdentity(raw);
+        if (!me) {
+          throw makeError('AUTH_REQUIRED', '令牌无效或已过期，请重新从浏览器复制');
+        }
+        if (generationAtStart !== sessionGeneration) {
+          // A logout landed while validating; it wins over this login,
+          // and its tombstone must not be cleared by the catch below.
+          const error = makeError('AUTH_REQUIRED', '已退出登录，请重新登录');
+          error.supersededByLogout = true;
+          throw error;
+        }
+        if (renewedDuringValidate) session = renewedDuringValidate;
+        loggedOutState = null;
+        await saveSession(session, baseSettingsHash, generationAtStart);
+        await clearTicket(); // ticket is account-bound
+        chaptersCache.clear();
+        // Never hand the token back to the host; the contract makes
+        // session optional and the plugin keeps it in its own storage.
+        const nickname = me.nickname || me.username || me.email || me.id;
+        return {
+          loggedIn: true,
+          ...(nickname ? {nickname} : {}),
+        };
+      } catch (error) {
+        if (error?.code === 'AUTH_REQUIRED' && !error.supersededByLogout) {
+          await clearStoredSession();
+        }
+        throw error;
       }
-      await saveSession(session);
-      const me = await api(values, '/users/me', {auth: true}).catch(() => null);
-      if (!me) {
-        sessionMemo = null;
-        throw host.error('AUTH_REQUIRED', '令牌无效或已过期，请重新从浏览器复制');
-      }
-      return {loggedIn: true, session: {token: session.access}};
     },
 
-    async logout() {
+    async logout(input) {
+      // Synchronously invalidate in-flight refresh/login persistence and
+      // raise the tombstone before any await, so nothing completing
+      // during logout can resurrect the session.
+      sessionGeneration += 1;
+      refreshFlights.clear();
+      loggedOutState = {settingsHash: '', unknown: true};
       sessionMemo = null;
-      try { await host.storage?.remove(SESSION_KEY); } catch { /* ignore */ }
-      return {ok: true, message: '已清除本地保存的令牌（设置里填的需手动删）'};
+      sessionMemoSettingsHash = null;
+      const currentHash = settingsHashOf(input || {});
+      const stored = await readStoredSession();
+      const knownHash = currentHash
+        || sessionMemo?.baseSettingsHash || sessionMemo?.settingsHash
+        || stored?.baseSettingsHash || stored?.settingsHash || '';
+      // Tombstone: unchanged settings tokens must not immediately log the
+      // user back in. Editing the settings tokens (or logging in again)
+      // clears it. When the host passes no settings at all, suppression is
+      // in-memory only for this process.
+      loggedOutState = {settingsHash: knownHash, unknown: !knownHash};
+      sessionMemo = null;
+      sessionMemoSettingsHash = null;
+      try {
+        await host.storage?.set(SESSION_KEY, JSON.stringify({
+          loggedOut: true, settingsHash: knownHash,
+        }));
+      } catch { /* ignore */ }
+      await clearTicket();
+      chaptersCache.clear();
+      sessionMemo = null;
+      sessionMemoSettingsHash = null;
+      return {
+        ok: true,
+        loggedIn: false,
+        message: '已清除本地保存的令牌；设置里填的 access_token/refresh_token 仍在，需手动删掉，删掉或换新令牌前不会自动恢复登录',
+      };
     },
 
     async profile(input) {
       const session = await loadSession(input);
       if (!session?.access && !session?.refresh) return {loggedIn: false};
-      const raw = await api(input, '/users/me', {auth: true}).catch(() => null);
-      const me = raw?.user || raw;
+      let raw;
+      try {
+        raw = await api(input, '/users/me', {auth: true});
+      } catch (error) {
+        // Only an auth failure means "not logged in"; network / rate-limit
+        // / server errors surface as themselves.
+        if (error?.code === 'AUTH_REQUIRED') return {loggedIn: false};
+        throw error;
+      }
+      // Empty / identifier-less /users/me is not a login; report
+      // logged-out instead of throwing or claiming an anonymous login.
+      const me = meIdentity(raw);
       if (!me) return {loggedIn: false};
+      const nickname = me.nickname || me.username || me.email || me.id;
+      const name = me.username || me.nickname || me.email || me.id;
       return {
         loggedIn: true,
-        nickname: text(me.nickname || me.username) || undefined,
-        name: text(me.username || me.nickname) || undefined,
+        ...(nickname ? {nickname} : {}),
+        ...(name ? {name} : {}),
       };
     },
 
     async filters(input) {
-      const [categories, tags] = await Promise.all([
-        api(input, '/categories').catch(() => []),
-        api(input, '/tags').catch(() => []),
-      ]);
-      const categoryOptions = {};
-      for (const category of Array.isArray(categories) ? categories : []) {
-        if (category?.id && category?.name) categoryOptions[String(category.id)] = category.name;
-      }
-      const tagOptions = {};
-      for (const tag of Array.isArray(tags) ? tags : []) {
-        if (tag?.name) tagOptions[tag.name] = tag.name;
-      }
-      return {
-        items: {
-          category: {title: '分类', options: categoryOptions},
-          tag: {title: '标签', options: tagOptions},
-          status: {
-            title: '状态',
-            options: {published: '连载中', completed: '已完结'},
-          },
-          sort: {
-            title: '排序', default: 'latest',
-            options: {
-              latest: '最近更新', hot: '综合热门', popular: '最多阅读',
-              favorites: '最多收藏', words: '字数最多', newest: '最新上架',
+      const site = base(input);
+      const result = await filtersCache.get(site, FILTERS_TTL_MS, async () => {
+        const [categories, tags] = await Promise.allSettled([
+          api(input, '/categories'),
+          api(input, '/tags'),
+        ]);
+        for (const settled of [categories, tags]) {
+          if (settled.status === 'rejected'
+            && ['NETWORK_ERROR', 'RATE_LIMITED', 'BAD_INPUT']
+              .includes(settled.reason?.code)) {
+            throw settled.reason; // never swallow these into empty options
+          }
+        }
+        if (categories.status === 'rejected' && tags.status === 'rejected') {
+          throw categories.reason;
+        }
+        return {
+          items: {
+            category: {
+              title: '分类',
+              options: categories.status === 'fulfilled'
+                ? optionMap(categories.value) : {},
+            },
+            tag: {
+              title: '标签',
+              options: tags.status === 'fulfilled' ? optionMap(tags.value) : {},
+            },
+            status: {
+              title: '状态',
+              options: {published: '连载中', completed: '已完结'},
+            },
+            sort: {
+              title: '排序', default: 'latest',
+              options: {
+                latest: '最近更新', hot: '综合热门', popular: '最多阅读',
+                favorites: '最多收藏', words: '字数最多', newest: '最新上架',
+              },
             },
           },
-        },
-      };
+        };
+      });
+      return JSON.parse(JSON.stringify(result));
     },
 
     async latest(input) {
       const pageNumber = page(input?.page);
-      if (text(input?.settings?.discover) === 'latest') {
-        const data = await api(input, '/books' + queryString({
+      const recentBooks = async () => pageResult(input, await api(input,
+        '/books' + queryString({
           page: pageNumber, page_size: PAGE_SIZE,
           sort_by: 'last_chapter_at', sort_order: 'desc',
-        }));
-        return bookPage(input, data, pageNumber);
+        })), pageNumber);
+      // An explicit filter (category/tag/status/non-default sort, with
+      // category id 0 included) is honoured via the books endpoint
+      // instead of silently showing the weekly ranking.
+      const filterCategory = firstFilter(input, 'category');
+      const filterTag = firstFilter(input, 'tag');
+      const filterStatus = firstFilter(input, 'status');
+      const filterSort = firstFilter(input, 'sort');
+      if (filterCategory || filterTag || filterStatus
+        || (filterSort && filterSort !== 'latest')) {
+        return pageResult(input, await api(input, '/books' + queryString({
+          page: pageNumber, page_size: PAGE_SIZE,
+          ...sortParams(input),
+          keyword: text(input?.query),
+          category_id: filterCategory,
+          tag: filterTag,
+          status: filterStatus,
+        })), pageNumber);
       }
+      if (text(input?.settings?.discover) === 'latest') return recentBooks();
       // Discover = weekly hot ranking (热度榜, period=week). Resolve the
-      // operation block id instead of hardcoding it; fall back to the
-      // current id if the block list cannot be read.
-      let blockId = 18;
+      // operation block id (cached per site) instead of hardcoding it. If
+      // the block list shape is unrecognizable or no confident hot block
+      // exists, fall back to 最近更新 rather than showing a wrong ranking
+      // from a stale hardcoded id.
+      const site = base(input);
+      let blockId = null;
       try {
-        const blocks = await api(input, '/operations/blocks?placement=ranking');
-        const hot = (Array.isArray(blocks) ? blocks : []).find((block) =>
-          block?.source === 'hot' && !block?.book_status && block?.id);
-        if (hot) blockId = hot.id;
-      } catch { /* keep fallback id */ }
-      const data = await api(input,
-        `/operations/blocks/${encodeURIComponent(blockId)}/books` + queryString({
-          page: pageNumber, page_size: PAGE_SIZE, period: 'week',
-        }));
-      return bookPage(input, data, pageNumber);
+        blockId = await blockCache.get(site, BLOCK_TTL_MS, async () => {
+          const blocks = unwrapList(
+            await api(input, '/operations/blocks?placement=ranking'));
+          const candidates = blocks.filter((block) => {
+            if (!block || typeof block !== 'object' || !validId(block.id)) {
+              return false;
+            }
+            const filtered = [block.book_status, block.status, block.category_id]
+              .some((value) => text(value) && text(value).toLowerCase() !== 'all');
+            if (filtered) return false;
+            const kind = text(block.source || block.type || block.kind).toLowerCase();
+            return kind === 'hot' || text(block.title || block.name).includes('热度');
+          });
+          candidates.sort((a, b) => {
+            const score = (block) =>
+              (text(block.source).toLowerCase() === 'hot' ? 2 : 0)
+              + (text(block.title || block.name).includes('热度榜') ? 1 : 0);
+            return score(b) - score(a);
+          });
+          return candidates.length ? validId(candidates[0].id) : null;
+        });
+      } catch (error) {
+        if (['RATE_LIMITED', 'BAD_INPUT'].includes(error?.code)) throw error;
+        blockId = null; // block list unreadable: recent-books fallback below
+      }
+      if (!blockId) return recentBooks();
+      try {
+        const data = await api(input,
+          `/operations/blocks/${encodeURIComponent(blockId)}/books` + queryString({
+            page: pageNumber, page_size: PAGE_SIZE, period: 'week',
+          }));
+        return pageResult(input, data, pageNumber);
+      } catch (error) {
+        if (['RATE_LIMITED', 'BAD_INPUT', 'AUTH_REQUIRED'].includes(error?.code)) {
+          throw error;
+        }
+        return recentBooks(); // stale block id: do not hard-fail discover
+      }
     },
 
     async search(input) {
@@ -428,31 +1481,65 @@ export default function createPlugin(host) {
         tag,
         status: firstFilter(input, 'status'),
       }));
-      return bookPage(input, data, pageNumber);
+      return pageResult(input, data, pageNumber);
     },
 
     async detail(input) {
-      const book = await api(input, `/books/${encodeURIComponent(text(input?.itemId))}`);
+      const itemId = validId(input?.itemId);
+      if (!itemId) throw makeError('BAD_INPUT', '缺少书籍 id');
+      // Optional auth: signed-in users get shelf/unlock state, a stale
+      // token never blocks reading the public detail.
+      const data = await api(input, `/books/${encodeURIComponent(itemId)}`,
+        {auth: 'optional'});
+      const book = normalizeBook(data);
+      if (!book) throw makeError('NOT_FOUND', '站点没有返回这本书的信息');
       const item = toItem(input, book);
       return {
         ...item,
         description: text(book.synopsis, 4000) || item.description || '',
         authors: item.authors || [],
-        ...(text(book.last_chapter_title) ? {latestChapter: text(book.last_chapter_title, 200)} : {}),
+        ...(book.lastChapterTitle
+          ? {latestChapter: text(book.lastChapterTitle, 200)} : {}),
       };
     },
 
     async chapters(input) {
+      const itemId = validId(input?.itemId);
+      if (!itemId) throw makeError('BAD_INPUT', '缺少书籍 id');
       const pageNumber = page(input?.page);
-      const rows = await api(input, `/books/${encodeURIComponent(text(input?.itemId))}/chapters`);
-      const all = (Array.isArray(rows) ? rows : [])
-        .filter((row) => row?.chapter_no)
-        .map((row) => ({
-          id: String(row.chapter_no),
-          title: text(row.display_title || row.title, 200) || `第${row.chapter_number ?? ''}章`,
-          vip: Number(row.unlock_price) > 0 && row.is_unlocked !== true,
-          ...(row.published_at ? {airDate: String(row.published_at)} : {}),
-        }));
+      const session = await loadSession(input);
+      const accountFp = session
+        ? fingerprint(session.access || session.refresh) : 'anon';
+      const key = `${base(input)}|${itemId}|${accountFp}`;
+      const all = await chaptersCache.get(key, CHAPTERS_TTL_MS, async () => {
+        const rows = unwrapList(await api(input,
+          `/books/${encodeURIComponent(itemId)}/chapters`, {auth: 'optional'}));
+        const seen = new Set();
+        const mapped = [];
+        for (const row of rows) {
+          if (!row || typeof row !== 'object') continue;
+          const id = validId(row.chapter_no ?? row.chapter_id ?? row.id ?? row.no);
+          if (!id || seen.has(id)) continue;
+          seen.add(id);
+          const number = row.chapter_number ?? row.number ?? row.index;
+          const unlocked = toBool(row.is_unlocked ?? row.unlocked
+            ?? row.is_free ?? row.free);
+          const paid = toBool(row.is_vip ?? row.vip ?? row.is_paid ?? row.paid)
+            || toCount(row.unlock_price ?? row.price) > 0;
+          mapped.push({
+            id,
+            title: text(row.display_title || row.title || row.chapter_title
+              || row.name, 200)
+              || (number !== undefined && number !== null && text(number)
+                ? `第${text(number)}章` : '未命名章节'),
+            vip: Boolean(paid) && unlocked !== true,
+            ...(firstText(row.published_at, row.created_at, row.date)
+              ? {airDate: firstText(row.published_at, row.created_at, row.date)}
+              : {}),
+          });
+        }
+        return mapped;
+      });
       const start = (pageNumber - 1) * CHAPTER_PAGE;
       return {
         items: all.slice(start, start + CHAPTER_PAGE),
@@ -461,99 +1548,152 @@ export default function createPlugin(host) {
     },
 
     async read(input) {
-      const chapterNo = encodeURIComponent(text(input?.chapterId));
-      const fetchChapter = async (token) => {
+      if (!validId(input?.itemId)) {
+        throw makeError('BAD_INPUT', '缺少书籍 id');
+      }
+      const chapterId = validId(input?.chapterId);
+      if (!chapterId) throw makeError('BAD_INPUT', '缺少章节 id');
+      const chapterPath = `/chapters/${encodeURIComponent(chapterId)}`;
+      const session = await loadSession(input);
+      const fetchChapter = async (ticket) => {
+        const headers = {'X-Reader-Client': 'web-reader-1', 'X-Reader-Token': ticket};
+        if (!session?.access && !session?.refresh) {
+          return api(input, chapterPath, {headers});
+        }
         try {
-          return await api(input, `/chapters/${chapterNo}`, {
-            auth: true,
-            headers: {'X-Reader-Client': 'web-reader-1', 'X-Reader-Token': token},
-          });
+          return await api(input, chapterPath, {auth: true, headers});
         } catch (error) {
-          // Anonymous reading is allowed for free chapters; only insist on
-          // auth when the site itself says the chapter is locked.
+          // A ticket failure (401 any, or 403 with a ticket code) is handled
+          // by the outer refetch; only a plain auth failure falls back to
+          // anonymous reading for free chapters.
+          if (isTicketRetryError(error)) throw error;
           if (error?.code === 'AUTH_REQUIRED') {
-            return api(input, `/chapters/${chapterNo}`, {
-              headers: {'X-Reader-Client': 'web-reader-1', 'X-Reader-Token': token},
-            });
+            return api(input, chapterPath, {headers});
           }
           throw error;
         }
       };
-      let data;
+      function isTicketRetryError(error) {
+        if (!error) return false;
+        if (error.status === 401) return true;
+        if (error.status === 403) {
+          return /ticket/i.test(String(error.serverCode ?? ''))
+            || /READER_TICKET|阅读票据|浏览器正常访问/.test(error.serverMessage || error.message || '');
+        }
+        return /READER_TICKET|阅读票据|浏览器正常访问/
+          .test(`${error.serverCode ?? ''} ${error.serverMessage || error.message || ''}`);
+      }
       let ticket = await readerTicket(input);
+      let data;
       try {
         data = await fetchChapter(ticket);
       } catch (error) {
-        if (!/READER_TICKET|阅读票据|浏览器正常访问/.test(String(error?.message || ''))) throw error;
-        ticketMemo = null;
-        try { await host.storage?.remove(TICKET_KEY); } catch { /* ignore */ }
+        if (!isTicketRetryError(error)) throw error;
+        // Stale ticket: clear (only if still the failed one) and refetch
+        // exactly once, then judge the second result on its own merits.
+        await clearTicket(ticket);
         ticket = await readerTicket(input);
         data = await fetchChapter(ticket);
       }
-      if (data && !text(data.content) && data.content_encoded && data.content_nonce) {
-        data = {...data, content: decodeShieldContent(
-          String(data.content_encoded), String(data.content_nonce), ticket)};
-      }
-      if (data?.can_read === false || !text(data?.content)) {
-        throw host.error('AUTH_REQUIRED',
+      const chapter = (data && typeof data === 'object')
+        ? (data.chapter && typeof data.chapter === 'object'
+          ? {...data, ...data.chapter} : data)
+        : null;
+      if (!chapter) throw makeError('NOT_FOUND', '站点没有返回这一章');
+      // can_read may arrive as boolean, 1/0 or "true"/"false".
+      const canRead = toBool(chapter.can_read ?? chapter.canRead
+        ?? chapter.readable ?? chapter.can_read_chapter);
+      if (canRead === false) {
+        throw makeError('AUTH_REQUIRED',
           '这一章需要登录或解锁：先在插件设置里填 access_token，付费章还要在站点上解锁');
       }
-      return {kind: 'novel', blocks: htmlBlocks(input, String(data.content))};
+      let content = firstText(chapter.content, chapter.body, chapter.html,
+        chapter.text);
+      const encoded = chapter.content_encoded ?? chapter.contentEncoded;
+      const nonce = chapter.content_nonce ?? chapter.contentNonce;
+      if (encoded && nonce) {
+        // Prefer the complete body: a plain preview must not silently
+        // truncate the chapter when the encoded copy is whole. Decode
+        // and compare visible lengths / preview markers.
+        let decoded = '';
+        try {
+          decoded = decodeShieldContent(String(encoded), String(nonce), ticket);
+        } catch { decoded = ''; }
+        const visibleLength = (html) => decodeEntities(
+          String(html).replace(/<[^>]+>/g, '')).replace(/\s+/g, '').length;
+        const plainLength = visibleLength(content);
+        const decodedLength = visibleLength(decoded);
+        const replacements = (decoded.match(/\uFFFD/g) || []).length;
+        const decodedUsable = decodedLength > 0
+          && (!content
+            || replacements <= Math.max(2, decodedLength * 0.02));
+        const previewFlag = [chapter.is_preview, chapter.preview,
+          chapter.is_truncated, chapter.truncated,
+          chapter.content_truncated, chapter.preview_only]
+          .some((flag) => toBool(flag) === true);
+        const previewMarker = /预览|试读|未完待续|登录后查看|登陆后查看|解锁后查看|付费章节/
+          .test(content.slice(-200))
+          || /(?:…|\.\.\.)\s*(?:<\/p>\s*)?$/.test(content.trim());
+        if (decodedUsable && (!content
+          || decodedLength > plainLength * 1.15 + 20
+          || ((previewFlag || previewMarker)
+            && decodedLength >= plainLength))) {
+          content = decoded;
+        }
+      }
+      if (!text(content)) {
+        throw makeError('AUTH_REQUIRED',
+          '这一章需要登录或解锁：先在插件设置里填 access_token，付费章还要在站点上解锁');
+      }
+      return {kind: 'novel', blocks: htmlBlocks(input, String(content))};
     },
 
     async library(input) {
       const pageNumber = page(input?.page);
       const session = await loadSession(input);
       if (!session?.access && !session?.refresh) {
-        throw host.error('AUTH_REQUIRED', '看书架要先在插件设置里填 access_token');
+        throw makeError('AUTH_REQUIRED', '看书架要先在插件设置里填 access_token');
       }
       const data = await api(input, '/bookshelf' + queryString({
         page: pageNumber, page_size: PAGE_SIZE,
       }), {auth: true});
-      const rows = Array.isArray(data) ? data
-        : Array.isArray(data?.items) ? data.items
-        : Array.isArray(data?.books) ? data.books
-        : Array.isArray(data?.list) ? data.list : [];
-      // Shelf rows flatten the book as book_id/book_title/book_author/...;
-      // row.id is the shelf entry id, NOT the book id.
-      const books = rows.map((row) => {
-        if (row?.book?.id) return row.book;
-        if (row?.book_id) {
-          return {
-            id: row.book_id,
-            book_no: row.book_no,
-            title: row.book_title,
-            author_name: row.book_author,
-            importer_name: row.importer_name,
-            cover_url: row.book_cover_url,
-            status: row.book_status,
-            chapter_count: row.chapter_count,
-            word_count: row.word_count,
-            last_chapter_at: row.last_chapter_at,
-            tags: row.matched_tags,
-            synopsis: row.book_synopsis || row.synopsis,
-          };
-        }
-        return row;
-      }).filter((book) => book?.id && book?.title);
-      const totalPages = Number(data?.pagination?.total_pages ?? data?.total_pages) || 0;
-      return {
-        items: books.map((book) => toItem(input, book)),
-        nextPage: totalPages && pageNumber < totalPages ? pageNumber + 1
-          : rows.length >= PAGE_SIZE ? pageNumber + 1 : null,
-      };
+      // Flat shelf rows (book_id/book_title/...) and nested {book:{...}}
+      // rows share normalizeBook via pageResult. Rows missing a title are
+      // kept with a counted placeholder; rows missing an id are filtered.
+      return pageResult(input, data, pageNumber, {countMissingTitles: true, shelfRows: true});
     },
 
     async addToLibrary(input) {
-      await api(input, `/bookshelf/books/${encodeURIComponent(text(input?.itemId))}`, {
-        method: 'POST', body: {}, auth: true,
-      });
+      const itemId = validId(input?.itemId);
+      if (!itemId) throw makeError('BAD_INPUT', '缺少书籍 id');
+      try {
+        await api(input, `/bookshelf/books/${encodeURIComponent(itemId)}`, {
+          method: 'POST', body: {}, auth: true,
+        });
+      } catch (error) {
+        // Idempotent: already on the shelf counts as success.
+        const status = error?.status;
+        const serverCode = Number(error?.serverCode);
+        const already = /已在书架|已经在书架|已加入书架|已收藏|重复|already/i
+          .test(`${error?.serverMessage || ''} ${error?.message || ''} ${error?.serverCode ?? ''}`);
+        if ((status === 400 || status === 409 || serverCode === 400
+          || serverCode === 409) && already) {
+          return {ok: true, message: '这本书已经在爱丽丝书屋书架里了'};
+        }
+        throw error;
+      }
       return {ok: true, message: '已加入爱丽丝书屋书架'};
     },
 
-    async removeFromLibrary() {
+    async removeFromLibrary(input) {
+      if (!validId(input?.itemId)) {
+        throw makeError('BAD_INPUT', '缺少书籍 id');
+      }
       // The sandbox only allows GET/POST; the site removes via DELETE.
-      throw host.error('ACCESS_DENIED', '插件里暂时移不出书架，请在爱丽丝书屋网站上移除');
+      // manifest.features deliberately does not declare removeFromLibrary,
+      // so the host does not offer the control; this stays as a clear
+      // explanation if it is ever called anyway.
+      throw makeError('ACCESS_DENIED', '插件里暂时移不出书架，请在爱丽丝书屋网站上移除');
     },
   };
 
@@ -561,7 +1701,9 @@ export default function createPlugin(host) {
   // base64 ciphertext, key "nb-rs-v1:{nonce}:{readerTicket}".
   function decodeShieldContent(encoded, nonce, ticket) {
     const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
-    const clean = encoded.replace(/\s+/g, '');
+    // Accept standard base64 and base64url (- and _), padded or not.
+    const clean = String(encoded).replace(/\s+/g, '')
+      .replace(/-/g, '+').replace(/_/g, '/');
     const bytes = [];
     let buffer = 0;
     let bits = 0;
@@ -591,99 +1733,205 @@ export default function createPlugin(host) {
       [box[a], box[j]] = [box[j], box[a]];
       return byte ^ box[(box[a] + box[j]) & 0xff];
     });
+    // Strict UTF-8 with replacement: invalid lead/continuation bytes,
+    // overlong forms, surrogates and out-of-range code points become
+    // U+FFFD instead of crashing the whole chapter.
     let result = '';
     for (let i = 0; i < plain.length;) {
-      const lead = plain[i++];
+      const lead = plain[i];
       if (lead < 0x80) {
         result += String.fromCharCode(lead);
-      } else if ((lead & 0xe0) === 0xc0 && i < plain.length) {
-        result += String.fromCharCode(((lead & 0x1f) << 6) | (plain[i++] & 0x3f));
-      } else if ((lead & 0xf0) === 0xe0 && i + 1 < plain.length) {
-        result += String.fromCharCode(
-          ((lead & 0x0f) << 12) | ((plain[i++] & 0x3f) << 6) | (plain[i++] & 0x3f));
-      } else if ((lead & 0xf8) === 0xf0 && i + 2 < plain.length) {
-        const code = ((lead & 0x07) << 18) | ((plain[i++] & 0x3f) << 12)
-          | ((plain[i++] & 0x3f) << 6) | (plain[i++] & 0x3f);
-        result += String.fromCodePoint(code);
-      } else {
-        result += '\uFFFD';
+        i += 1;
+        continue;
       }
+      const length = (lead & 0xe0) === 0xc0 ? 2
+        : (lead & 0xf0) === 0xe0 ? 3
+          : (lead & 0xf8) === 0xf0 ? 4 : 0;
+      if (!length || i + length > plain.length
+        || plain.slice(i + 1, i + length)
+          .some((byte) => (byte & 0xc0) !== 0x80)) {
+        result += '\uFFFD';
+        i += 1;
+        continue;
+      }
+      let code = lead & (length === 2 ? 0x1f : length === 3 ? 0x0f : 0x07);
+      for (let k = 1; k < length; k++) {
+        code = (code << 6) | (plain[i + k] & 0x3f);
+      }
+      const minimum = length === 2 ? 0x80 : length === 3 ? 0x800 : 0x10000;
+      if (code < minimum || code > 0x10ffff
+        || (code >= 0xd800 && code <= 0xdfff)) {
+        result += '\uFFFD';
+      } else {
+        result += String.fromCodePoint(code);
+      }
+      i += length;
     }
     return result;
   }
 
+  // Single-pass entity decoding: hex, decimal and named entities, with
+  // out-of-range / surrogate / NUL code points replaced, never crashing.
+  function decodeEntities(value) {
+    return String(value).replace(
+      /&(#x[0-9a-fA-F]+|#\d+|[a-zA-Z][a-zA-Z0-9]+);/g,
+      (whole, body) => {
+        if (body[0] === '#') {
+          const code = body[1] === 'x' || body[1] === 'X'
+            ? parseInt(body.slice(2), 16) : parseInt(body.slice(1), 10);
+          if (!Number.isFinite(code) || code <= 0 || code > 0x10FFFF
+            || (code >= 0xD800 && code <= 0xDFFF)) {
+            return '\uFFFD';
+          }
+          try { return String.fromCodePoint(code); } catch { return '\uFFFD'; }
+        }
+        return Object.hasOwn(NAMED_ENTITIES, body)
+          ? NAMED_ENTITIES[body] : whole;
+      });
+  }
+
   function htmlBlocks(input, html) {
     const blocks = [];
-    const decode = (value) => value
-      .replace(/&nbsp;/gi, ' ')
-      .replace(/&lt;/gi, '<').replace(/&gt;/gi, '>')
-      .replace(/&quot;/gi, '"').replace(/&#0?39;|&apos;/gi, "'")
-      .replace(/&#(\d+);/g, (_, code) => String.fromCodePoint(Number(code)))
-      .replace(/&amp;/gi, '&');
+    // Script/style/head content is never body text.
+    const cleaned = String(html)
+      .replace(/<!--[\s\S]*?-->/g, '')
+      .replace(/<script\b[^>]*>[\s\S]*?<\/script\s*>/gi, '')
+      .replace(/<style\b[^>]*>[\s\S]*?<\/style\s*>/gi, '')
+      .replace(/<head\b[^>]*>[\s\S]*?<\/head\s*>/gi, '')
+      .replace(/<noscript\b[^>]*>[\s\S]*?<\/noscript\s*>/gi, '');
+    const splitMode = text(input?.settings?.splitParagraphs) || 'moderate';
+    const splitTarget = splitMode === 'fine' ? 90 : splitMode === 'off' ? 0 : 150;
+    function splitParagraph(value) {
+      if (!splitTarget || value.length <= splitTarget * 1.5) return [value];
+      // Cut at sentence/clause/space boundaries near the target, else
+      // hard-cut. Nothing is dropped: leading punctuation stays with
+      // its chunk and English spaces inside a chunk are preserved.
+      const chunks = [];
+      let rest = value;
+      while (rest.length > splitTarget * 1.5) {
+        const window = rest.slice(0, Math.floor(splitTarget * 1.4));
+        const minCut = Math.floor(splitTarget * 0.5);
+        let cut = -1;
+        const sentence = /[。！？…]+[」』】）)]*|[.!?]+["'”’)]*(?=\s|$)/g;
+        let match;
+        while ((match = sentence.exec(window)) !== null) {
+          const end = match.index + match[0].length;
+          if (end >= minCut) cut = end;
+        }
+        if (cut < 0) {
+          const clause = /[；，、;,:：]/g;
+          while ((match = clause.exec(window)) !== null) {
+            const end = match.index + match[0].length;
+            if (end >= minCut) cut = end;
+          }
+        }
+        if (cut < 0) {
+          const space = window.lastIndexOf(' ');
+          if (space >= minCut) cut = space;
+        }
+        if (cut <= 0) cut = splitTarget;
+        // Do not split a surrogate pair.
+        const before = rest.charCodeAt(cut - 1);
+        if (before >= 0xd800 && before <= 0xdbff) cut -= 1;
+        const chunk = rest.slice(0, cut).trim();
+        if (chunk) chunks.push(chunk);
+        rest = rest.slice(cut).replace(/^\s+/, '');
+        if (!rest) break;
+      }
+      if (rest) {
+        if (chunks.length && rest.length < splitTarget * 0.4
+          && chunks[chunks.length - 1].length + rest.length
+            <= splitTarget * 1.5) {
+          const joiner = /[A-Za-z0-9]$/.test(chunks[chunks.length - 1])
+            && /^[A-Za-z0-9]/.test(rest) ? ' ' : '';
+          chunks[chunks.length - 1] += joiner + rest;
+        } else {
+          chunks.push(rest);
+        }
+      }
+      return chunks.length ? chunks : [value];
+    }
     const pushText = (raw) => {
-      const value = decode(String(raw).replace(/<[^>]+>/g, '')).replace(/\s+/g, ' ').trim();
+      const value = decodeEntities(String(raw).replace(/<[^>]+>/g, ''))
+        .replace(/\s+/g, ' ').trim();
       if (!value) return;
       for (const part of splitParagraph(value)) {
         blocks.push({type: 'paragraph', text: part});
       }
     };
-    const splitMode = text(input?.settings?.splitParagraphs) || 'moderate';
-    const splitTarget = splitMode === 'fine' ? 90 : splitMode === 'off' ? 0 : 150;
-    function splitParagraph(value) {
-      if (!splitTarget || value.length <= splitTarget * 1.5) return [value];
-      let units = value.match(/[^。！？…]+(?:[。！？]+|…+)[」』】）)]*|[^。！？…]+$/g) || [value];
-      units = units.map((unit) => unit.trim()).filter(Boolean);
-      if (units.length <= 1) {
-        units = (value.match(/[^；，、]+[；，、]?/g) || [value])
-          .map((unit) => unit.trim()).filter(Boolean);
+    const pushImagePlaceholder = () => {
+      const placeholder = '（图片无法显示）';
+      const last = blocks[blocks.length - 1];
+      if (last?.type === 'paragraph' && last.text === placeholder) return;
+      blocks.push({type: 'paragraph', text: placeholder});
+    };
+    const imageFromTag = (tag) => {
+      const attrs = {};
+      const attrPattern = /([a-zA-Z-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/g;
+      let attrMatch;
+      while ((attrMatch = attrPattern.exec(tag)) !== null) {
+        attrs[attrMatch[1].toLowerCase()] =
+          attrMatch[2] ?? attrMatch[3] ?? attrMatch[4] ?? '';
       }
-      if (units.length <= 1) return [value];
-      const chunks = [];
-      let current = '';
-      for (const unit of units) {
-        if (current && current.length + unit.length > splitTarget * 1.4) {
-          chunks.push(current);
-          current = unit;
-        } else {
-          current += unit;
-        }
-        if (current.length >= splitTarget) {
-          chunks.push(current);
-          current = '';
-        }
-      }
-      if (current) {
-        if (chunks.length && current.length < splitTarget * 0.4) {
-          chunks[chunks.length - 1] += current;
-        } else {
-          chunks.push(current);
-        }
-      }
-      return chunks.length ? chunks : [value];
-    }
-    const tokenPattern = /<img[^>]+src=["']([^"']+)["'][^>]*>|<p[^>]*>([\s\S]*?)<\/p>|<br\s*\/?>/gi;
+      const srcsetUrl = (srcset) => {
+        if (!srcset) return '';
+        const candidates = srcset.split(',').map((part) => {
+          const bits = part.trim().split(/\s+/);
+          const width = Number((bits[1] || '').replace(/w$/i, '')) || 0;
+          return {url: bits[0] || '', width};
+        }).filter((candidate) => candidate.url);
+        if (!candidates.length) return '';
+        candidates.sort((a, b) => b.width - a.width);
+        return candidates[0].url;
+      };
+      const usable = (value) => {
+        const decoded = decodeEntities(text(value));
+        return decoded && !/^data:/i.test(decoded)
+          && !/placeholder|blank\.|spacer/i.test(decoded) ? decoded : '';
+      };
+      // Lazy-load attributes win over a placeholder src.
+      const raw = usable(attrs['data-src']) || usable(attrs['data-original'])
+        || usable(attrs['data-lazy-src']) || usable(srcsetUrl(attrs.srcset))
+        || usable(attrs.src);
+      if (!raw) return null;
+      return normalizeImageUrl(input, raw);
+    };
+    // Images and block-level tags are tokens in document order, so an
+    // image nested in <p>/<div>/<figure> keeps its place between the
+    // surrounding text, and div/li/h1/blockquote/etc. each separate
+    // paragraphs instead of being concatenated.
+    const tokenPattern = /<img\b[^>]*>|<br\s*\/?>|<\/?(?:p|div|li|h[1-6]|blockquote|section|article|header|footer|main|ul|ol|dl|dt|dd|table|thead|tbody|tfoot|tr|td|th|pre|figure|figcaption|hr|address|aside|nav)\b[^>]*>/gi;
     let match;
     let lastIndex = 0;
     let sawMarkup = false;
-    while ((match = tokenPattern.exec(html)) !== null) {
+    while ((match = tokenPattern.exec(cleaned)) !== null) {
       sawMarkup = true;
-      if (match.index > lastIndex) pushText(html.slice(lastIndex, match.index));
-      if (match[1]) {
-        const src = decode(match[1]);
-        const url = src.startsWith('/') ? base(input) + src : src;
-        if (/^https:\/\/(www\.)?alicesw\d*\.(homes|com)\//.test(url)
-          || url.startsWith(base(input) + '/')
-          || url.startsWith('https://img.321cdn.com/')) {
-          blocks.push({type: 'image', resource: {url}});
+      if (match.index > lastIndex) pushText(cleaned.slice(lastIndex, match.index));
+      if (/^<img/i.test(match[0])) {
+        const url = imageFromTag(match[0]);
+        if (url) {
+          blocks.push({
+            type: 'image',
+            resource: {url, headers: {Referer: base(input) + '/'}},
+          });
+        } else {
+          // Dropped (undeclared host / data URI) but leave a placeholder
+          // so the reader knows an image was there.
+          pushImagePlaceholder();
         }
-      } else if (match[2] !== undefined) {
-        pushText(match[2]);
       }
+      // Block tags and <br> act purely as separators: the text before
+      // them was already flushed as its own paragraph above.
       lastIndex = tokenPattern.lastIndex;
     }
-    if (lastIndex < html.length) pushText(html.slice(lastIndex));
+    if (lastIndex < cleaned.length) pushText(cleaned.slice(lastIndex));
     if (!sawMarkup) {
-      for (const line of html.split(/\n+/)) pushText(line);
+      // Plain text: one paragraph per line (already pushed as a whole
+      // above only when it contained no newline structure to honour).
+      if (cleaned.includes('\n')) {
+        blocks.length = 0;
+        for (const line of cleaned.split(/\n+/)) pushText(line);
+      }
     }
     return blocks.length ? blocks : [{type: 'paragraph', text: '（本章没有可显示的正文）'}];
   }

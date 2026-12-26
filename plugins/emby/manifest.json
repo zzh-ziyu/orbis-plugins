@@ -2,7 +2,7 @@
   "apiVersion": "0.1",
   "author": "Zhang",
   "baseUrl": "https://c2.zdz.plus",
-  "description": "连接 Emby 服务器（默认 c2.zdz.plus，可在设置改地址）：发现页最新入库，浏览/搜索电影与剧集，按季选集播放（直连优先，可转码 HLS），收藏同步到 Emby。局域网或 http 地址需在插件详情开启信任模式（宽松网络）。",
+  "description": "连接 Emby 服务器（默认 c2.zdz.plus 仅登录时回退，登录时明示将连接的地址；未在设置填写地址时浏览等操作不会自动连接默认服务器）：发现页最新入库，浏览/搜索电影与剧集，按季选集播放（直连优先，可转码 HLS），收藏同步到 Emby。非默认地址（自己的公网 HTTPS、局域网或 http）不在声明域名内，需在插件详情开启信任模式（宽松网络）；http 为明文传输。改地址后旧登录会话失效；API 密钥模式下密钥会出现在媒体 URL 中，建议账号登录。",
   "entry": "index.js",
   "features": [
     "browse",
@@ -21,10 +21,9 @@
   "permissions": {
     "network": {
       "origins": [
-        "https://c2.zdz.plus",
-        "https://emby.example.invalid"
+        "https://c2.zdz.plus"
       ]
     }
   },
-  "version": "0.1.4"
+  "version": "0.1.5"
 }

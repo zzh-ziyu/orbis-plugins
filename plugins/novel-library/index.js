@@ -4,81 +4,363 @@
 // Login options: sign in to GitHub inside the plugin (WebView cookie session),
 // or fill a fine-grained PAT limited to this one repository, Contents: Read-only.
 // The PAT is the narrower credential; the web session is the simpler login.
+//
+// UNVERIFIED (web-login mode): catalog fetch goes through host.request, but
+// whether the host ebook downloader attaches the web-login cookies when it
+// fetches the raw github.com URL returned by read() has NOT been verified on
+// a real device. If opening a book in web-login mode fails or shows blank /
+// login HTML, fill a read-only token instead: token mode exchanges the path
+// for a signed download_url and does not depend on cookies at all.
 export default function createPlugin(host) {
   const API = 'https://api.github.com';
   const PAGE_SIZE = 30;
+  const PLUGIN_VERSION = '0.3.4';
+  const MEMO_TTL_MS = 600_000; // 10 minutes, same as the host-cache TTL below
+  // Hosts declared in manifest.json network origins; an explicit catalog
+  // cover URL is only honoured when it points at one of these.
+  const DECLARED_HOSTS = new Set([
+    'api.github.com',
+    'raw.githubusercontent.com',
+    'media.githubusercontent.com',
+    'github.com',
+    'gh-proxy.org',
+  ]);
+  // Default public cover mirror, used ONLY when coverRepo is left empty AND
+  // the library repo belongs to this owner. Anyone else's library gets no
+  // cover (host placeholder) instead of somebody else's covers, unless they
+  // configure their own coverRepo. See settings() description.
+  const DEFAULT_COVER_OWNER = 'zzh-ziyu';
+  const DEFAULT_COVER_REPO = 'zzh-ziyu/orbis-plugins';
 
-  function config(input = {}) {
-    const repo = String(input.settings?.repo || '').trim();
-    if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)) {
+  // ---------- generic shape helpers ----------
+  // Every public method tolerates null / non-object input: it degrades to a
+  // coded host error or a logged-out profile, never a native TypeError.
+  function isRecord(value) {
+    return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+  }
+  function asInput(input) {
+    return isRecord(input) ? input : {};
+  }
+  function scalarText(value) {
+    return (typeof value === 'string' || typeof value === 'number')
+      ? String(value).trim() : '';
+  }
+  // Settings may arrive under settings / values / fields / data depending on
+  // which host surface calls us (loginUi vs. browse vs. profile); accept all.
+  function settingsOf(input) {
+    const src = asInput(input);
+    for (const key of ['settings', 'values', 'fields', 'data']) {
+      if (isRecord(src[key])) return src[key];
+    }
+    if ('repo' in src || 'githubToken' in src || 'branch' in src || 'coverRepo' in src) {
+      return src;
+    }
+    return {};
+  }
+
+  // ---------- normalization helpers (ID inputs; keep stable) ----------
+  // Title/author normalization: NFC, trim, collapse internal whitespace.
+  // Author arrays are normalized item-wise and joined with '、'.
+  function normalizeText(value) {
+    if (typeof value === 'string' || typeof value === 'number') {
+      return String(value).normalize('NFC').trim().replace(/\s+/g, ' ');
+    }
+    return '';
+  }
+  function normalizeAuthor(value) {
+    if (Array.isArray(value)) {
+      return value.map(normalizeText).filter(Boolean).join('、');
+    }
+    return normalizeText(value);
+  }
+  function authorList(value) {
+    const list = Array.isArray(value)
+      ? value.map(normalizeText).filter(Boolean)
+      : [normalizeText(value)].filter(Boolean);
+    return [...new Set(list)];
+  }
+  // Path normalization: NFC, trim, backslashes to slashes, percent-decode
+  // each segment (catalog paths may already be URL-encoded; decoding here
+  // prevents double-encoding later), drop empty and '.' segments (covers
+  // leading slashes and './'). A '..' (or longer pure-dot) segment makes
+  // the path invalid (''). Catalog paths are normally already in this
+  // form, so normalization is the identity there and IDs stay stable.
+  function normalizePath(value) {
+    if (typeof value !== 'string') return '';
+    const segments = [];
+    for (const rawSegment of value.normalize('NFC').trim().replace(/\\/g, '/').split('/')) {
+      let segment = rawSegment;
+      try { segment = decodeURIComponent(rawSegment); } catch { /* literal %: keep */ }
+      // A decoded %2F or %5C is a separator, not filename characters.
+      for (const part of segment.replace(/\\/g, '/').split('/')) {
+        if (part === '' || part === '.') continue;
+        if (/^\.{2,}$/.test(part)) return '';
+        segments.push(part);
+      }
+    }
+    return segments.join('/');
+  }
+  function hasDotSegment(path) {
+    return path.split('/').some((segment) => /^\.+$/.test(segment));
+  }
+  function normalizeChars(value) {
+    if (typeof value === 'number' && Number.isFinite(value) && value >= 0) {
+      return Math.round(value);
+    }
+    if (typeof value === 'string') {
+      const parsed = Number(value.replace(/[,\s]/g, ''));
+      if (Number.isFinite(parsed) && parsed >= 0 && value.trim() !== '') {
+        return Math.round(parsed);
+      }
+    }
+    return undefined;
+  }
+  function normalizeTags(value) {
+    let list;
+    if (Array.isArray(value)) {
+      list = value.map((tag) => scalarText(tag));
+    } else if (typeof value === 'string') {
+      // A tags string is one tag, or several split on explicit delimiters;
+      // it is never spread into single characters.
+      list = value.split(/[,，、;；/|]+/).map((tag) => tag.trim());
+    } else {
+      const single = scalarText(value);
+      list = single ? [single] : [];
+    }
+    return [...new Set(list.filter(Boolean))].slice(0, 32);
+  }
+  function isCompleteStatus(status) {
+    const s = String(status || '').trim();
+    if (!s || /未完|连载|更新中|ongoing|serial/i.test(s)) return false;
+    return /已完结|完结|完本|全书完|已完成|complete|completed|finished/i.test(s);
+  }
+  // archived_on is only trusted as an ISO date/datetime. Anything else
+  // (free text, 2026/12/12, 2026-02-30) yields null: it sorts last and is
+  // not reported as lastUpdate, instead of lexicographically floating to
+  // the top or being handed to the host as a bogus timestamp.
+  function parseArchived(value) {
+    const match = /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?)?$/
+      .exec(String(value || '').trim());
+    if (!match) return null;
+    const [, y, mo, d, hh, mm, ss, tz] = match;
+    const year = Number(y); const month = Number(mo); const day = Number(d);
+    const probe = new Date(Date.UTC(year, month - 1, day));
+    if (probe.getUTCFullYear() !== year || probe.getUTCMonth() !== month - 1 ||
+        probe.getUTCDate() !== day) return null;
+    if (hh === undefined) return { time: probe.getTime(), iso: `${y}-${mo}-${d}` };
+    if (Number(hh) > 23 || Number(mm) > 59 || Number(ss || 0) > 59) return null;
+    const normalizedTz = !tz ? 'Z'
+      : tz === 'Z' ? 'Z'
+      : tz.replace(/([+-]\d{2})(\d{2})$/, '$1:$2');
+    const parsed = new Date(
+      `${y}-${mo}-${d}T${hh}:${mm}:${ss || '00'}${normalizedTz}`);
+    if (Number.isNaN(parsed.getTime())) return null;
+    return { time: parsed.getTime(), iso: parsed.toISOString() };
+  }
+  function archivedTime(book) {
+    return parseArchived(book.archived_on)?.time ?? Number.MIN_SAFE_INTEGER;
+  }
+  // Search normalization: NFKC, lowercase, book-title marks and punctuation
+  // become separators, whitespace collapses. Applied to both the query
+  // (then split into terms) and the haystack, so 《书名》 作者 and
+  // spacing differences still match.
+  function normalizeSearchText(value) {
+    return String(value ?? '').normalize('NFKC').toLowerCase()
+      .replace(/[《》〈〉「」『』【】[\]（）()·・\-_/\\|，。、；：？！'"“”‘’`~]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  // ---------- config ----------
+  function validRepoSlug(slug) {
+    if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(slug)) return false;
+    // Reject pure-dot segments ('.', '..', ...) in owner or repo name.
+    return !slug.split('/').some((segment) => /^\.+$/.test(segment));
+  }
+  function config(input) {
+    const settings = settingsOf(input);
+    const repo = scalarText(settings.repo);
+    if (!validRepoSlug(repo)) {
       throw host.error('BAD_INPUT', '请在插件设置里填写私有书库仓库（owner/repo 格式）');
     }
-    const branch = String(input.settings?.branch || 'main').trim();
-    if (!/^[A-Za-z0-9_.\/-]+$/.test(branch)) throw host.error('BAD_INPUT', '分支名无效');
-    const token = String(input.settings?.githubToken || '').trim();
-    return { repo, branch, token };
+    // A blank / whitespace-only branch means the default branch.
+    const branch = scalarText(settings.branch) || 'main';
+    if (!/^[A-Za-z0-9_.\/-]+$/.test(branch) || branch.includes('..') ||
+        branch.startsWith('/') || branch.endsWith('/') || branch.includes('//') ||
+        hasDotSegment(branch)) {
+      throw host.error('BAD_INPUT', '分支名无效');
+    }
+    // Tokens pasted from a wrapped display may carry newlines/spaces inside;
+    // a real token contains no whitespace, so strip it all.
+    const token = scalarText(settings.githubToken).replace(/\s+/g, '');
+    let coverRepo = scalarText(settings.coverRepo);
+    if (coverRepo.toLowerCase() === 'none') coverRepo = 'none';
+    if (coverRepo && coverRepo !== 'none' && !validRepoSlug(coverRepo)) {
+      throw host.error('BAD_INPUT', '封面仓库无效（owner/repo 格式，留空用默认规则，填 none 关闭封面）');
+    }
+    return { repo, branch, token, coverRepo };
   }
 
   function pageOf(input) {
-    const page = input.page ?? 1;
+    const page = asInput(input).page ?? 1;
     if (!Number.isSafeInteger(page) || page < 1) throw host.error('BAD_INPUT', '页码必须从 1 开始');
     return page;
   }
 
+  // ---------- HTTP ----------
+  function headerOf(response, name) {
+    const headers = response?.headers;
+    if (!headers) return undefined;
+    if (typeof headers.get === 'function') {
+      const value = headers.get(name) ?? headers.get(name.toLowerCase());
+      if (value != null) return String(value);
+    }
+    if (typeof headers === 'object') {
+      for (const key of Object.keys(headers)) {
+        if (key.toLowerCase() === name.toLowerCase()) return String(headers[key]);
+      }
+    }
+    return undefined;
+  }
+  function isRateLimited(response) {
+    if (response.status === 429) return true;
+    if (response.status !== 403) return false;
+    // GitHub signals rate limiting on 403 via these headers; a plain 403
+    // without them is a permission problem, not throttling.
+    return headerOf(response, 'x-ratelimit-remaining') === '0' ||
+      headerOf(response, 'retry-after') !== undefined;
+  }
+  // Transport failures are NETWORK_ERROR (cross-plugin convention), never
+  // misreported as an auth problem. Already-coded host errors pass through.
+  async function hostRequest(request) {
+    let response;
+    try {
+      response = await host.request(request);
+    } catch (error) {
+      if (error && typeof error.code === 'string' && error.code) throw error;
+      throw host.error('NETWORK_ERROR', '网络请求失败，请检查网络后重试');
+    }
+    if (!isRecord(response) || !Number.isFinite(response.status)) {
+      throw host.error('NETWORK_ERROR', 'GitHub 无响应，请检查网络后重试');
+    }
+    return response;
+  }
+  function bodyText(response) {
+    if (typeof response.body === 'string') return response.body;
+    if (response.body == null) return '';
+    try { return JSON.stringify(response.body); } catch { return String(response.body); }
+  }
+
   async function github(input, path, accept) {
     const { token } = config(input);
-    const response = await host.request({
-      url: API + path,
-      method: 'GET',
-      headers: { Accept: accept, Authorization: 'Bearer ' + token },
-    });
+    const headers = { Accept: accept };
+    if (token) headers.Authorization = 'Bearer ' + token;
+    const response = await hostRequest({ url: API + path, method: 'GET', headers });
+    if (isRateLimited(response)) {
+      throw host.error('RATE_LIMITED', 'GitHub 接口限流，请稍后再试');
+    }
     if (response.status === 401) throw host.error('AUTH_REQUIRED', 'GitHub 令牌无效或已过期');
     if (response.status === 403) throw host.error('ACCESS_DENIED', 'GitHub 拒绝访问：检查令牌是否只读授权了这个仓库，或稍后再试');
     if (response.status === 404) throw host.error('NOT_FOUND', '仓库或文件不存在，或令牌看不到这个私有仓库');
-    if (response.status === 429) throw host.error('RATE_LIMITED', 'GitHub 接口限流，请稍后再试');
     if (response.status < 200 || response.status >= 300) {
       throw host.error('HTTP_ERROR', 'GitHub 暂不可用（HTTP ' + response.status + '）');
     }
-    return response.body;
+    return bodyText(response);
   }
 
-  // Without a token, rely on the GitHub web session captured by loginUi();
-  // the host attaches same-origin cookies to github.com requests and downloads.
+  // Without a token, catalog fetch relies on the GitHub web session captured
+  // by loginUi() and goes through host.request. Whether the separate ebook
+  // downloader also attaches those cookies is unverified; see header note.
+  // Status is judged before the body: a 429/5xx HTML error page is a
+  // rate-limit/server error, not "not logged in". Only a 2xx HTML body
+  // (the login page served after a redirect) means the session is gone.
   async function githubWebRaw(input, path) {
     const { repo, branch } = config(input);
-    const response = await host.request({
-      url: `https://github.com/${repo}/raw/${branch}/${encodePath(path)}`,
+    const response = await hostRequest({
+      url: `https://github.com/${repo}/raw/${encodeURIComponent(branch)}/${encodePath(path)}`,
       method: 'GET',
       headers: { Accept: 'text/plain' },
     });
-    if (response.status === 404 || response.status === 401 || response.status === 403 ||
-        /^\s*</.test(response.body)) {
+    if (isRateLimited(response)) {
+      throw host.error('RATE_LIMITED', 'GitHub 限流，请稍后再试');
+    }
+    if (response.status === 401 || response.status === 403) {
       throw host.error('AUTH_REQUIRED',
         '还没有登录 GitHub：请在插件里点登录完成网页登录，或在设置里填写只读令牌');
     }
-    if (response.status === 429) throw host.error('RATE_LIMITED', 'GitHub 限流，请稍后再试');
+    if (response.status === 404) {
+      throw host.error('AUTH_REQUIRED',
+        '读不到书库目录：可能还没有登录 GitHub，也可能仓库或分支填错了。请先网页登录或填写只读令牌，并检查设置里的仓库与分支');
+    }
     if (response.status < 200 || response.status >= 300) {
       throw host.error('HTTP_ERROR', 'GitHub 暂不可用（HTTP ' + response.status + '）');
     }
-    return response.body;
+    const body = bodyText(response);
+    if (/^\s*</.test(body)) {
+      throw host.error('AUTH_REQUIRED',
+        '还没有登录 GitHub：请在插件里点登录完成网页登录，或在设置里填写只读令牌');
+    }
+    return body;
+  }
+
+  // Web-login state probe. Returns {state:'in',nickname} only on positive
+  // evidence, {state:'out'} on an explicit 401, and {state:'unknown'} when
+  // the page shape is not recognised (markup change etc.) so callers can
+  // degrade safely instead of misreporting logged-out. Rate-limit / server
+  // errors throw, so 429/500 are never reported as "not logged in".
+  async function webLoginState() {
+    const response = await hostRequest({
+      url: 'https://github.com/',
+      method: 'GET',
+      headers: { Accept: 'text/html' },
+    });
+    if (isRateLimited(response)) {
+      throw host.error('RATE_LIMITED', 'GitHub 限流，请稍后再试');
+    }
+    if (response.status === 401) return { state: 'out' };
+    if (response.status < 200 || response.status >= 300) {
+      throw host.error('HTTP_ERROR', 'GitHub 暂不可用（HTTP ' + response.status + '）');
+    }
+    const body = bodyText(response);
+    const match = body.match(/name="user-login"\s+content="([^"]+)"/) ||
+      body.match(/content="([^"]+)"\s+name="user-login"/);
+    if (match) return { state: 'in', nickname: match[1] };
+    return { state: 'unknown' };
   }
 
   function encodePath(path) {
     return String(path).split('/').map(encodeURIComponent).join('/');
   }
 
-  function editionTitle(book, filename, single) {
-    if (single) return '全本 · TXT';
-    let stem = filename.replace(/\.txt$/i, '');
-    for (const prefix of [`《${book.title}》-${book.author}-`, `《${book.title}》-`]) {
-      if (stem.startsWith(prefix)) { stem = stem.slice(prefix.length); break; }
+  function extensionOf(filename) {
+    const match = /\.([A-Za-z0-9]{1,10})$/.exec(String(filename || ''));
+    return match ? match[1].toLowerCase() : '';
+  }
+  // Edition label from the filename suffix and the real extension. A lone
+  // file is only called 全本 when its name says so (完本/正文/… or nothing
+  // left after stripping the book prefix); a lone 上册 stays 上册.
+  function editionTitle(title, author, filename) {
+    const ext = extensionOf(filename);
+    const label = ext ? ext.toUpperCase() : '文件';
+    let stem = ext ? filename.slice(0, -(ext.length + 1)) : filename;
+    const prefixes = [
+      `《${title}》-${author}-`, `《${title}》-`,
+      ...(author ? [`${title}-${author}-`] : []), `${title}-`,
+    ];
+    for (const prefix of prefixes) {
+      if (prefix && stem.startsWith(prefix)) { stem = stem.slice(prefix.length); break; }
     }
-    return stem + ' · TXT';
+    const suffix = stem.replace(/^[-_·\s]+|[-_·\s]+$/g, '');
+    if (!suffix || /^(完本|全本|全册|正文|全文|完结|已完结|complete|full)$/i.test(suffix)) {
+      return `全本 · ${label}`;
+    }
+    return `${suffix} · ${label}`.slice(0, 512);
   }
 
   // Synchronous 64-bit hash for stable IDs. Do NOT use host.crypto here:
   // one call per book/edition (700+ on a real catalog) hits the plugin
   // host-request limit ("Plugin request limit reached" on device).
+  // Output: 16 lowercase hex chars.
   function stableHex(text) {
     let h1 = 0xdeadbeef;
     let h2 = 0x41c6ce57;
@@ -92,124 +374,306 @@ export default function createPlugin(host) {
     return (h2 >>> 0).toString(16).padStart(8, '0') + (h1 >>> 0).toString(16).padStart(8, '0');
   }
 
+  // ID formulas (cover mirror filenames are <book id>.jpg, keep in sync):
+  //   book id    = 'b_' + stableHex(title + '\u0000' + author + '\u0000' + firstPath)
+  //                title/author normalized as above (author array joined '、'),
+  //                firstPath = normalized files[0] in catalog order (before
+  //                edition sorting), or normalized book.path when files is
+  //                missing. Full 16 hex chars.
+  //   edition id = 'e_' + stableHex(full normalized path)  (16 hex chars;
+  //                hashing only the filename stem collided across books)
   function transform(rawBooks) {
-    return rawBooks.map((book) => {
-      const files = book.files?.length ? book.files : [book.path];
+    const books = [];
+    let skipped = 0;
+    for (const raw of rawBooks) {
+      if (!isRecord(raw)) { skipped++; continue; }
+      const title = normalizeText(raw.title);
+      if (!title) { skipped++; continue; }
+      const author = normalizeAuthor(raw.author);
+      let rawFiles = [];
+      if (Array.isArray(raw.files)) rawFiles = raw.files;
+      else if (typeof raw.files === 'string' && raw.files.trim()) rawFiles = [raw.files];
+      else if (typeof raw.path === 'string' && raw.path.trim()) rawFiles = [raw.path];
+      const files = [];
+      for (const entry of rawFiles) {
+        const path = normalizePath(entry);
+        if (!path) continue;
+        // Duplicate paths (including spellings that normalize to the same
+        // path, e.g. ./a.txt vs a.txt vs an encoded spelling) collapse.
+        if (!files.includes(path)) files.push(path);
+      }
+      if (!files.length) { skipped++; continue; }
       const editions = files.map((path) => {
-        const filename = String(path).split('/').pop();
-        const stem = filename.replace(/\.txt$/i, '');
+        const filename = path.split('/').pop();
         return {
-          id: 'e_' + stableHex(stem).slice(0, 12),
-          title: editionTitle(book, filename, files.length === 1),
+          id: 'e_' + stableHex(path),
+          title: editionTitle(title, author, filename),
           filename,
           path,
+          format: extensionOf(filename) || 'txt',
         };
       });
-      // Cover lives next to the book files as cover.jpg; catalog may carry
-      // an explicit cover path, otherwise derive it from the first edition.
-      const firstPath = String(editions[0]?.path || '');
-      const cover = String(book.cover || '').trim() ||
-        (firstPath.includes('/') ? firstPath.slice(0, firstPath.lastIndexOf('/')) + '/cover.jpg' : 'cover.jpg');
-      return {
-        id: 'b_' + stableHex(book.title + '\u0000' + book.author),
-        title: book.title,
-        cover,
-        author: book.author,
-        category: book.category || '',
-        status: book.status || '',
-        tags: book.tags || [],
-        note: book.note || '',
-        chars: book.chars,
-        chapters: book.chapters || '',
-        last: book.last || '',
-        archived_on: book.archived_on || '',
+      // Natural order (第2册 before 第10册) for display; the book ID below
+      // still hashes files[0] in catalog order, so sorting editions does
+      // not change book IDs or cover-mirror filenames.
+      editions.sort((a, b) =>
+        a.path.localeCompare(b.path, 'zh-CN', { numeric: true, sensitivity: 'base' }));
+      books.push({
+        id: 'b_' + stableHex(title + '\u0000' + author + '\u0000' + files[0]),
+        title,
+        // Explicit catalog cover, kept verbatim; honoured in coverUrl()
+        // only when it is an https URL on a declared origin. A relative
+        // path (e.g. 已完结/《x》/cover.jpg in the private repo) cannot be
+        // loaded by the host image loader without auth, so it falls
+        // through to the cover mirror instead.
+        cover: scalarText(raw.cover),
+        author,
+        authors: authorList(raw.author),
+        category: scalarText(raw.category),
+        status: scalarText(raw.status),
+        tags: normalizeTags(raw.tags),
+        note: scalarText(raw.note).slice(0, 8000),
+        chars: normalizeChars(raw.chars),
+        chapters: scalarText(raw.chapters).slice(0, 512),
+        last: scalarText(raw.last).slice(0, 512),
+        archived_on: scalarText(raw.archived_on),
         editions,
-      };
-    });
+      });
+    }
+    if (!books.length && rawBooks.length) {
+      throw host.error('PARSE_ERROR',
+        `catalog.json 里 ${rawBooks.length} 条书目全部无效（缺书名或文件路径），请检查目录文件`);
+    }
+    // Bad entries are skipped individually (counted in `skipped`) so one
+    // malformed row cannot take down the whole library.
+    void skipped;
+    return books;
+  }
+
+  // Identity fingerprint for cache keys: first 8 hex of the token hash, or
+  // 'web' for cookie mode. The token itself is never stored in a key.
+  function identityOf(token) {
+    return token ? 'tok:' + stableHex(token).slice(0, 8) : 'web';
+  }
+  function cacheKeyOf(cfg) {
+    // Binds plugin version (auto-invalidates on upgrade), repo, branch and
+    // login identity, so switching repo/token/account never serves the
+    // previous catalog.
+    return `orbis-novel-catalog:v${PLUGIN_VERSION}:${cfg.repo}@${cfg.branch}:${identityOf(cfg.token)}`;
+  }
+
+  // Host-cache contents are untrusted (older shape, corruption, another
+  // writer): validate the full shape transform() produces, and discard the
+  // whole entry on any mismatch so a poisoned cache cannot crash listing
+  // or stick around. An empty array is not served either (a genuinely
+  // empty catalog simply refetches).
+  function isValidCachedBooks(parsed) {
+    if (!Array.isArray(parsed) || !parsed.length) return false;
+    const bookIds = new Set();
+    for (const book of parsed) {
+      if (!isRecord(book)) return false;
+      if (!/^b_[0-9a-f]{16}$/.test(book.id || '') || bookIds.has(book.id)) return false;
+      bookIds.add(book.id);
+      if (typeof book.title !== 'string' || !book.title) return false;
+      for (const field of ['cover', 'author', 'category', 'status', 'note',
+        'chapters', 'last', 'archived_on']) {
+        if (typeof book[field] !== 'string') return false;
+      }
+      if (book.note.length > 8000) return false;
+      if (!Array.isArray(book.authors) ||
+          !book.authors.every((a) => typeof a === 'string')) return false;
+      if (!Array.isArray(book.tags) ||
+          !book.tags.every((t) => typeof t === 'string')) return false;
+      if (book.chars !== undefined &&
+          !(typeof book.chars === 'number' && Number.isFinite(book.chars) && book.chars >= 0)) {
+        return false;
+      }
+      if (!Array.isArray(book.editions) || !book.editions.length) return false;
+      const editionIds = new Set();
+      for (const edition of book.editions) {
+        if (!isRecord(edition)) return false;
+        if (!/^e_[0-9a-f]{16}$/.test(edition.id || '') || editionIds.has(edition.id)) return false;
+        editionIds.add(edition.id);
+        if (typeof edition.title !== 'string' || !edition.title) return false;
+        if (typeof edition.filename !== 'string' || !edition.filename) return false;
+        if (typeof edition.path !== 'string' || !edition.path ||
+            normalizePath(edition.path) !== edition.path) return false;
+        if (edition.format !== undefined && typeof edition.format !== 'string') return false;
+      }
+    }
+    return true;
   }
 
   let booksMemo = null;
   async function loadBooks(input) {
-    const { repo, branch } = config(input);
-    const cacheKey = `orbis-novel-catalog:v4:${repo}@${branch}`;
-    if (booksMemo?.key === cacheKey) return booksMemo.promise;
-    const promise = loadBooksUncached(input, cacheKey);
-    booksMemo = { key: cacheKey, promise };
+    const cfg = config(input);
+    const cacheKey = cacheKeyOf(cfg);
+    if (booksMemo?.key === cacheKey && Date.now() < booksMemo.expiresAt) {
+      return booksMemo.promise;
+    }
+    const promise = loadBooksUncached(input, cfg, cacheKey);
+    booksMemo = { key: cacheKey, promise, expiresAt: Date.now() + MEMO_TTL_MS };
     try { return await promise; }
     catch (error) { if (booksMemo?.promise === promise) booksMemo = null; throw error; }
   }
 
-  async function loadBooksUncached(input, cacheKey) {
-    const { repo, branch } = config(input);
+  async function loadBooksUncached(input, cfg, cacheKey) {
+    const { repo, branch, token } = cfg;
+    let cachedBooks = null;
     try {
       const cached = await host.cache?.get(cacheKey, { encoding: 'utf8' });
-      if (cached) return JSON.parse(cached);
-    } catch { /* cache is optional (Orbis v0.1.2+) */ }
+      if (typeof cached === 'string' && cached) {
+        const parsed = JSON.parse(cached);
+        if (isValidCachedBooks(parsed)) cachedBooks = parsed;
+      }
+    } catch { /* cache is optional (Orbis v0.1.2+) and may be corrupt */ }
 
-    const { token } = config(input);
+    if (cachedBooks) {
+      if (token) return cachedBooks;
+      // No credential: only serve the cached catalog on positive evidence
+      // of a live web session. Logged out -> refuse; unknown page shape ->
+      // fall through and fetch fresh (the fetch itself is the real check).
+      let login = null;
+      try { login = await webLoginState(); } catch { /* probe failed: fetch fresh */ }
+      if (login?.state === 'in') return cachedBooks;
+      if (login?.state === 'out') {
+        throw host.error('AUTH_REQUIRED',
+          '还没有登录 GitHub：请在插件里点登录完成网页登录，或在设置里填写只读令牌');
+      }
+    }
+
     const body = token
       ? await github(input,
           `/repos/${repo}/contents/catalog.json?ref=${encodeURIComponent(branch)}`,
           'application/vnd.github.raw+json')
       : await githubWebRaw(input, 'catalog.json');
+    if (/^\s*version https:\/\/git-lfs\.github\.com\/spec\//.test(body)) {
+      throw host.error('PARSE_ERROR',
+        'catalog.json 是 Git LFS 指针文件，读不到目录内容：请把 catalog.json 改为普通文件提交（不要走 LFS）');
+    }
     let raw;
     try { raw = JSON.parse(body); }
     catch { throw host.error('PARSE_ERROR', 'catalog.json 不是有效 JSON'); }
     if (!Array.isArray(raw)) throw host.error('PARSE_ERROR', 'catalog.json 应为书目数组');
 
     const books = transform(raw);
-    try { await host.cache?.set(cacheKey, JSON.stringify(books), { ttlMs: 600_000 }); } catch { /* optional */ }
+    try { await host.cache?.set(cacheKey, JSON.stringify(books), { ttlMs: MEMO_TTL_MS }); } catch { /* optional */ }
     return books;
   }
 
   function chapterCount(book) {
     const matches = String(book.chapters || '').match(/(\d+)\s*(?:章|节)/g);
     if (!matches) return undefined;
-    return Math.max(...matches.map((s) => Number(s.match(/\d+/)[0])));
+    const count = Math.max(...matches.map((s) => Number(s.match(/\d+/)[0])));
+    return Number.isSafeInteger(count) ? count : undefined;
+  }
+
+  // Cover resolution, in order:
+  // 1. Explicit catalog cover that is an https URL on a declared origin.
+  // 2. Public mirror <coverRepo>/covers/<book id>.jpg (main branch) via
+  //    gh-proxy. Cover resources cannot carry an Authorization header and
+  //    the host image loader does not attach web-login cookies, so
+  //    private-repo cover URLs never display; the mirror is the workaround.
+  //    coverRepo empty -> default mirror only for the default owner's
+  //    library; any other library gets no cover (host placeholder, no
+  //    broken image, no cross-library covers). coverRepo 'none' disables.
+  // Privacy, honestly: hashed filenames only avoid listing book titles in
+  // plain text. Anyone who guesses a book's title, author and first file
+  // path can recompute its id and fetch that cover; treat covers as public.
+  function coverUrl(input, book) {
+    const { repo, coverRepo } = config(input);
+    if (coverRepo === 'none') return '';
+    const explicit = String(book.cover || '').trim();
+    if (explicit) {
+      try {
+        const url = new URL(explicit);
+        if (url.protocol === 'https:' && DECLARED_HOSTS.has(url.hostname)) {
+          return explicit;
+        }
+      } catch { /* relative path or junk: fall through to mirror */ }
+    }
+    let mirror = coverRepo;
+    if (!mirror) {
+      const owner = repo.split('/')[0].toLowerCase();
+      if (owner !== DEFAULT_COVER_OWNER) return '';
+      mirror = DEFAULT_COVER_REPO;
+    }
+    return `https://gh-proxy.org/https://raw.githubusercontent.com/${mirror}/main/covers/${book.id}.jpg`;
   }
 
   function toItem(input, book) {
     const { repo, branch } = config(input);
+    const cover = coverUrl(input, book);
+    const authors = [...new Set(
+      (Array.isArray(book.authors) && book.authors.length ? book.authors : [book.author])
+        .map((a) => scalarText(a).slice(0, 128)).filter(Boolean))].slice(0, 16);
+    const tags = [...new Set(
+      [book.category, book.status, ...(Array.isArray(book.tags) ? book.tags : [])]
+        .map((tag) => scalarText(tag).slice(0, 64)).filter(Boolean))].slice(0, 16);
+    const count = chapterCount(book);
+    const archived = parseArchived(book.archived_on);
+    // Optional fields are omitted, never present-but-undefined (SDK shape).
     return {
       id: book.id,
-      title: book.title,
-      url: `https://github.com/${repo}/blob/${branch}/${encodePath(book.editions[0].path)}`,
-      // Covers are mirrored to the public plugin repository under hashed
-      // filenames (covers/<book id>.jpg): cover resources cannot carry an
-      // Authorization header and the host image loader does not attach the
-      // web-login cookies, so private-repo cover URLs never displayed.
-      // Hashed names keep the book list itself unexposed.
-      cover: { url: `https://gh-proxy.org/https://raw.githubusercontent.com/zzh-ziyu/orbis-plugins/main/covers/${book.id}.jpg` },
-      authors: [book.author].filter(Boolean),
-      description: book.note || '',
-      tags: [book.category, book.status, ...book.tags].filter(Boolean).slice(0, 16),
-      latestChapter: book.last || undefined,
-      chapterCount: chapterCount(book),
-      isComplete: book.status === '已完结',
-      lastUpdate: book.archived_on || undefined,
+      title: String(book.title || '').slice(0, 1024),
+      url: `https://github.com/${repo}/blob/${encodeURIComponent(branch)}/${encodePath(book.editions[0]?.path || '')}`,
+      ...(cover ? { cover: { url: cover } } : {}),
+      authors,
+      description: String(book.note || '').slice(0, 4000),
+      tags,
+      ...(book.last ? { latestChapter: String(book.last).slice(0, 512) } : {}),
+      ...(count !== undefined ? { chapterCount: count } : {}),
+      isComplete: isCompleteStatus(book.status),
+      ...(archived ? { lastUpdate: archived.iso } : {}),
     };
+  }
+
+  // Filter values may arrive as an array (SDK), a bare string, or junk;
+  // a bare string is the whole value, never its first character, and
+  // non-string junk is ignored instead of filtering everything out.
+  function filterValue(input, name) {
+    const raw = asInput(input).filter?.[name];
+    const value = Array.isArray(raw)
+      ? raw.find((entry) => typeof entry === 'string')
+      : raw;
+    return typeof value === 'string' ? value.trim() : '';
   }
 
   async function listing(input, query) {
     const books = await loadBooks(input);
-    const category = input.filter?.category?.[0];
-    const status = input.filter?.status?.[0];
+    const category = filterValue(input, 'category');
+    const status = filterValue(input, 'status');
     let rows = books.filter((book) =>
       (!category || book.category === category) && (!status || book.status === status));
-    const q = String(query || '').trim().toLowerCase();
-    if (q) {
+    const terms = normalizeSearchText(query).split(' ').filter(Boolean);
+    if (terms.length) {
+      const joined = terms.join('');
       rows = rows.map((book) => {
-        const title = book.title.toLowerCase();
-        const author = String(book.author || '').toLowerCase();
-        const haystack = [title, author, book.category, book.status, ...book.tags].join(' ').toLowerCase();
-        if (!haystack.includes(q)) return null;
-        const score = title === q ? 100 : title.startsWith(q) ? 80 : title.includes(q) ? 60 : author.includes(q) ? 40 : 20;
+        const title = normalizeSearchText(book.title).replace(/ /g, '');
+        const author = normalizeSearchText(
+          [book.author, ...(Array.isArray(book.authors) ? book.authors : [])].join(' '))
+          .replace(/ /g, '');
+        // The 简介 (note) is searchable too, along with category/status/tags.
+        const haystack = normalizeSearchText([
+          book.title, book.author,
+          ...(Array.isArray(book.authors) ? book.authors : []),
+          book.category, book.status,
+          ...(Array.isArray(book.tags) ? book.tags : []),
+          book.note, book.last, book.chapters,
+        ].join(' ')).replace(/ /g, '');
+        if (!terms.every((term) => haystack.includes(term))) return null;
+        const score = title === joined ? 100
+          : title.startsWith(joined) ? 80
+          : title.includes(joined) ? 60
+          : terms.every((term) => author.includes(term)) ? 40 : 20;
         return { book, score };
       }).filter(Boolean)
-        .sort((a, b) => b.score - a.score || String(b.book.archived_on).localeCompare(String(a.book.archived_on)))
+        .sort((a, b) => b.score - a.score ||
+          archivedTime(b.book) - archivedTime(a.book) ||
+          a.book.title.localeCompare(b.book.title, 'zh-CN'))
         .map((row) => row.book);
     } else {
-      rows.sort((a, b) => String(b.archived_on).localeCompare(String(a.archived_on)) ||
+      rows.sort((a, b) => archivedTime(b) - archivedTime(a) ||
         a.title.localeCompare(b.title, 'zh-CN'));
     }
     const page = pageOf(input);
@@ -222,42 +686,104 @@ export default function createPlugin(host) {
 
   async function findBook(input, itemId) {
     const books = await loadBooks(input);
-    const book = books.find((row) => row.id === itemId);
+    const book = typeof itemId === 'string'
+      ? books.find((row) => row.id === itemId) : undefined;
     if (!book) throw host.error('NOT_FOUND', '书目不存在，目录可能已更新，请重新搜索');
     return book;
+  }
+
+  // Download filename, prefixed with the book id so same-named files from
+  // different books never collide in the host download folder. The stem is
+  // capped, the extension always survives.
+  function downloadFilename(book, edition) {
+    const ext = extensionOf(edition.filename);
+    const stem = ext ? edition.filename.slice(0, -(ext.length + 1)) : edition.filename;
+    const capped = [...stem].slice(0, 160).join('');
+    return `${book.id}_${capped}${ext ? '.' + ext : ''}`;
   }
 
   return {
     async settings() {
       return { items: [
         { key: 'githubToken', title: 'GitHub 只读令牌（可选）', type: 'secret', secret: true,
-          description: '留空则用插件内网页登录的 GitHub 会话。填令牌时请用细粒度令牌，只授权私有书库仓库、Contents 只读，不要用高权限经典令牌。封面图走公开镜像显示，网页登录和令牌两种方式都能看到。' },
+          description: '留空则用插件内网页登录的 GitHub 会话。注意：网页登录模式下正文下载是否带 Cookie 未经真机验证，若打开正文失败或空白，请填令牌。填令牌时请用细粒度令牌，只授权私有书库仓库、Contents 只读，不要用高权限经典令牌。' },
         { key: 'repo', title: '私有书库仓库', type: 'text',
           description: 'owner/repo 格式，例如 your-name/novel-library。' },
-        { key: 'branch', title: '分支', type: 'text', defaultValue: 'main' },
+        { key: 'branch', title: '分支', type: 'text', defaultValue: 'main',
+          description: '留空默认为 main。' },
+        { key: 'coverRepo', title: '封面镜像仓库（可选）', type: 'text',
+          description: '公开仓库 owner/repo，封面取其 main 分支 covers/<书ID>.jpg。留空时：书库 owner 为 zzh-ziyu 用默认公开镜像 zzh-ziyu/orbis-plugins，其他人的书库不显示封面（避免串图），请填自己的封面仓库；填 none 关闭封面。封面图是公开的，哈希文件名只是不直白列书名。' },
       ] };
     },
 
-    async loginUi() {
+    async loginUi(input) {
+      const repo = scalarText(settingsOf(input).repo);
+      const repoReady = validRepoSlug(repo);
       return {
         webLoginUrl: 'https://github.com/login',
         captureWebCookies: true,
         requiredCookies: ['user_session', '__Host-user_session_same_site'],
         requireAnyCookie: true,
         cookieProbeUrls: ['https://github.com/'],
-        tips: '在网页里登录 GitHub 后返回即可读取私有书库；也可以改用设置里的只读令牌。',
+        tips: (repoReady ? '' :
+          '请先在插件设置里填写私有书库仓库（owner/repo 格式），再登录 GitHub；没填仓库时登录了也读不到书库。') +
+          '在网页里登录 GitHub 后返回即可读取私有书库。网页模式正文下载是否带 Cookie 未经真机验证，打开正文失败时请改用设置里的只读令牌。',
       };
     },
 
     async profile(input) {
-      if (config(input).token) return { loggedIn: true, nickname: '只读令牌' };
-      const response = await host.request({
-        url: 'https://github.com/',
-        method: 'GET',
-        headers: { Accept: 'text/html' },
-      });
-      const match = response.body.match(/name="user-login" content="([^"]+)"/);
-      return match ? { loggedIn: true, nickname: match[1] } : { loggedIn: false };
+      let cfg;
+      try {
+        cfg = config(input);
+      } catch (error) {
+        // Not configured yet (e.g. repo not filled in) is "not logged in"
+        // with a hint, not a thrown BAD_INPUT.
+        if (error?.code === 'BAD_INPUT') {
+          return { loggedIn: false, message: error.message };
+        }
+        throw error;
+      }
+      const { repo, token } = cfg;
+      if (token) {
+        // Lightweight validation: the token must actually see this repo.
+        // Failures throw with a specific code instead of claiming logged-in.
+        await github(input, `/repos/${repo}`, 'application/vnd.github+json');
+        return { loggedIn: true, nickname: `只读令牌 · ${repo}` };
+      }
+      const login = await webLoginState();
+      // 'unknown' (unrecognised page shape) degrades to logged-out rather
+      // than claiming a session we cannot confirm; catalog fetch remains
+      // the definitive check and still works if the session is real.
+      // The nickname carries the repo so the account row identifies which
+      // library this login serves (cross-plugin convention).
+      return login.state === 'in'
+        ? { loggedIn: true, nickname: `${login.nickname} · ${repo}` }
+        : { loggedIn: false };
+    },
+
+    // Clears the in-memory memo and the host-cached catalog for the current
+    // repo/identity. It cannot delete the token stored in plugin settings
+    // or the host's web-login cookies; the message says so plainly.
+    // manifest.features stays without a 'logout' entry: account already
+    // covers it (same as the alicesw/emby plugins, which implement logout
+    // without declaring it as a feature).
+    async logout(input) {
+      booksMemo = null;
+      try {
+        const cacheKey = cacheKeyOf(config(input));
+        if (typeof host.cache?.delete === 'function') await host.cache.delete(cacheKey);
+        else if (typeof host.cache?.remove === 'function') await host.cache.remove(cacheKey);
+      } catch { /* unconfigured or cache unavailable: memo already cleared */ }
+      const hasToken = Boolean(
+        scalarText(settingsOf(input).githubToken).replace(/\s+/g, ''));
+      return {
+        ok: true,
+        loggedIn: false,
+        message: '已清除本地目录缓存。' + (hasToken
+          ? '设置里填的只读令牌不会自动删除，如需彻底退出请在插件设置里手动删掉令牌；'
+          : '如需彻底退出，') +
+          '网页登录的 Cookie 需在插件登录页或宿主里清除。',
+      };
     },
 
     async filters(input) {
@@ -265,8 +791,11 @@ export default function createPlugin(host) {
       const options = (field) => {
         const counts = new Map();
         for (const book of books) if (book[field]) counts.set(book[field], (counts.get(book[field]) || 0) + 1);
-        return Object.fromEntries([...counts].sort((a, b) => b[1] - a[1])
-          .map(([name, count]) => [name, `${name}（${count}）`]));
+        // The default '' is itself an option （全部）, so the host can
+        // always render and reselect the default state.
+        return Object.fromEntries([['', '全部'], ...[...counts]
+          .sort((a, b) => b[1] - a[1])
+          .map(([name, count]) => [name, `${name}（${count}）`])]);
       };
       return { items: {
         category: { title: '分类', default: '', min: 0, max: 1, options: options('category') },
@@ -274,27 +803,38 @@ export default function createPlugin(host) {
       } };
     },
 
-    async latest(input) { return listing(input, ''); },
+    async latest(input) { return listing(asInput(input), ''); },
 
     async search(input) {
-      if (typeof input.query !== 'string') throw host.error('BAD_INPUT', '搜索词必须是文字');
-      return listing(input, input.query);
+      const src = asInput(input);
+      if (typeof src.query !== 'string') throw host.error('BAD_INPUT', '搜索词必须是文字');
+      return listing(src, src.query);
     },
 
     async detail(input) {
-      const book = await findBook(input, input.itemId);
+      const src = asInput(input);
+      const book = await findBook(src, src.itemId);
+      const charsText = book.chars
+        ? (book.chars >= 10000 ? `${Math.round(book.chars / 10000)} 万字` : `${book.chars} 字`)
+        : '';
       const meta = [
-        book.category, book.status,
-        book.chars ? `${Math.round(book.chars / 10000)} 万字` : '',
+        book.category, book.status, charsText,
         book.chapters ? `章节：${book.chapters}` : '',
         book.last ? `最新：${book.last}` : '',
       ].filter(Boolean).join(' · ');
-      return { ...toItem(input, book), description: [book.note, meta].filter(Boolean).join('\n\n') };
+      return {
+        ...toItem(src, book),
+        description: [book.note, meta].filter(Boolean).join('\n\n').slice(0, 8000),
+      };
     },
 
     async chapters(input) {
-      if (pageOf(input) > 1) return { items: [], nextPage: null };
-      const book = await findBook(input, input.itemId);
+      const src = asInput(input);
+      const page = pageOf(src);
+      // Validate the book even on page 2+: an unknown itemId is NOT_FOUND,
+      // not an empty page.
+      const book = await findBook(src, src.itemId);
+      if (page > 1) return { items: [], nextPage: null };
       return {
         items: book.editions.map((edition) => ({ id: edition.id, title: edition.title, editionId: edition.id })),
         nextPage: null,
@@ -302,32 +842,57 @@ export default function createPlugin(host) {
     },
 
     async read(input) {
-      const { repo, branch, token } = config(input);
-      const book = await findBook(input, input.itemId);
-      const edition = book.editions.find((row) => row.id === input.chapterId);
+      const src = asInput(input);
+      const { repo, branch, token } = config(src);
+      const book = await findBook(src, src.itemId);
+      const edition = book.editions.find((row) => row.id === src.chapterId);
       if (!edition) throw host.error('NOT_FOUND', '这个版本不存在，请重新打开目录');
+      const format = edition.format || extensionOf(edition.filename) || 'txt';
+      const filename = downloadFilename(book, edition);
       if (!token) {
+        // Web-login mode: hand the host the raw github.com URL. Whether its
+        // downloader attaches the login cookies is UNVERIFIED (see header).
+        // Only block when we positively know the session is gone, so the
+        // existing on-device path is not broken; the error then points at
+        // the token fallback explicitly.
+        let login = null;
+        try { login = await webLoginState(); } catch { /* probe is advisory */ }
+        if (login?.state === 'out') {
+          throw host.error('AUTH_REQUIRED',
+            '网页登录已失效，且网页模式正文下载可能不带 Cookie：请重新网页登录，或在设置里填写只读令牌（令牌模式不依赖 Cookie）');
+        }
         return {
           kind: 'ebook',
-          format: 'txt',
-          resource: { url: `https://github.com/${repo}/raw/${branch}/${encodePath(edition.path)}` },
-          filename: edition.filename,
+          format,
+          resource: { url: `https://github.com/${repo}/raw/${encodeURIComponent(branch)}/${encodePath(edition.path)}` },
+          filename,
         };
       }
-      const body = await github(input,
+      const body = await github(src,
         `/repos/${repo}/contents/${encodePath(edition.path)}?ref=${encodeURIComponent(branch)}`,
         'application/vnd.github+json');
       let data;
       try { data = JSON.parse(body); }
       catch { throw host.error('PARSE_ERROR', 'GitHub 没有返回文件信息'); }
-      if (!String(data.download_url || '').startsWith('https://raw.githubusercontent.com/')) {
+      // download_url is a temporary signed URL: validate its origin against
+      // the whitelist (raw + LFS media host) and never log or echo it.
+      let downloadUrl = '';
+      try {
+        const parsed = new URL(String(data.download_url || ''));
+        if (parsed.protocol === 'https:' &&
+            (parsed.hostname === 'raw.githubusercontent.com' ||
+             parsed.hostname === 'media.githubusercontent.com')) {
+          downloadUrl = parsed.href;
+        }
+      } catch { /* handled below */ }
+      if (!downloadUrl) {
         throw host.error('PARSE_ERROR', 'GitHub 没有返回可用的下载地址');
       }
       return {
         kind: 'ebook',
-        format: 'txt',
-        resource: { url: data.download_url },
-        filename: edition.filename,
+        format,
+        resource: { url: downloadUrl },
+        filename,
       };
     },
   };

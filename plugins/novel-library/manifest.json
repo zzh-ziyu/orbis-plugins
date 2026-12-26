@@ -21,10 +21,11 @@
       "origins": [
         "https://api.github.com",
         "https://raw.githubusercontent.com",
+        "https://media.githubusercontent.com",
         "https://github.com",
         "https://gh-proxy.org"
       ]
     }
   },
-  "version": "0.3.3"
+  "version": "0.3.4"
 }

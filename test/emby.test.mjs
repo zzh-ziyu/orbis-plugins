@@ -18,16 +18,29 @@ const movie = {
 };
 const series = {
   Id: '202', Name: '测试剧集', Type: 'Series', ProductionYear: 2025,
-  RecursiveItemCount: 2, ImageTags: {Primary: 'tag202'},
+  RecursiveItemCount: 14, ChildCount: 2, ImageTags: {Primary: 'tag202'},
   DateCreated: '2026-12-24T10:00:00Z',
 };
 
-function mockHost() {
+// All fixtures are mocks; no real server, account, or key is ever used.
+function mockHost({
+  unrestricted = true,
+  acceptedTokens = ['token-1'],
+  authStatus = 200,
+  networkDown = false,
+  items = null,
+  playback = null,
+  emptyDetail = false,
+  listHandler = null,
+  networkError = 'socket hang up',
+} = {}) {
   const store = new Map();
   const calls = [];
+  const favorites = new Set();
   return {
     calls,
-    runtime: {platform: 'test', apiVersion: '0.1', unrestricted: true, userAgent: 'test'},
+    favorites,
+    runtime: {platform: 'test', apiVersion: '0.1', unrestricted, userAgent: 'test'},
     error: (code, message) => Object.assign(new Error(message), {code}),
     storage: {
       get: async (key) => store.get(key) ?? null,
@@ -36,46 +49,81 @@ function mockHost() {
     },
     request: async ({url, method = 'GET', headers = {}, body}) => {
       calls.push({url, method, headers, body});
+      if (networkDown) throw new Error(networkError);
       const json = (data, status = 200) => ({
         status, headers: {}, body: JSON.stringify(data),
       });
+      const path = url.split('?')[0];
       if (url.includes('/Users/AuthenticateByName')) {
+        if (authStatus !== 200) return json({}, authStatus);
         const payload = JSON.parse(body);
         assert.equal(payload.Username, 'zhang');
         assert.equal(payload.Pw, 'secret');
         return json({AccessToken: 'token-1', User: {Id: 'user-1', Name: 'Zhang'}});
       }
-      assert.equal(headers['X-Emby-Token'], 'token-1');
+      assert.ok(acceptedTokens.includes(headers['X-Emby-Token']),
+        `unexpected token for ${url}`);
+      if (/\/emby\/Users$/.test(path)) {
+        return json([
+          {Id: 'disabled-1', Name: '停用', Policy: {IsDisabled: true}},
+          {Id: 'user-1', Name: 'Zhang'},
+        ]);
+      }
+      if (/\/emby\/Users\/user-1$/.test(path)) {
+        return json({Id: 'user-1', Name: 'Zhang'});
+      }
       if (url.includes('/Views')) {
         return json({Items: [
           {Id: 'lib-movies', Name: '电影', CollectionType: 'movies'},
           {Id: 'lib-tv', Name: '剧集', CollectionType: 'tvshows'},
           {Id: 'lib-music', Name: '音乐', CollectionType: 'music'},
+          {Id: 'lib-home', Name: '家庭视频', CollectionType: 'homevideos'},
         ]});
       }
       if (url.includes('/Shows/202/Episodes')) {
-        return json({Items: [
+        return json({TotalRecordCount: 2, Items: [
           {Id: 'ep1', Name: '第一集', ParentIndexNumber: 1, IndexNumber: 1,
             RunTimeTicks: 27000000000, ImageTags: {Primary: 'tagep1'}},
           {Id: 'ep2', Name: '第二集', ParentIndexNumber: 1, IndexNumber: 2},
         ]});
       }
       if (url.includes('/PlaybackInfo')) {
-        return json({MediaSources: [{
+        return json(playback || {MediaSources: [{
           Id: 'ms1', Container: 'mkv', SupportsDirectPlay: true,
           SupportsDirectStream: true,
           TranscodingUrl: '/videos/101/master.m3u8?MediaSourceId=ms1',
           MediaStreams: [
             {Type: 'Video', Index: 0},
-            {Type: 'Subtitle', Index: 2, Language: 'chi', DisplayTitle: '中文'},
+            {Type: 'Subtitle', Index: 2, Language: 'chi', DisplayTitle: '中文',
+              IsExternal: true, DeliveryMethod: 'External', Codec: 'srt'},
+            {Type: 'Subtitle', Index: 3, Language: 'eng', DisplayTitle: '内嵌英文',
+              IsExternal: false, DeliveryMethod: 'Embed', Codec: 'srt'},
+          ],
+        }, {
+          Id: 'ms2', Container: 'mkv', SupportsDirectPlay: true,
+          MediaStreams: [
+            {Type: 'Subtitle', Index: 2, Language: 'chi', DisplayTitle: '中文',
+              IsExternal: true, DeliveryMethod: 'External', Codec: 'srt'},
           ],
         }]});
       }
-      if (url.includes('/FavoriteItems/')) return json({});
-      if (/\/Items\/101$/.test(url.split('?')[0])) return json(movie);
-      if (/\/Items\/202$/.test(url.split('?')[0])) return json(series);
+      const favoriteMatch = path.match(/\/FavoriteItems\/([^/]+)$/);
+      if (favoriteMatch) {
+        if (method === 'POST') favorites.add(favoriteMatch[1]);
+        if (method === 'DELETE') favorites.delete(favoriteMatch[1]);
+        return json({});
+      }
+      if (emptyDetail && /\/Items\/101$/.test(path)) {
+        return {status: 200, headers: {}, body: ''};
+      }
+      if (/\/Items\/101$/.test(path)) {
+        return json({...movie, UserData: {IsFavorite: favorites.has('101')}});
+      }
+      if (/\/Items\/202$/.test(path)) return json(series);
       if (url.includes('/Items?')) {
-        return json({Items: [movie, series], TotalRecordCount: 2});
+        if (listHandler) return json(listHandler(new URL(url)));
+        const list = items || [movie, series];
+        return json({Items: list, TotalRecordCount: list.length});
       }
       throw new Error('unexpected url ' + url);
     },
@@ -84,6 +132,12 @@ function mockHost() {
 
 test('emby plugin manifest and methods validate', () => {
   validateManifest(manifest, {unrestricted: true});
+  assert.equal(manifest.version, '0.1.5');
+  assert.deepEqual(manifest.permissions.network.origins, ['https://c2.zdz.plus']);
+  assert.match(manifest.description, /信任模式/);
+  assert.match(manifest.description, /仅登录时回退/);
+  assert.match(manifest.description, /不会自动连接默认服务器/);
+  assert.match(manifest.description, /API 密钥/);
   const plugin = createPlugin(mockHost());
   validateMethods(plugin, manifest);
 });
@@ -97,14 +151,31 @@ test('emby login, browse, detail, chapters, resolve, favorites', async () => {
     settings, values: {username: 'zhang', password: 'secret'},
   });
   assert.equal(login.loggedIn, true);
+  assert.equal(login.server, 'http://192.168.1.10:8096');
+  assert.match(login.message, /192\.168\.1\.10:8096/);
   assert.ok(host.calls[0].url.startsWith(
     'http://192.168.1.10:8096/emby/Users/AuthenticateByName'));
+  // Per-install random DeviceId, Version matches the manifest.
+  assert.match(host.calls[0].headers['X-Emby-Authorization'],
+    /DeviceId="orbis-[^"]+", Version="0\.1\.5"/);
+  assert.doesNotMatch(host.calls[0].headers['X-Emby-Authorization'],
+    /orbis-emby-plugin/);
+
+  const profile = await plugin.profile({settings});
+  assert.equal(profile.loggedIn, true);
+  assert.equal(profile.nickname, 'Zhang');
+  assert.equal(profile.username, 'Zhang');
+  assert.equal(profile.server, 'http://192.168.1.10:8096');
+  assert.match(profile.message, /已登录 http:\/\/192\.168\.1\.10:8096（用户 Zhang）/);
 
   const latest = await plugin.latest({page: 1, settings});
   validateResult('latest', latest, manifest, {page: 1}, {unrestricted: true});
   assert.equal(latest.items.length, 2);
   assert.match(latest.items[0].cover.url, /\/Items\/101\/Images\/Primary/);
+  assert.equal(latest.items[1].chapterCount, 12); // 14 recursive - 2 seasons
   assert.equal(latest.nextPage, null);
+  const listCall = host.calls.find((call) => call.url.includes('/Items?'));
+  assert.doesNotMatch(decodeURIComponent(listCall.url), /Overview/);
 
   const filters = await plugin.filters({settings});
   assert.deepEqual(Object.keys(filters.library.options), ['lib-movies', 'lib-tv']);
@@ -118,20 +189,504 @@ test('emby login, browse, detail, chapters, resolve, favorites', async () => {
     {itemId: '202', page: 1}, {unrestricted: true});
   assert.equal(chapters.items[0].title, 'S01E01 第一集');
   assert.equal(chapters.items[0].group, '第1季');
+  const episodeCall = host.calls.find((call) => call.url.includes('/Episodes'));
+  assert.match(episodeCall.url, /StartIndex=0/);
+  assert.match(episodeCall.url, /Limit=200/);
+  assert.doesNotMatch(decodeURIComponent(episodeCall.url), /Overview/);
 
+  const before = Date.now();
   const resolved = await plugin.resolve(
     {itemId: '202', chapterId: 'ep1', settings});
   validateResult('resolve', resolved, manifest,
     {itemId: '202', chapterId: 'ep1'}, {unrestricted: true});
-  assert.equal(resolved.sources.length, 2);
   assert.match(resolved.sources[0].url, /\/Videos\/ep1\/stream\.mkv\?.*Static=true/);
   assert.equal(resolved.sources[0].mimeType, 'video/x-matroska');
-  assert.match(resolved.sources[1].url, /master\.m3u8.*api_key=token-1/);
+  const hls = resolved.sources.find((source) => source.id.startsWith('hls-'));
+  assert.match(hls.url, /master\.m3u8.*api_key=token-1/);
+  for (const source of resolved.sources) {
+    assert.ok(Number.isSafeInteger(source.expiresAt));
+    assert.ok(source.expiresAt > before);
+    assert.ok(source.expiresAt <= before + 6 * 60 * 60 * 1000 + 5000);
+  }
+  // Embedded subtitle skipped, duplicate external subtitle deduped.
   assert.equal(resolved.subtitles.length, 1);
   assert.match(resolved.subtitles[0].url, /Subtitles\/2\/Stream\.vtt/);
+  const playbackCall = host.calls.find((call) => call.url.includes('/PlaybackInfo'));
+  const playbackBody = JSON.parse(playbackCall.body);
+  assert.equal(playbackBody.MaxStreamingBitrate, 40000000);
+  assert.doesNotMatch(
+    playbackBody.DeviceProfile.DirectPlayProfiles[0].Container, /avi|wmv|flv/);
+  assert.doesNotMatch(
+    playbackBody.DeviceProfile.DirectPlayProfiles[0].AudioCodec, /dts|flac/);
 
-  await plugin.addToLibrary({itemId: '101', settings});
-  await plugin.removeFromLibrary({itemId: '101', settings});
+  const added = await plugin.addToLibrary({itemId: '101', settings});
+  assert.equal(added.ok, true);
+  assert.ok(host.favorites.has('101'));
+  const removed = await plugin.removeFromLibrary({itemId: '101', settings});
+  assert.equal(removed.ok, true);
+  assert.ok(!host.favorites.has('101'));
   const favoriteCalls = host.calls.filter((call) => call.url.includes('/FavoriteItems/'));
   assert.deepEqual(favoriteCalls.map((call) => call.method), ['POST', 'DELETE']);
+
+  const library = await plugin.library({page: 1, settings});
+  assert.ok(library.items.length >= 0);
+  const libraryCall = host.calls.filter((call) => call.url.includes('/Items?')).at(-1);
+  assert.match(decodeURIComponent(libraryCall.url),
+    /IncludeItemTypes=Movie,Series,Episode/);
+});
+
+test('loginUi and settings show the effective server address', async () => {
+  const plugin = createPlugin(mockHost());
+
+  // Filled in settings: that address is the one shown.
+  const filled = plugin.loginUi({settings: {server: 'https://emby.example.org:8920'}});
+  assert.match(filled.tips, /将连接 https:\/\/emby\.example\.org:8920/);
+  assert.match(filled.tips, /设置中填写的地址/);
+  assert.match(filled.tips, /信任模式/);
+  assert.doesNotMatch(filled.tips, /将连接 https:\/\/c2\.zdz\.plus/);
+
+  // Empty: the default is shown as the effective address.
+  const empty = plugin.loginUi({settings: {server: ''}});
+  assert.match(empty.tips, /将连接 https:\/\/c2\.zdz\.plus/);
+  assert.match(empty.tips, /未填写地址，使用默认服务器/);
+
+  // Host passed no settings: the rule is stated instead of a fixed address.
+  const noSettings = plugin.loginUi();
+  assert.match(noSettings.tips, /将连接插件设置中的服务器地址，未填时为默认 https:\/\/c2\.zdz\.plus/);
+
+  // http LAN address: plaintext warning.
+  const lan = plugin.loginUi({settings: {server: 'http://192.168.1.10:8096'}});
+  assert.match(lan.tips, /明文传输/);
+
+  const unfilled = plugin.settings({settings: {server: ''}});
+  const unfilledByKey = Object.fromEntries(
+    unfilled.fields.map((field) => [field.key, field]));
+  assert.match(unfilledByKey.server.description, /未填写地址：登录时将连接默认 https:\/\/c2\.zdz\.plus/);
+  assert.match(unfilledByKey.server.description, /其它操作不会自动连接默认服务器/);
+  assert.equal('defaultValue' in unfilledByKey.server, false);
+
+  const settings = plugin.settings({settings: {server: 'https://emby.example.org'}});
+  const byKey = Object.fromEntries(settings.fields.map((field) => [field.key, field]));
+  assert.match(byKey.server.description, /当前生效地址：https:\/\/emby\.example\.org/);
+  assert.match(byKey.server.description, /信任模式/);
+  assert.match(byKey.server.description, /明文传输/);
+  assert.match(byKey.apiKey.description, /api_key 参数/);
+  assert.match(byKey.apiKey.description, /建议改用账号登录/);
+  assert.match(byKey.userId.description, /留空自动取服务器第一个可用用户/);
+});
+
+test('non-declared servers require trust mode with an actionable error', async () => {
+  const host = mockHost({unrestricted: false});
+  const plugin = createPlugin(host);
+  for (const server of [
+    'https://emby.example.org',
+    'http://192.168.1.10:8096',
+    'https://[::1]:8920',
+    'http://2130706433:8096',
+    'http://100.64.1.5:8096',
+    'http://nas.local:8096',
+  ]) {
+    await assert.rejects(
+      plugin.login({settings: {server}, values: {username: 'zhang', password: 'secret'}}),
+      (error) => error.code === 'ACCESS_DENIED' && /信任模式/.test(error.message),
+      server);
+  }
+  assert.equal(host.calls.length, 0); // credentials never sent
+});
+
+test('malformed server addresses are rejected', async () => {
+  const plugin = createPlugin(mockHost());
+  for (const server of [
+    'https://user:pass@emby.example.org',
+    'https://emby.example.org/?token=1',
+    'https://emby.example.org/#frag',
+    'ftp://emby.example.org',
+  ]) {
+    await assert.rejects(
+      plugin.login({settings: {server}, values: {username: 'zhang', password: 'secret'}}),
+      (error) => error.code === 'BAD_INPUT', server);
+  }
+});
+
+test('changing the server invalidates the account session', async () => {
+  const host = mockHost();
+  const plugin = createPlugin(host);
+  const settingsA = {server: 'https://a.example.org'};
+  const settingsB = {server: 'https://b.example.org'};
+  await plugin.login({settings: settingsA, values: {username: 'zhang', password: 'secret'}});
+  const callsAfterLogin = host.calls.length;
+
+  await assert.rejects(
+    plugin.latest({page: 1, settings: settingsB}),
+    (error) => error.code === 'AUTH_REQUIRED'
+      && /旧登录会话已失效/.test(error.message)
+      && /a\.example\.org/.test(error.message)
+      && /b\.example\.org/.test(error.message));
+  // The old token was never sent to the new server.
+  assert.equal(host.calls.length, callsAfterLogin);
+  assert.ok(host.calls.every((call) => !call.url.includes('b.example.org')));
+
+  const profileB = await plugin.profile({settings: settingsB});
+  assert.equal(profileB.loggedIn, false);
+  // Session was cleared, not parked: switching back still needs a login.
+  const profileA = await plugin.profile({settings: settingsA});
+  assert.equal(profileA.loggedIn, false);
+});
+
+test('api key is bound to its server and the first user is cached', async () => {
+  const host = mockHost({acceptedTokens: ['mock-api-key']});
+  const plugin = createPlugin(host);
+  const settingsA = {server: 'https://a.example.org', apiKey: 'mock-api-key'};
+  const settingsB = {server: 'https://b.example.org', apiKey: 'mock-api-key'};
+
+  await plugin.latest({page: 1, settings: settingsA});
+  await plugin.latest({page: 1, settings: settingsA});
+  const userListCalls = host.calls.filter(
+    (call) => /\/emby\/Users$/.test(call.url.split('?')[0]));
+  assert.equal(userListCalls.length, 1); // cached, bound to server A
+
+  const callsBefore = host.calls.length;
+  await assert.rejects(
+    plugin.latest({page: 1, settings: settingsB}),
+    (error) => error.code === 'AUTH_REQUIRED'
+      && /API 密钥绑定的是 https:\/\/a\.example\.org/.test(error.message)
+      && /退出登录清除绑定/.test(error.message));
+  assert.equal(host.calls.length, callsBefore); // key never sent to B
+
+  const logout = await plugin.logout({settings: settingsB});
+  assert.equal(logout.loggedIn, false);
+  assert.match(logout.message, /仍填有 API 密钥/);
+  // After explicitly clearing the binding, B can be confirmed and used.
+  const latestB = await plugin.latest({page: 1, settings: settingsB});
+  assert.equal(latestB.items.length, 2);
+});
+
+test('login 401, network failure, and profile/filters distinguish states', async () => {
+  const badPassword = createPlugin(mockHost({authStatus: 401}));
+  await assert.rejects(
+    badPassword.login({
+      settings: {server: 'https://a.example.org'},
+      values: {username: 'zhang', password: 'wrong'},
+    }),
+    (error) => error.code === 'AUTH_REQUIRED'
+      && /用户名或密码不对/.test(error.message)
+      && /a\.example\.org/.test(error.message));
+
+  const downHost = mockHost({networkDown: true});
+  const down = createPlugin(downHost);
+  const settings = {server: 'https://a.example.org', apiKey: 'mock-api-key'};
+  downHost.calls.length = 0;
+  await assert.rejects(
+    down.profile({settings: {...settings, userId: 'user-1'}}),
+    (error) => error.code === 'NETWORK_ERROR'
+      && /无法连接 Emby 服务器 https:\/\/a\.example\.org/.test(error.message));
+  await assert.rejects(
+    down.filters({settings: {...settings, userId: 'user-1'}}),
+    (error) => error.code === 'NETWORK_ERROR');
+
+  // Not logged in: profile says so, filters degrade to the type filter.
+  const fresh = createPlugin(mockHost());
+  const freshProfile = await fresh.profile(
+    {settings: {server: 'https://a.example.org'}});
+  assert.equal(freshProfile.loggedIn, false);
+  assert.equal(freshProfile.server, 'https://a.example.org');
+  assert.match(freshProfile.message, /未登录 https:\/\/a\.example\.org/);
+  const filters = await fresh.filters({settings: {server: 'https://a.example.org'}});
+  assert.deepEqual(Object.keys(filters), ['type']);
+});
+
+test('item mapping filters bad rows and falls back for covers', async () => {
+  const items = [
+    {Name: '没有 ID', Type: 'Movie'},
+    {...movie, Id: '301', CommunityRating: 'not-a-number',
+      ImageTags: {Thumb: 'thumb301'}},
+    {...movie, Id: '302', CommunityRating: 0,
+      ImageTags: {}, BackdropImageTags: ['backdrop302']},
+  ];
+  const host = mockHost({items});
+  const plugin = createPlugin(host);
+  const settings = {server: 'https://a.example.org'};
+  await plugin.login({settings, values: {username: 'zhang', password: 'secret'}});
+  const latest = await plugin.latest({page: 1, settings});
+  assert.deepEqual(latest.items.map((item) => item.id), ['301', '302']);
+  assert.doesNotMatch(latest.items[0].subtitle || '', /NaN/);
+  assert.match(latest.items[0].cover.url, /\/Images\/Thumb/);
+  assert.match(latest.items[1].cover.url, /\/Images\/Backdrop/);
+
+  await assert.rejects(
+    plugin.latest({page: 1, settings, filter: {type: 'Music'}}),
+    (error) => error.code === 'BAD_INPUT');
+  const typed = await plugin.latest({page: 1, settings, filter: {type: 'movie'}});
+  assert.ok(typed.items.length > 0);
+});
+
+test('empty detail body and cross-origin transcoding URL handling', async () => {
+  const emptyHost = mockHost({emptyDetail: true});
+  const emptyPlugin = createPlugin(emptyHost);
+  const settings = {server: 'https://a.example.org'};
+  await emptyPlugin.login({settings, values: {username: 'zhang', password: 'secret'}});
+  await assert.rejects(
+    emptyPlugin.detail({itemId: '101', settings}),
+    (error) => error.code === 'NOT_FOUND' && /空内容/.test(error.message));
+
+  const playback = {MediaSources: [
+    {
+      Id: 'avi1', Container: 'avi', SupportsDirectPlay: false,
+      SupportsDirectStream: true,
+      TranscodingUrl: 'https://cdn.example.net/master.m3u8?api_key=leaked',
+      MediaStreams: [],
+    },
+  ]};
+  const host = mockHost({playback});
+  const plugin = createPlugin(host);
+  await plugin.login({settings, values: {username: 'zhang', password: 'secret'}});
+  const resolved = await plugin.resolve({itemId: '101', chapterId: '101', settings});
+  validateResult('resolve', resolved, manifest,
+    {itemId: '101', chapterId: '101'}, {unrestricted: true});
+  // HLS ranks before the avi direct-stream; Static is not used for
+  // DirectStream-only sources.
+  assert.equal(resolved.sources[0].id, 'hls-avi1');
+  assert.doesNotMatch(resolved.sources[0].url, /api_key/);
+  const direct = resolved.sources.find((source) => source.id === 'direct-avi1');
+  assert.doesNotMatch(direct.url, /Static=true/);
+  assert.match(direct.url, /stream\.avi/);
+});
+
+test('device id persists across plugin instances', async () => {
+  const host = mockHost();
+  const settings = {server: 'https://a.example.org'};
+  const first = createPlugin(host);
+  await first.login({settings, values: {username: 'zhang', password: 'secret'}});
+  const second = createPlugin(host);
+  await second.latest({page: 1, settings});
+  const deviceIds = host.calls.map((call) => call.headers['X-Emby-Authorization']
+    .match(/DeviceId="([^"]+)"/)[1]);
+  assert.ok(deviceIds.length >= 2);
+  assert.ok(deviceIds.every((id) => id === deviceIds[0]));
+});
+
+const manyItems = (count) => Array.from({length: count}, (_, i) => ({
+  Id: String(i + 1), Name: `条目${i + 1}`, Type: 'Movie',
+  ImageTags: {Primary: `tag${i + 1}`},
+}));
+const idsOf = (result) => result.items.map((item) => Number(item.id));
+const range = (from, to) => Array.from(
+  {length: to - from + 1}, (_, i) => from + i);
+
+test('non-login calls without settings.server never connect to the default', async () => {
+  const host = mockHost();
+  const plugin = createPlugin(host);
+  const unconfigured = (error) => error.code === 'BAD_INPUT'
+    && /未配置 Emby 服务器地址/.test(error.message)
+    && /仅在登录时回退/.test(error.message);
+
+  await assert.rejects(plugin.latest({page: 1}), unconfigured);
+  await assert.rejects(plugin.search({page: 1, query: 'x'}), unconfigured);
+  await assert.rejects(plugin.detail({itemId: '101'}), unconfigured);
+  await assert.rejects(plugin.filters({}), unconfigured);
+  // An API key with no configured server is not sent to / bound to default.
+  await assert.rejects(
+    plugin.latest({page: 1, settings: {server: '', apiKey: 'mock-api-key'}}),
+    unconfigured);
+  assert.equal(host.calls.length, 0);
+
+  // Profile reports unconfigured instead of throwing or connecting.
+  const profile = await plugin.profile({});
+  assert.equal(profile.loggedIn, false);
+  assert.match(profile.message, /未配置 Emby 服务器地址/);
+  assert.equal('server' in profile, false);
+  assert.equal(host.calls.length, 0);
+
+  // Login is the one default fallback, and says so in the result.
+  const login = await plugin.login({
+    settings: {server: ''}, values: {username: 'zhang', password: 'secret'},
+  });
+  assert.equal(login.server, 'https://c2.zdz.plus');
+  assert.match(login.message, /请在插件设置把服务器地址填为 https:\/\/c2\.zdz\.plus/);
+  assert.ok(host.calls[0].url.startsWith(
+    'https://c2.zdz.plus/emby/Users/AuthenticateByName'));
+
+  // Even with that session stored, an empty address does not reconnect
+  // to the default; explicitly filling it in works.
+  const callsAfterLogin = host.calls.length;
+  await assert.rejects(
+    plugin.latest({page: 1, settings: {server: ''}}), unconfigured);
+  assert.equal(host.calls.length, callsAfterLogin);
+  const latest = await plugin.latest(
+    {page: 1, settings: {server: 'https://c2.zdz.plus'}});
+  assert.equal(latest.items.length, 2);
+});
+
+test('local pagination caches a full set returned on page 1', async () => {
+  const all = manyItems(60);
+  const host = mockHost({
+    // Server ignores StartIndex/Limit and returns everything.
+    listHandler: () => ({Items: all, TotalRecordCount: all.length}),
+  });
+  const plugin = createPlugin(host);
+  const settings = {server: 'https://a.example.org'};
+  await plugin.login({settings, values: {username: 'zhang', password: 'secret'}});
+
+  const page1 = await plugin.latest({page: 1, settings});
+  validateResult('latest', page1, manifest, {page: 1}, {unrestricted: true});
+  assert.deepEqual(idsOf(page1), range(1, 24));
+  assert.equal(page1.nextPage, 2);
+  assert.equal(page1.total, 60);
+  assert.equal('warning' in page1, false);
+
+  const page2 = await plugin.latest({page: 2, settings});
+  assert.deepEqual(idsOf(page2), range(25, 48));
+  const page3 = await plugin.latest({page: 3, settings});
+  assert.deepEqual(idsOf(page3), range(49, 60));
+  assert.equal(page3.nextPage, null);
+  // Pages 2-3 came from the cache: only one list request in total.
+  assert.equal(
+    host.calls.filter((call) => call.url.includes('/Items?')).length, 1);
+});
+
+test('partially effective paging (Limit capped) skips and repeats nothing', async () => {
+  const all = manyItems(60);
+  const host = mockHost({
+    // StartIndex honored, Limit capped at 10.
+    listHandler: (url) => {
+      const start = Number(url.searchParams.get('StartIndex'));
+      const limit = Math.min(Number(url.searchParams.get('Limit')), 10);
+      return {
+        Items: all.slice(start, start + limit),
+        TotalRecordCount: all.length,
+      };
+    },
+  });
+  const plugin = createPlugin(host);
+  const settings = {server: 'https://a.example.org'};
+  await plugin.login({settings, values: {username: 'zhang', password: 'secret'}});
+
+  const page1 = await plugin.latest({page: 1, settings});
+  assert.deepEqual(idsOf(page1), range(1, 24));
+  assert.equal(page1.nextPage, 2);
+  assert.equal(page1.total, 60);
+  const page2 = await plugin.latest({page: 2, settings});
+  assert.deepEqual(idsOf(page2), range(25, 48));
+  const page3 = await plugin.latest({page: 3, settings});
+  assert.deepEqual(idsOf(page3), range(49, 60));
+  assert.equal(page3.nextPage, null);
+  const seen = [...idsOf(page1), ...idsOf(page2), ...idsOf(page3)];
+  assert.deepEqual(seen, range(1, 60)); // no skip, no repeat
+});
+
+test('truncated full set warns visibly and tries to extend the cache', async () => {
+  const all = manyItems(60);
+  const settings = {server: 'https://a.example.org'};
+
+  // Server always returns the first 30 of 60, ignoring paging entirely.
+  const stuckHost = mockHost({
+    listHandler: () => ({Items: all.slice(0, 30), TotalRecordCount: 60}),
+  });
+  const stuck = createPlugin(stuckHost);
+  await stuck.login({settings, values: {username: 'zhang', password: 'secret'}});
+  const stuckPage1 = await stuck.latest({page: 1, settings});
+  assert.deepEqual(idsOf(stuckPage1), range(1, 24));
+  assert.equal(stuckPage1.total, 60);
+  assert.match(stuckPage1.warning, /共 60 条，一次只返回 30 条/);
+  const stuckPage2 = await stuck.latest({page: 2, settings});
+  assert.deepEqual(idsOf(stuckPage2), range(25, 30));
+  assert.equal(stuckPage2.nextPage, null);
+  assert.match(stuckPage2.warning, /共 60 条，但只取到 30 条/);
+  assert.match(stuckPage2.message, /未能取全/);
+
+  // Same truncation on page 1, but continuation requests do return the
+  // rest: later pages are completed instead of warning about a gap.
+  const host = mockHost({
+    listHandler: (url) => {
+      const start = Number(url.searchParams.get('StartIndex'));
+      return start === 0
+        ? {Items: all.slice(0, 30), TotalRecordCount: 60}
+        : {Items: all.slice(start), TotalRecordCount: 60};
+    },
+  });
+  const plugin = createPlugin(host);
+  await plugin.login({settings, values: {username: 'zhang', password: 'secret'}});
+  const page1 = await plugin.latest({page: 1, settings});
+  assert.deepEqual(idsOf(page1), range(1, 24));
+  assert.match(page1.warning, /一次只返回 30 条/);
+  const page2 = await plugin.latest({page: 2, settings});
+  assert.deepEqual(idsOf(page2), range(25, 48));
+  assert.equal('warning' in page2, false);
+  const page3 = await plugin.latest({page: 3, settings});
+  assert.deepEqual(idsOf(page3), range(49, 60));
+  assert.equal(page3.nextPage, null);
+});
+
+test('network errors distinguish unreachable, blocked, and certificate', async () => {
+  const settings = {
+    server: 'https://a.example.org', apiKey: 'mock-api-key', userId: 'user-1',
+  };
+  const cases = [
+    ['connect ECONNREFUSED 1.2.3.4:443', /连不上/],
+    ['getaddrinfo ENOTFOUND a.example.org', /连不上/],
+    ['ERR_BLOCKED_BY_CLIENT', /连接被拦/],
+    ['Mixed Content: blocked', /连接被拦/],
+    ['unable to verify the first certificate', /证书问题/],
+    ['ERR_CERT_AUTHORITY_INVALID', /证书问题/],
+  ];
+  for (const [networkError, pattern] of cases) {
+    const plugin = createPlugin(mockHost({networkDown: true, networkError}));
+    await assert.rejects(
+      plugin.profile({settings}),
+      (error) => error.code === 'NETWORK_ERROR' && pattern.test(error.message)
+        && /a\.example\.org/.test(error.message),
+      networkError);
+  }
+});
+
+test('sdk shape: truncation, tag dedupe/cap, authors array, no undefined', async () => {
+  const items = [{
+    Id: 777, Name: '长'.repeat(300), Type: 'Movie',
+    Overview: '介'.repeat(900),
+    Genres: ['剧情', '剧情', 'DRAMA', 'drama',
+      ...Array.from({length: 20}, (_, i) => `类型${i}`)],
+    ImageTags: {},
+  }];
+  const host = mockHost({items});
+  const plugin = createPlugin(host);
+  const settings = {server: 'https://a.example.org'};
+  await plugin.login({settings, values: {username: 'zhang', password: 'secret'}});
+  const latest = await plugin.latest({page: 1, settings});
+  validateResult('latest', latest, manifest, {page: 1}, {unrestricted: true});
+  const [item] = latest.items;
+  assert.equal(item.id, '777'); // id is a string
+  assert.ok(item.title.length <= 200);
+  assert.ok(item.description.length <= 500);
+  assert.deepEqual(item.authors, []);
+  assert.equal(item.tags.length, 12);
+  assert.equal(new Set(item.tags.map((tag) => tag.toLowerCase())).size, 12);
+  assert.equal('cover' in item, false); // omitted, not explicit undefined
+  assert.ok(Object.values(item).every((value) => value !== undefined));
+  assert.ok(Object.values(latest).every((value) => value !== undefined));
+});
+
+test('logout is effective and profile carries the account identity', async () => {
+  const host = mockHost();
+  const plugin = createPlugin(host);
+  const settings = {server: 'https://a.example.org'};
+  await plugin.login({settings, values: {username: 'zhang', password: 'secret'}});
+  const before = await plugin.profile({settings});
+  assert.equal(before.loggedIn, true);
+  assert.equal(before.username, 'Zhang');
+  assert.equal(before.server, 'https://a.example.org');
+
+  const logout = await plugin.logout({settings});
+  assert.equal(logout.ok, true);
+  assert.equal(logout.loggedIn, false);
+  assert.equal(logout.server, 'https://a.example.org');
+
+  const callsAfterLogout = host.calls.length;
+  const after = await plugin.profile({settings});
+  assert.equal(after.loggedIn, false);
+  assert.equal(after.server, 'https://a.example.org');
+  assert.match(after.message, /未登录/);
+  await assert.rejects(
+    plugin.latest({page: 1, settings}),
+    (error) => error.code === 'AUTH_REQUIRED');
+  assert.equal(host.calls.length, callsAfterLogout); // token never reused
 });
