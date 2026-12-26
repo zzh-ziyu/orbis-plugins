@@ -31,6 +31,8 @@ function mockHost({
   items = null,
   playback = null,
   emptyDetail = false,
+  idsResponse = null,
+  singleResponse = null,
   listHandler = null,
   networkError = 'socket hang up',
   storageAsObject = false,
@@ -125,10 +127,24 @@ function mockHost({
         if (emptyDetail && ids === '101') {
           return {status: 200, headers: {}, body: ''};
         }
+        if (idsResponse) return json(idsResponse(ids, url));
         const found = ids === '101'
           ? {...movie, UserData: {IsFavorite: favorites.has('101')}}
           : ids === '202' ? series : null;
         return json({Items: found ? [found] : [], TotalRecordCount: found ? 1 : 0});
+      }
+      const singleMatch = path.match(/\/emby\/Users\/user-1\/Items\/([^/]+)$/);
+      if (singleMatch) {
+        const id = decodeURIComponent(singleMatch[1]);
+        if (emptyDetail && id === '101') {
+          return {status: 200, headers: {}, body: ''};
+        }
+        if (singleResponse) return json(singleResponse(id, url));
+        if (id === '101') {
+          return json({...movie, UserData: {IsFavorite: favorites.has('101')}});
+        }
+        if (id === '202') return json(series);
+        return json({}, 404);
       }
       if (url.includes('/Items?')) {
         if (listHandler) return json(listHandler(new URL(url)));
@@ -142,7 +158,7 @@ function mockHost({
 
 test('emby plugin manifest and methods validate', () => {
   validateManifest(manifest, {unrestricted: true});
-  assert.equal(manifest.version, '0.1.9');
+  assert.equal(manifest.version, '0.1.10');
   assert.deepEqual(manifest.permissions.network.origins, ['https://c2.zdz.plus']);
   assert.match(manifest.description, /信任模式/);
   assert.match(manifest.description, /仅登录时回退/);
@@ -170,7 +186,7 @@ test('emby login, browse, detail, chapters, resolve, favorites', async () => {
     'http://192.168.1.10:8096/emby/Users/AuthenticateByName'));
   // Per-install random DeviceId, Version matches the manifest.
   assert.match(host.calls[0].headers['X-Emby-Authorization'],
-    /DeviceId="orbis-[^"]+", Version="0\.1\.9"/);
+    /DeviceId="orbis-[^"]+", Version="0\.1\.10"/);
   assert.doesNotMatch(host.calls[0].headers['X-Emby-Authorization'],
     /orbis-emby-plugin/);
 
@@ -220,6 +236,9 @@ test('emby login, browse, detail, chapters, resolve, favorites', async () => {
   assert.match(detailFields, /Overview/);
   assert.doesNotMatch(detailFields, /People|MediaStreams|Chapters/);
   assert.equal(detailCall.maxBytes, 8 * 1024 * 1024);
+  // Ids hit with matching Id: no single-item fallback request.
+  assert.equal(host.calls.filter((call) =>
+    /\/Users\/user-1\/Items\/101(\?|$)/.test(call.url)).length, 0);
 
   const chapters = await plugin.chapters({itemId: '202', page: 1, settings});
   validateResult('chapters', chapters, manifest,
@@ -562,6 +581,70 @@ test('empty detail body and cross-origin transcoding URL handling', async () => 
   const direct = resolved.sources.find((source) => source.id === 'direct-avi1');
   assert.doesNotMatch(direct.url, /Static=true/);
   assert.match(direct.url, /stream\.avi/);
+});
+
+test('detail validates Id and falls back when server ignores Ids', async () => {
+  const settings = {server: 'https://a.example.org'};
+  const other = {Id: '999', Name: '库里第一条', Type: 'Movie'};
+
+  // Server ignores Ids/Limit without ParentId and returns another
+  // item: detail must fall back to the single-item endpoint and
+  // return the requested id, never the wrong item.
+  const host = mockHost({
+    idsResponse: () => ({Items: [other], TotalRecordCount: 500}),
+  });
+  const plugin = createPlugin(host);
+  await plugin.login({settings, values: {username: 'zhang', password: 'secret'}});
+  const detail = await plugin.detail({itemId: '101', settings});
+  validateResult('detail', detail, manifest, {itemId: '101'}, {unrestricted: true});
+  assert.equal(detail.id, '101');
+  assert.equal(detail.title, '测试电影');
+  const singleCall = host.calls.find((call) =>
+    /\/Users\/user-1\/Items\/101(\?|$)/.test(call.url));
+  assert.ok(singleCall, 'falls back to single-item endpoint');
+  assert.match(new URL(singleCall.url).searchParams.get('Fields'), /Overview/);
+  assert.equal(singleCall.maxBytes, 8 * 1024 * 1024);
+
+  // Ids ignored but the wanted row is present later in the returned
+  // list: pick it directly, no fallback request.
+  const listHost = mockHost({
+    idsResponse: () => ({Items: [other, movie], TotalRecordCount: 500}),
+  });
+  const listPlugin = createPlugin(listHost);
+  await listPlugin.login(
+    {settings, values: {username: 'zhang', password: 'secret'}});
+  const listDetail = await listPlugin.detail({itemId: '101', settings});
+  assert.equal(listDetail.id, '101');
+  assert.equal(listHost.calls.filter((call) =>
+    /\/Users\/user-1\/Items\/101(\?|$)/.test(call.url)).length, 0);
+
+  // Both endpoints return a different item: locatable error naming
+  // the ids seen, no faked detail.
+  const wrongHost = mockHost({
+    idsResponse: () => ({Items: [other], TotalRecordCount: 500}),
+    singleResponse: () => ({Id: '888', Name: '还是别的', Type: 'Series'}),
+  });
+  const wrongPlugin = createPlugin(wrongHost);
+  await wrongPlugin.login(
+    {settings, values: {username: 'zhang', password: 'secret'}});
+  await assert.rejects(
+    wrongPlugin.detail({itemId: '101', settings}),
+    (error) => error.code === 'PARSE_ERROR'
+      && /请求 ID 101/.test(error.message)
+      && /Ids 查询返回 999/.test(error.message)
+      && /单条目接口返回 888/.test(error.message));
+
+  // Chapters go through the same guard: a Series fetched via fallback
+  // still yields episodes, not a lone 正片 from a wrong Movie row.
+  const chapterHost = mockHost({
+    idsResponse: () => ({Items: [other], TotalRecordCount: 500}),
+  });
+  const chapterPlugin = createPlugin(chapterHost);
+  await chapterPlugin.login(
+    {settings, values: {username: 'zhang', password: 'secret'}});
+  const chapters = await chapterPlugin.chapters(
+    {itemId: '202', page: 1, settings});
+  assert.equal(chapters.items[0].title, 'S01E01 第一集');
 });
 
 test('device id persists across plugin instances', async () => {

@@ -40,14 +40,15 @@
 //   GET  /emby/Users/{userId}           (profile verification)
 //   GET  /emby/Users/{userId}/Views
 //   GET  /emby/Users/{userId}/Items?...  (browse / search / favorites)
-//   GET  /emby/Users/{userId}/Items?Ids=&Fields=  (single item, lean)
+//   GET  /emby/Users/{userId}/Items?Ids=&Fields=  (single item, lean;
+//        Id validated, falls back to /Users/{userId}/Items/{itemId})
 //   GET  /emby/Shows/{seriesId}/Episodes?UserId=&StartIndex=&Limit=
 //   POST /emby/Items/{itemId}/PlaybackInfo?UserId=
 //   GET  /emby/Videos/{itemId}/stream.{container}?Static=true&api_key=
 //   POST|DELETE /emby/Users/{userId}/FavoriteItems/{itemId}
 /** @param {import('../../../orbis-connector-starter/sdk/fanfan.d.ts').Host} host */
 export default function createPlugin(host) {
-  const VERSION = '0.1.9';
+  const VERSION = '0.1.10';
   const DEFAULT_SERVER = 'https://c2.zdz.plus';
   const PAGE_SIZE = 24;
   const CHAPTER_PAGE = 200;
@@ -1046,20 +1047,53 @@ export default function createPlugin(host) {
     return id;
   }
 
-  // Single-item fetch goes through the list endpoint with Ids + lean
-  // Fields: GET /Users/{id}/Items/{itemId} ignores Fields and returns
-  // the full DTO (People, MediaStreams, Chapters, ...), which exceeds
-  // the host response-size cap for cast-heavy series.
+  // Single-item fetch, strategy chain with strict Id validation at
+  // every step (the host rejects a detail whose id differs from the
+  // requested itemId, and using a wrong item would corrupt chapters /
+  // favorite read-back just as badly):
+  // 1. List endpoint with Ids + lean Fields. Preferred because
+  //    GET /Users/{id}/Items/{itemId} returns the entire item DTO
+  //    (People, MediaStreams, Chapters, ...; Fields is a list-endpoint
+  //    parameter per Emby's docs), which can exceed the host
+  //    response-size cap for cast-heavy series.
+  // 2. Some servers ignore Ids (and Limit) without ParentId and return
+  //    the first library item instead. If no returned row matches the
+  //    requested Id, fall back to the single-item endpoint, still
+  //    passing Fields (harmless where ignored) under the declared
+  //    8 MiB maxBytes, and validate its Id too.
+  // 3. If both return a different item, fail loudly with the ids seen
+  //    rather than faking the requested id onto wrong data.
   async function fetchItem(input, current, itemId, fields = DETAIL_FIELDS) {
+    const want = String(itemId);
+    const matches = (row) => row?.Id !== undefined && row?.Id !== null
+      && String(row.Id) === want;
     const data = await request(input, current,
       `/emby/Users/${encodeURIComponent(current.userId)}/Items`
       + queryString({
         Ids: itemId, Fields: fields, EnableUserData: 'true', Limit: 1,
       }));
-    const item = Array.isArray(data?.Items) ? data.Items[0] : data;
+    const rows = Array.isArray(data?.Items) ? data.Items
+      : (data?.Id !== undefined && data?.Id !== null ? [data] : []);
+    const hit = rows.find(matches);
+    if (hit) return hit;
+    const idsReturned = rows[0]?.Id !== undefined && rows[0]?.Id !== null
+      ? String(rows[0].Id) : '';
+    const single = await request(input, current,
+      `/emby/Users/${encodeURIComponent(current.userId)}`
+      + `/Items/${encodeURIComponent(itemId)}`
+      + queryString({Fields: fields, EnableUserData: 'true'}));
+    const singleRows = Array.isArray(single?.Items) ? single.Items
+      : (single?.Id !== undefined && single?.Id !== null ? [single] : []);
+    const item = singleRows.find(matches) || singleRows[0];
     if (!item?.Id) {
       throw host.error('NOT_FOUND',
         `Emby 返回了空内容（服务器 ${current.server}），该条目可能已被删除`);
+    }
+    if (!matches(item)) {
+      throw host.error('PARSE_ERROR',
+        `Emby 返回了别的条目（服务器 ${current.server}）：请求 ID ${want}，`
+        + `Ids 查询返回 ${idsReturned || '空'}，单条目接口返回 ${String(item.Id)}，`
+        + '已拒绝使用错位数据，请截图反馈');
     }
     return item;
   }
@@ -1601,11 +1635,16 @@ export default function createPlugin(host) {
       const item = await fetchItem(input, current, itemId, 'RunTimeTicks');
       const actual = item?.UserData?.IsFavorite;
       if (typeof actual === 'boolean' && actual !== expected) {
-        throw host.error('HTTP_ERROR',
+        const mismatch = host.error('HTTP_ERROR',
           `Emby 收藏状态未同步（服务器 ${current.server}），请稍后重试`);
+        mismatch.syncMismatch = true;
+        throw mismatch;
       }
     } catch (error) {
-      if (error?.code === 'HTTP_ERROR') throw error;
+      // Only a confirmed state mismatch fails the call; a read-back
+      // fetch error (oversize, wrong-item guard, ...) must not report
+      // failure for a favorite write that already landed.
+      if (error?.syncMismatch) throw error;
       return {
         ok: true,
         message: `${expected ? '已收藏到 Emby' : '已取消 Emby 收藏'}（同步确认失败，可稍后刷新查看）`,
