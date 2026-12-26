@@ -102,7 +102,7 @@ test('onedrive plugin: browse/detail/chapters/read, cbz excluded from chapters',
 });
 
 test('onedrive plugin: missing credentials is AUTH_REQUIRED', async () => {
-  const plugin = createPlugin(mockHost());
+  const plugin = createPlugin(webHost({ authed: false }));
   await assert.rejects(plugin.latest({ settings: {}, page: 1 }),
     (error) => error.code === 'AUTH_REQUIRED');
 });
@@ -183,10 +183,10 @@ const tokenOk = { status: 200, headers: {}, body: JSON.stringify({
 const json = (value, status = 200, headers = {}) =>
   ({ status, headers, body: JSON.stringify(value) });
 
-test('manifest declares download/device-login origins and accountProfile, version 0.2.3', () => {
+test('manifest declares download/device-login origins and accountProfile, version 0.2.4', () => {
   const manifest = JSON.parse(readFileSync(
     new URL('../plugins/onedrive/manifest.json', import.meta.url), 'utf8'));
-  assert.equal(manifest.version, '0.2.3');
+  assert.equal(manifest.version, '0.2.4');
   for (const origin of ['https://*.1drv.com', 'https://*.livefilestore.com',
     'https://1drv.ms', 'https://onedrive.com', 'https://microsoft.com',
     'https://graph.microsoft.com', 'https://login.microsoftonline.com',
@@ -451,8 +451,8 @@ test('logout tombstones settings token; poll reports account switch; profile ide
 
 test('profile does not throw when not logged in; mail-only identity degrades', async () => {
   const plugin = createPlugin(genericHost(async () => { throw new Error('no network'); }));
-  assert.equal((await plugin.profile({ settings: {} })).loggedIn, false);
-  const account = await plugin.accountProfile({ settings: {} });
+  assert.equal((await plugin.profile({ settings: { clientId: 'client-1' } })).loggedIn, false);
+  const account = await plugin.accountProfile({ settings: { clientId: 'client-1' } });
   assert.equal(account.signedIn, false);
   assert.ok(!('displayName' in account));
 
@@ -912,4 +912,83 @@ test('onedrive 0.2.3: latest/profile work with no settings after login', async (
   assert.equal(latest.items.length, 3);
   const profile = await cold.profile({});
   assert.equal(profile.loggedIn, true);
+});
+// --- 0.2.4: web login is the default, Client ID device-code is fallback ---
+function webHost({ authed = true } = {}) {
+  const storage = new Map();
+  const requests = [];
+  return {
+    requests,
+    error: (code, message, extra) => Object.assign(new Error(message), { code, ...extra }),
+    crypto: { sha256: async (text) => createHash('sha256').update(text).digest('hex') },
+    storage: {
+      get: async (key) => storage.get(key) ?? null,
+      set: async (key, value) => { storage.set(key, value); },
+    },
+    request: async ({ url, method, headers }) => {
+      requests.push({ url, method, auth: headers?.Authorization || '' });
+      if (url.includes('api-badgerp.svc.ms')) {
+        return json({ authScheme: 'badger', token: 'badger-1' });
+      }
+      assert.match(url, /^https:\/\/my\.microsoftpersonalcontent\.com\/_api\/v2\.0\//);
+      assert.equal(headers.Authorization, 'Badger badger-1');
+      if (!authed) return json({ error: { code: 'accessDenied' } }, 403);
+      if (url.includes('/drive?select=id,owner')) {
+        return json({ id: 'drive-1', owner: { user: {
+          id: 'u1', displayName: 'Zhang', email: 'zhang@example.com' } } });
+      }
+      if (url.includes('/drive/root/children')) return json({ value: [folder, txt] });
+      if (url.includes('/items/folder1/children')) return json({ value: [txt, epub, cbz] });
+      if (url.includes('/items/folder1?')) return json(folder);
+      if (url.includes('/items/file1')) {
+        return json({ ...txt,
+          '@content.downloadUrl': 'https://my.microsoftpersonalcontent.com/personal/x/_api/v2.0/drives/d/items/file1/content?tempauth=tmp' });
+      }
+      if (url.includes('/search(')) return json({ value: [txt, cbz] });
+      return json({}, 404);
+    },
+  };
+}
+
+test('onedrive 0.2.4: web login browse/search/read/profile without Client ID', async () => {
+  const host = webHost();
+  const plugin = createPlugin(host);
+  const ui = await plugin.loginUi({ settings: {} });
+  assert.equal(ui.webLoginUrl, 'https://onedrive.live.com/');
+  assert.equal(ui.captureWebCookies, true);
+  assert.ok(ui.requiredCookies.includes('WLSSC'));
+  const web = { settings: {} };
+  const latest = await plugin.latest({ ...web, page: 1 });
+  assert.deepEqual(latest.items.map((i) => i.id), ['f:file2', 'f:file1', 'd:folder1']);
+  const found = await plugin.search({ ...web, query: '测试', page: 1 });
+  assert.deepEqual(found.items.map((i) => i.id), ['f:file1']);
+  const content = await plugin.read({ ...web, chapterId: 'file1' });
+  assert.equal(content.format, 'txt');
+  assert.match(content.resource.url, /microsoftpersonalcontent\.com/);
+  const profile = await plugin.profile(web);
+  assert.equal(profile.loggedIn, true);
+  assert.match(profile.nickname, /网页登录/);
+  // badger token minted once and reused
+  assert.equal(host.requests.filter((r) => r.url.includes('api-badgerp')).length, 1);
+  // logout tombstones web mode until loginUi is opened again
+  await plugin.logout(web);
+  await assert.rejects(plugin.latest({ ...web, page: 1 }),
+    (error) => error.code === 'AUTH_REQUIRED');
+  assert.equal((await plugin.profile(web)).loggedIn, false);
+  await plugin.loginUi(web);
+  assert.equal((await plugin.latest({ ...web, page: 1 })).items.length, 3);
+});
+
+test('onedrive 0.2.4: no web session is AUTH_REQUIRED with re-login guidance', async () => {
+  const plugin = createPlugin(webHost({ authed: false }));
+  await assert.rejects(plugin.latest({ settings: {}, page: 1 }),
+    (error) => error.code === 'AUTH_REQUIRED' && /网页里登录/.test(error.message));
+  assert.equal((await plugin.profile({ settings: {} })).loggedIn, false);
+});
+
+test('onedrive 0.2.4: filled Client ID still uses device-code loginUi', async () => {
+  const plugin = createPlugin(webHost());
+  const ui = await plugin.loginUi({ settings: { clientId: 'client-1' } });
+  assert.equal(ui.qrLogin, true);
+  assert.equal(ui.webLoginUrl, undefined);
 });

@@ -150,10 +150,10 @@
       "id": "cn.zhang.orbis.onedrive",
       "name": "OneDrive 书库",
       "mediaType": "novel",
-      "version": "0.2.3",
+      "version": "0.2.4",
       "apiVersion": "0.1",
       "author": "Zhang",
-      "description": "浏览 OneDrive 目录，整本阅读 txt/epub。填 Entra 应用 Client ID 后在插件内设备码登录；授权为整个 OneDrive 只读（Files.Read），起始文件夹只是浏览起点、不限制授权范围。支持租户与世纪互联云环境配置。",
+      "description": "浏览 OneDrive 目录，整本阅读 txt/epub。默认网页登录：点登录在网页里登录微软账号即可，无需注册 Entra 应用（走 OneDrive 网页版内部接口，只读浏览）。填了 Entra 应用 Client ID 则改用设备码登录官方 Graph 接口（整个 OneDrive 只读 Files.Read）。起始文件夹只是浏览起点、不限制授权范围。",
       "license": "UNLICENSED",
       "languages": [
         "zh-CN"
@@ -175,7 +175,12 @@
             "https://*.livefilestore.com",
             "https://1drv.ms",
             "https://onedrive.com",
-            "https://microsoft.com"
+            "https://microsoft.com",
+            "https://my.microsoftpersonalcontent.com",
+            "https://*.microsoftpersonalcontent.com",
+            "https://api-badgerp.svc.ms",
+            "https://login.live.com",
+            "https://account.live.com"
           ]
         }
       },
@@ -186,11 +191,11 @@
           "https://cdn.jsdelivr.net/gh/zzh-ziyu/orbis-plugins@main/dist/cn.zhang.orbis.onedrive.zip",
           "https://zzh-ziyu.github.io/orbis-plugins/dist/cn.zhang.orbis.onedrive.zip"
         ],
-        "sha256": "1bcc7033d53f52c5e8fe2c7d939e62f9df31317c59e89c4a821c9a9834c56c2a",
-        "size": 65843
+        "sha256": "29be65908c6608f21b0eab6e865863094ebbd09b99f108d18e8e2fecf5124c81",
+        "size": 75427
       },
-      "updatedAt": "2026-12-26T11:29:38Z"
+      "updatedAt": "2026-12-26T11:47:48Z"
     }
   ],
-  "updatedAt": "2026-12-26T11:36:51Z"
+  "updatedAt": "2026-12-26T11:47:48Z"
 }

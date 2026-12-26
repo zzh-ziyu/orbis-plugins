@@ -1,5 +1,11 @@
 // Orbis connector for browsing OneDrive and reading txt/epub files.
-// Auth: your own Microsoft Entra app. Sign in inside the plugin via
+// Auth (default): web login. loginUi opens onedrive.live.com in the host
+// web view and captures the Microsoft session cookies; API calls then go
+// to the OneDrive web backend (my.microsoftpersonalcontent.com/_api/v2.0,
+// the same Graph-shaped internal API the web UI uses) with a Badger token
+// minted from that session. No Entra app registration needed. This is an
+// undocumented internal API: shapes are parsed defensively and errors say
+// which stage failed. Fallback: your own Microsoft Entra app. Sign in inside the plugin via
 // device-code login (loginUi/qrLoginStart/qrLoginPoll); the refresh token
 // is persisted in host.storage (memory fallback) and rotated automatically.
 // A refresh token pasted in settings still works as a fallback; logout
@@ -50,6 +56,10 @@ export default function createPlugin(host) {
     'application/epub+zip': 'epub',
   };
   const SESSION_KEY = 'onedrive.session';
+  const WEB_API = 'https://my.microsoftpersonalcontent.com/_api/v2.0';
+  const BADGER_TOKEN_URL = 'https://api-badgerp.svc.ms/v1.0/token';
+  const BADGER_APP_ID = '1141147648'; // OneDrive web app id (public)
+  let badgerMemo = { token: '', expiresAt: 0 };
 
   // In-flight token refreshes, keyed by client/tenant/cloud + settings
   // token hash + refresh token, so parallel calls share one refresh instead
@@ -119,7 +129,9 @@ export default function createPlugin(host) {
     const clientId = cleanPasted(settings.clientId)
       || cleanPasted(bound?.clientId);
     if (requireClient && !clientId) {
-      throw makeError('AUTH_REQUIRED', '请先在插件设置里填写 Entra 应用的 Client ID');
+      throw makeError('AUTH_REQUIRED',
+        '还没有登录 OneDrive：请在插件里点登录，在网页里登录微软账号后返回浏览' +
+        '（无需注册 Entra 应用；填了 Client ID 则改用设备码登录）');
     }
     const tenant = cleanPasted(settings.tenant)
       || cleanPasted(bound?.tenant) || 'common';
@@ -132,6 +144,7 @@ export default function createPlugin(host) {
       throw makeError('BAD_INPUT', '云环境选择不正确：global、china（世纪互联）或 usgov');
     }
     return {
+      webMode: !clientId,
       clientId,
       refreshToken: cleanPasted(settings.refreshToken),
       clientSecret: String(settings.clientSecret || '').trim(),
@@ -520,11 +533,130 @@ export default function createPlugin(host) {
       (code !== 'unknown' ? '，' + code : '') + '）');
   }
 
+
+  // --- web-login transport -------------------------------------------------
+  // Graph-shaped paths are translated to the web backend. The Badger token
+  // is minted with the captured session cookies attached by the host cookie
+  // jar; an anonymous token (no/expired cookies) gets 401/403 from the API,
+  // which maps to AUTH_REQUIRED with re-login guidance.
+  async function badgerToken(force = false) {
+    if (!force && badgerMemo.token && badgerMemo.expiresAt > Date.now() + 30_000) {
+      return badgerMemo.token;
+    }
+    const response = await request({
+      url: BADGER_TOKEN_URL,
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        AppId: BADGER_APP_ID,
+        Origin: 'https://onedrive.live.com',
+        Referer: 'https://onedrive.live.com/',
+      },
+      body: JSON.stringify({ appId: BADGER_APP_ID }),
+    });
+    const data = parseJson(response.body);
+    const token = text(data?.token);
+    if (response.status < 200 || response.status >= 300 || !token) {
+      throw makeError('AUTH_REQUIRED',
+        '网页登录会话不可用（令牌接口 HTTP ' + response.status +
+        '）：请在插件里点登录，在网页里登录微软账号后返回再试');
+    }
+    badgerMemo = { token, expiresAt: Date.now() + 10 * 60_000 };
+    return token;
+  }
+
+  function webError(response) {
+    const data = parseJson(response.body);
+    const code = safeCode(data?.error?.code || data?.error?.innerError?.code);
+    if (response.status === 401 || response.status === 403) {
+      return makeError('AUTH_REQUIRED',
+        '网页登录已失效或尚未登录（HTTP ' + response.status +
+        (code !== 'unknown' ? '，' + code : '') +
+        '）：请在插件里点登录，在网页里登录微软账号，看到 OneDrive 文件列表后返回再试');
+    }
+    if (response.status === 404) {
+      return makeError('NOT_FOUND', '文件或文件夹不存在，路径可能已变化');
+    }
+    if (response.status === 429) return rateLimited(response, '微软接口');
+    if (response.status === 400) {
+      return makeError('BAD_INPUT',
+        'OneDrive 拒绝了请求（HTTP 400' + (code !== 'unknown' ? '，' + code : '') +
+        '）：请检查起始文件夹路径或搜索词');
+    }
+    return makeError('HTTP_ERROR',
+      'OneDrive 网页接口暂不可用（HTTP ' + response.status +
+      (code !== 'unknown' ? '，' + code : '') + '），接口形状可能已变化，请截图反馈');
+  }
+
+  function webPath(path) {
+    let p = path;
+    if (p.startsWith('/me/drive')) p = '/drive' + p.slice('/me/drive'.length);
+    // The web backend rejects Graph's field list; select=* is what the
+    // web UI itself sends, and yields @content.downloadUrl for read().
+    p = p.replace(/\$select=[^&]*/g, 'select=*');
+    return p;
+  }
+
+  async function webGraph(path) {
+    const stored = await loadSession();
+    if (stored?.loggedOut && stored.webMode) {
+      throw makeError('AUTH_REQUIRED',
+        '已退出登录：请在插件里点登录，在网页里重新登录微软账号');
+    }
+    let url;
+    if (/^https:\/\//i.test(path)) {
+      if (!path.startsWith('https://my.microsoftpersonalcontent.com/')) {
+        throw makeError('SOURCE_ERROR', 'OneDrive 返回了未声明域名的分页地址，已拒绝跟随');
+      }
+      url = path;
+    } else if (/^\/me(\?|$)/.test(path)) {
+      // No /me on the web backend: synthesize from the drive owner.
+      const drive = await webGraph('/drive?select=id,owner');
+      const user = drive?.owner?.user || {};
+      return {
+        id: text(user.id),
+        displayName: text(user.displayName),
+        userPrincipalName: text(user.email || user.userPrincipalName),
+        mail: text(user.email),
+      };
+    } else {
+      url = WEB_API + webPath(path);
+    }
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const token = await badgerToken(attempt === 1);
+      const response = await request({
+        url,
+        method: 'GET',
+        headers: { Accept: 'application/json', Authorization: 'Badger ' + token },
+      });
+      if ((response.status === 401 || response.status === 403) && attempt === 0) continue;
+      if (response.status < 200 || response.status >= 300) {
+        // Search endpoint shape varies by backend generation: retry the
+        // legacy view.search form once before giving up.
+        const searchMatch = url.match(/^(.*\/root)\/search\(q='(.*)'\)(\?.*)?$/);
+        if (searchMatch && [400, 404].includes(response.status)) {
+          return webGraph('/drive/root/view.search?q=' + searchMatch[2]);
+        }
+        throw webError(response);
+      }
+      const data = parseJson(response.body);
+      if (data === null && response.body.trim() !== 'null') {
+        throw makeError('PARSE_ERROR',
+          'OneDrive 网页接口没有返回有效 JSON，接口形状可能已变化，请截图反馈');
+      }
+      return data;
+    }
+    throw makeError('AUTH_REQUIRED', '网页登录已失效，请重新登录');
+  }
+
   // path is a Graph-relative path, or an absolute @odata.nextLink which must
-  // stay on the declared Graph origin for the configured cloud.
+  // stay on the declared Graph origin for the configured cloud. Without a
+  // Client ID the same paths are served by the web-login backend instead.
   async function graph(input, path) {
     await loadSession();
-    const cfg = config(input);
+    const cfg = config(input, { requireClient: false });
+    if (cfg.webMode) return webGraph(path);
     const graphRoot = cfg.graphBase + '/v1.0';
     let url;
     if (/^https:\/\//i.test(path)) {
@@ -572,7 +704,7 @@ export default function createPlugin(host) {
 
   function childrenPath(input, ref) {
     if (ref) return `${itemPath(ref)}/children?$select=${SELECT}&$top=200`;
-    const { rootPath } = config(input);
+    const { rootPath } = config(input, { requireClient: false });
     return rootPath
       ? `/me/drive/root:/${encodePath(rootPath)}:/children?$select=${SELECT}&$top=200`
       : `/me/drive/root/children?$select=${SELECT}&$top=200`;
@@ -601,8 +733,12 @@ export default function createPlugin(host) {
       lastModifiedDateTime: item.lastModifiedDateTime || remote.lastModifiedDateTime,
       parentReference: localParent || remoteParent,
       '@microsoft.graph.downloadUrl':
-        item['@microsoft.graph.downloadUrl'] || remote['@microsoft.graph.downloadUrl'],
+        item['@microsoft.graph.downloadUrl'] || item['@content.downloadUrl'] ||
+        remote['@microsoft.graph.downloadUrl'] || remote['@content.downloadUrl'],
     } : { ...item };
+    if (!merged['@microsoft.graph.downloadUrl'] && item['@content.downloadUrl']) {
+      merged['@microsoft.graph.downloadUrl'] = item['@content.downloadUrl'];
+    }
     merged.id = item.id || remote?.id;
     merged._remote = Boolean(remote);
     merged._localParentPath = typeof localParent?.path === 'string' ? localParent.path : '';
@@ -642,7 +778,7 @@ export default function createPlugin(host) {
 
   async function children(input, ref, budget) {
     if (ref) return collectPages(input, childrenPath(input, ref), budget);
-    const cfg = config(input);
+    const cfg = config(input, { requireClient: false });
     try {
       return await collectPages(input, childrenPath(input, null), budget);
     } catch (error) {
@@ -722,8 +858,17 @@ export default function createPlugin(host) {
   // client/tenant/cloud, settings token, account/refresh identity,
   // rootPath and the start item. Directory changes surface after <=60s.
   async function walk(input, startRef, bounds) {
-    const cfg = config(input);
-    await accessToken(input);
+    const cfg = config(input, { requireClient: false });
+    if (cfg.webMode) {
+      const storedWeb = await loadSession();
+      if (storedWeb?.loggedOut && storedWeb.webMode) {
+        throw makeError('AUTH_REQUIRED',
+          '已退出登录：请在插件里点登录，在网页里重新登录微软账号');
+      }
+      await badgerToken();
+    } else {
+      await accessToken(input);
+    }
     const stored = await loadSession();
     const identity = accountKey(stored?.account) ||
       fingerprint(stored?.refreshToken || cfg.refreshToken || '');
@@ -959,7 +1104,7 @@ export default function createPlugin(host) {
 
   function paginate(input, items, truncated = false) {
     const page = pageOf(input);
-    const cfg = config(input);
+    const cfg = config(input, { requireClient: false });
     const rows = dedupeItems(items);
     const start = (page - 1) * PAGE_SIZE;
     const result = {
@@ -1094,11 +1239,25 @@ export default function createPlugin(host) {
     await loadSession();
     let cfg;
     try {
-      cfg = config(input);
+      cfg = config(input, { requireClient: false });
     } catch (error) {
       return { loggedIn: false, message: text(error?.message, 200) };
     }
     const stored = await loadSession();
+    if (cfg.webMode) {
+      if (stored?.loggedOut && stored.webMode) {
+        return { loggedIn: false, message: '已退出登录' };
+      }
+      try {
+        const me = await graph(input, '/me?$select=id,displayName,userPrincipalName,mail');
+        const account = accountOf(me);
+        const label = accountLabel(account) || 'OneDrive 网页账号';
+        return { loggedIn: true, nickname: label + '（网页登录）' };
+      } catch (error) {
+        if (error?.code === 'AUTH_REQUIRED') return { loggedIn: false };
+        throw error;
+      }
+    }
     const { matches: hashMatches } = await resolveSettingsHash(cfg, stored);
     if (stored?.loggedOut && stored.clientId === cfg.clientId &&
         (stored.tenant || 'common') === cfg.tenant &&
@@ -1147,8 +1306,8 @@ export default function createPlugin(host) {
   return {
     async settings() {
       return { items: [
-        { key: 'clientId', title: 'Entra 应用 Client ID', type: 'text',
-          description: '你自己注册的 Microsoft Entra 应用的应用程序 ID。授权范围是整个 OneDrive 只读（Files.Read），插件不会修改或删除任何文件。' },
+        { key: 'clientId', title: 'Entra 应用 Client ID（可选）', type: 'text',
+          description: '留空即可：点插件的「登录」在网页里登录微软账号就能用，无需注册应用。只有想改用设备码登录（官方 Graph 接口）时才填你自己注册的 Entra 应用 ID；填了就走设备码、不再用网页会话。' },
         { key: 'tenant', title: '租户', type: 'text', defaultValue: 'common',
           description: '默认 common（个人与组织账号都可）。企业/学校账号若登录失败，填 organizations、租户 ID 或租户域名；个人账号也可填 consumers。' },
         { key: 'cloud', title: '云环境', type: 'radio', defaultValue: 'global',
@@ -1163,17 +1322,40 @@ export default function createPlugin(host) {
       ] };
     },
 
-    async loginUi() {
+    async loginUi(input) {
+      await loadSession();
+      let cfg = null;
+      try { cfg = config(input, { requireClient: false }); } catch { /* web login still offered */ }
+      if (cfg && !cfg.webMode) {
+        return {
+          qrLogin: true,
+          tips: '已填写 Client ID，走设备码登录：按提示打开微软页面、输入代码授权。' +
+            '授权范围是整个 OneDrive 只读（Files.Read），起始文件夹只是浏览起点、不限制授权范围。' +
+            '想改用网页登录：清空设置里的 Client ID 后重新点登录。',
+        };
+      }
+      // Opening the login page is the re-login intent: clear a web logout
+      // tombstone so fresh cookies work immediately after signing in.
+      const stored = await loadSession();
+      if (stored?.loggedOut && stored.webMode) await clearSession(null);
+      badgerMemo = { token: '', expiresAt: 0 };
       return {
-        qrLogin: true,
-        tips: '点登录后按提示打开微软页面、输入代码授权；只需先在设置里填好 Client ID。' +
-          '授权范围是整个 OneDrive 只读（Files.Read），起始文件夹只是浏览起点、不限制授权范围。' +
-          '切换账号：先退出登录，再重新登录并在微软页面选择要用的账号。',
+        webLoginUrl: 'https://onedrive.live.com/',
+        captureWebCookies: true,
+        requiredCookies: ['WLSSC', 'MSPAuth', 'PPAuth', 'FedAuth', 'rtFa', 'ESTSAUTH'],
+        requireAnyCookie: true,
+        cookieProbeUrls: ['https://onedrive.live.com/'],
+        tips: '在网页里登录微软账号，看到 OneDrive 文件列表后返回即可浏览，无需注册 Entra 应用。' +
+          '这是完整的微软网页会话，插件只读浏览、不会修改或删除文件；起始文件夹只是浏览起点。' +
+          '切换账号：先退出登录，再重新登录并在网页里换账号。',
       };
     },
 
     async qrLoginStart(input) {
       const cfg = config(input);
+      if (cfg.webMode) {
+        throw makeError('AUTH_REQUIRED', '未填写 Client ID 时请用网页登录，不要走设备码');
+      }
       const response = await request({
         url: `${cfg.loginBase}/${encodeURIComponent(cfg.tenant)}/oauth2/v2.0/devicecode`,
         method: 'POST',
@@ -1210,6 +1392,7 @@ export default function createPlugin(host) {
 
     async qrLoginPoll(input) {
       const cfg = config(input);
+      if (cfg.webMode) return { status: 'expired', message: '未填写 Client ID，请改用网页登录' };
       const deviceCode = input?.context?.deviceCode;
       const interval = Math.max(1, Number(input?.context?.interval) || 5);
       if (!deviceCode) return { status: 'expired', message: '登录已过期，请重新点登录' };
@@ -1323,8 +1506,10 @@ export default function createPlugin(host) {
         cfg = { clientId: '', tenant: 'common', cloud: 'global', refreshToken: '' };
       }
       const hash = await settingsTokenHash(cfg);
+      badgerMemo = { token: '', expiresAt: 0 };
       const cleared = await clearSession({
         loggedOut: true,
+        webMode: !cfg.clientId,
         clientId: cfg.clientId,
         tenant: cfg.tenant,
         cloud: cfg.cloud,
@@ -1335,7 +1520,9 @@ export default function createPlugin(host) {
         notes.push('设置里仍填有刷新令牌，未自动恢复登录；' +
           '如需彻底停用请在设置里删掉它，重新点登录也可再次授权');
       }
-      notes.push('微软网页端的登录状态不受影响，切换账号时请在授权页面选择要用的账号');
+      notes.push(cfg.clientId
+        ? '微软网页端的登录状态不受影响，切换账号时请在授权页面选择要用的账号'
+        : '网页登录的 Cookie 由宿主保存、插件删不掉；已在本插件内停用该会话，重新点登录即可恢复，彻底清除请在宿主里清 Cookie');
       if (!cleared && sessionSaveError) notes.push(sessionSaveError);
       return { ok: true, loggedIn: false, message: notes.join('；') };
     },
@@ -1373,7 +1560,7 @@ export default function createPlugin(host) {
       }
       const query = input.query.trim();
       if (!query) return latestItems(input);
-      const cfg = config(input);
+      const cfg = config(input, { requireClient: false });
       const type = typeFilterOf(input);
       const kql = searchQueryText(query);
       const odataLiteral = kql.replace(/'/g, "''");
@@ -1403,7 +1590,7 @@ export default function createPlugin(host) {
 
     async detail(input) {
       await loadSession();
-      const cfg = config(input);
+      const cfg = config(input, { requireClient: false });
       const { ref } = parseItemId(input?.itemId);
       const item = await itemMeta(input, ref);
       await assertWithinRoot(input, item, cfg);
@@ -1435,7 +1622,7 @@ export default function createPlugin(host) {
 
     async related(input) {
       await loadSession();
-      const cfg = config(input);
+      const cfg = config(input, { requireClient: false });
       const { ref } = parseItemId(input?.itemId);
       const item = await itemMeta(input, ref);
       await assertWithinRoot(input, item, cfg);
@@ -1451,7 +1638,7 @@ export default function createPlugin(host) {
     async chapters(input) {
       await loadSession();
       const page = pageOf(input);
-      const cfg = config(input);
+      const cfg = config(input, { requireClient: false });
       const { ref } = parseItemId(input?.itemId);
       const item = await itemMeta(input, ref);
       await assertWithinRoot(input, item, cfg);
@@ -1493,7 +1680,7 @@ export default function createPlugin(host) {
 
     async read(input) {
       await loadSession();
-      const cfg = config(input);
+      const cfg = config(input, { requireClient: false });
       const ref = parseChapterId(input?.chapterId);
       const data = await itemMeta(input, ref, { select: false });
       await assertWithinRoot(input, data, cfg);

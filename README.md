@@ -50,15 +50,17 @@ https://raw.githubusercontent.com/zzh-ziyu/orbis-plugins/main/index.json
 
 ### OneDrive 书库配置
 
-需要你自己的 Microsoft Entra 应用（插件里不内置任何人的凭据）：
+**网页登录（默认，无需注册应用）**：点插件的「登录」，在 Orbis 内置网页里登录微软账号，看到 OneDrive 文件列表后返回即可浏览、读 txt/epub。会话 Cookie 由 Orbis 按插件隔离保存；这是完整的微软网页会话，插件只读浏览、不会修改或删除文件。走的是 OneDrive 网页版内部接口（非官方公开 API），微软改版时可能暂时失效，届时改用下面的设备码方式。起始文件夹在插件设置里填（例如 `Archive/04_阅读`，留空从根目录浏览），它只是浏览起点。
+
+**设备码登录（备选，官方 Graph 接口）**：在插件设置填了 Entra 应用 Client ID 后，登录自动改走设备码：
 
 1. 打开 https://entra.microsoft.com → 应用注册 → 新注册。支持的账户类型选「任何组织目录中的账户和个人 Microsoft 账户」，重定向 URI 可不填。
 2. 注册后记下「应用程序（客户端）ID」。在「身份验证」里把「允许公共客户端流」设为**是**。
 3. 在「API 权限」里添加 Microsoft Graph 委托权限 `Files.Read` 和 `User.Read`（只读，不需要管理员同意）。
-4. 插件设置填 Client ID 和起始文件夹（例如 `Archive/04_阅读`，留空从根目录浏览），刷新令牌与 Client Secret 两栏留空。
+4. 插件设置填 Client ID 和起始文件夹，刷新令牌与 Client Secret 两栏留空。
 5. 点插件的「登录」：Orbis 会显示微软设备代码和网址，在浏览器打开、输入代码、登录并同意，插件自动保存刷新令牌，之后不用再管。
 
-插件只读：它只请求 `Files.Read`，不会修改或删除 OneDrive 里的任何文件。刷新令牌轮换后插件会自己保存新令牌；若授权失效，重新点一次登录即可。手动方式仍保留：在电脑上运行 `python3 scripts/onedrive_device_login.py --client-id <你的客户端ID>` 拿到刷新令牌填进设置（只填插件，不要提交仓库、不要发聊天）。
+设备码方式只读：只请求 `Files.Read`，不会修改或删除 OneDrive 里的任何文件。手动方式仍保留：在电脑上运行 `python3 scripts/onedrive_device_login.py --client-id <你的客户端ID>` 拿到刷新令牌填进设置（只填插件，不要提交仓库、不要发聊天）。
 
 ### Emby 配置
 
