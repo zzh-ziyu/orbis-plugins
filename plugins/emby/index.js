@@ -194,9 +194,10 @@ export default function createPlugin(host) {
         fields: [
           {
             key: 'server', title: 'Emby 服务器地址', type: 'text',
-            description: '例如 http://192.168.1.10:8096 或 https://emby.example.com。'
+            description: '默认 https://c2.zdz.plus；也可以填自己的，例如 http://192.168.1.10:8096。'
               + '局域网/http 地址需在插件详情开启信任模式（宽松网络）。',
-            placeholder: 'http://192.168.1.10:8096',
+            placeholder: 'https://c2.zdz.plus',
+            defaultValue: 'https://c2.zdz.plus',
           },
           {
             key: 'apiKey', title: 'API 密钥（可选）', type: 'secret', secret: true,
