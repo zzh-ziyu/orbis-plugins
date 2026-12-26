@@ -99,8 +99,7 @@ function defaultHandler(state = {}) {
     if (url.includes('/contents/')) {
       return json({
         type: 'file',
-        download_url: state.downloadUrl ??
-          'https://media.githubusercontent.com/media/someone/novel-library/main/book.txt?token=sig',
+        download_url: 'downloadUrl' in state ? state.downloadUrl : 'https://media.githubusercontent.com/media/someone/novel-library/main/book.txt?token=sig',
       });
     }
     throw new Error('unexpected url ' + url);
@@ -109,8 +108,8 @@ function defaultHandler(state = {}) {
 
 const tokenSettings = { repo: 'someone/novel-library', branch: 'main', githubToken: 'mock-token-1' };
 
-test('manifest is 0.3.5 and declares the LFS media origin', () => {
-  assert.equal(manifest.version, '0.3.5');
+test('manifest is 0.3.6 and declares the LFS media origin', () => {
+  assert.equal(manifest.version, '0.3.6');
   assert.ok(manifest.permissions.network.origins.includes('https://media.githubusercontent.com'));
 });
 
@@ -229,7 +228,7 @@ test('switching tokens does not serve the previous identity cache', async () => 
   assert.equal(keys.length, 2);
   assert.notEqual(keys[0], keys[1]);
   for (const key of keys) {
-    assert.match(key, /:v0\.3\.5:/);
+    assert.match(key, /:v0\.3\.6:/);
     assert.doesNotMatch(key, /mock-token/);
   }
   const catalogCalls = host.calls.filter((call) => call.url.includes('/contents/catalog.json'));
@@ -313,18 +312,23 @@ test('LFS catalog pointer and LFS download_url handling', async () => {
     { itemId: book.id, chapterId: chapters[0].id, settings: tokenSettings });
   assert.match(read.resource.url, /^https:\/\/media\.githubusercontent\.com\//);
 
-  // A download_url on an undeclared host is rejected, and the signed URL
-  // itself never appears in the error.
+  // A download_url on an undeclared host is never handed to the host;
+  // read() falls back to the contents API raw endpoint with the token
+  // header, and the signed URL itself never appears anywhere.
   const evil = createPlugin(mockHost(defaultHandler({
     downloadUrl: 'https://evil.example.com/book.txt?token=secret-sig',
   })));
   const evilItems = await evil.latest({ page: 1, settings: tokenSettings });
   const evilChapters = await evil.chapters(
     { page: 1, itemId: evilItems.items[0].id, settings: tokenSettings });
-  await assert.rejects(
-    evil.read({ itemId: evilItems.items[0].id,
-      chapterId: evilChapters.items[0].id, settings: tokenSettings }),
-    (error) => error.code === 'PARSE_ERROR' && !error.message.includes('secret-sig'));
+  const evilRead = await evil.read({ itemId: evilItems.items[0].id,
+    chapterId: evilChapters.items[0].id, settings: tokenSettings });
+  assert.match(evilRead.resource.url,
+    /^https:\/\/api\.github\.com\/repos\/someone\/novel-library\/contents\//);
+  assert.equal(evilRead.resource.headers.Accept,
+    'application/vnd.github.raw+json');
+  assert.ok(!JSON.stringify(evilRead).includes('secret-sig'));
+  assert.ok(!JSON.stringify(evilRead).includes('evil.example.com'));
 });
 
 test('profile: token validation and status-code handling', async () => {
@@ -763,5 +767,38 @@ test('cache.get returning parsed object (not string) is accepted', async () => {
     const fresh = createPlugin(mockHost(defaultHandler(), sharedCache));
     const refetched = await fresh.latest({ page: 1, settings: tokenSettings });
     assert.equal(refetched.items.length, 5, String(junk));
+  }
+});
+
+// --- 0.3.6 device regression: sandbox has no URL global ---
+test('read works with no URL global; download_url null/host variants fall back', async () => {
+  const savedUrl = globalThis.URL;
+  const savedParams = globalThis.URLSearchParams;
+  delete globalThis.URL;
+  delete globalThis.URLSearchParams;
+  try {
+    for (const downloadUrl of [
+      'https://raw.githubusercontent.com/someone/novel-library/main/book.txt?token=sig',
+      null,
+      'https://objects.githubusercontent.com/book.txt?token=sig',
+      'not a url',
+    ]) {
+      const plugin = createPlugin(mockHost(defaultHandler({ downloadUrl })));
+      const { items } = await plugin.latest({ page: 1, settings: tokenSettings });
+      const { items: chapters } = await plugin.chapters(
+        { page: 1, itemId: items[0].id, settings: tokenSettings });
+      const read = await plugin.read(
+        { itemId: items[0].id, chapterId: chapters[0].id, settings: tokenSettings });
+      assert.equal(read.kind, 'ebook');
+      if (downloadUrl && downloadUrl.includes('raw.githubusercontent')) {
+        assert.equal(read.resource.url, downloadUrl);
+      } else {
+        assert.match(read.resource.url, /^https:\/\/api\.github\.com\//);
+        assert.match(read.resource.headers.Authorization, /^Bearer /);
+      }
+    }
+  } finally {
+    globalThis.URL = savedUrl;
+    globalThis.URLSearchParams = savedParams;
   }
 });

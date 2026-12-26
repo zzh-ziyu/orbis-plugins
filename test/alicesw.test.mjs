@@ -219,7 +219,7 @@ const emptyBooksPage = () => jsonResp(
   {total: 0, page: 1, page_size: 24, total_pages: 0, books: []});
 
 test('alicesw 0.1.7: custom domain whitelist, tokens never leave declared hosts', async () => {
-  assert.equal(manifest.version, '0.1.8');
+  assert.equal(manifest.version, '0.1.9');
   const host = hostWith(() => emptyBooksPage());
   const plugin = createPlugin(host);
   for (const bad of [
@@ -1366,4 +1366,21 @@ test('alicesw 0.1.8: host.storage.get may return parsed objects', async () => {
   host2.storage.get = async (key) => (await rawGet2(key)) ?? null;
   assert.equal(
     (await createPlugin(host2).profile({})).loggedIn, true);
+});
+
+// --- 0.1.9: settings not passed must not kill a stored login session ---
+test('alicesw 0.1.9: profile/library survive missing settings, cleared settings log out', async () => {
+  const host = mockHost();
+  const plugin = createPlugin(host);
+  const settings = {accessToken: 'good-token', refreshToken: ''};
+  const login = await plugin.login({settings, values: settings});
+  assert.equal(login.loggedIn, true);
+  // Host calls without settings at all: session still usable.
+  const profile = await plugin.profile({});
+  assert.equal(profile.loggedIn, true);
+  const library = await plugin.library({page: 1});
+  assert.equal(library.items.length, 1);
+  // Settings present but tokens cleared: that IS a logout signal.
+  const cleared = await plugin.profile({settings: {accessToken: '', refreshToken: ''}});
+  assert.equal(cleared.loggedIn, false);
 });

@@ -7,7 +7,7 @@
       "id": "cn.zhang.orbis.alicesw",
       "name": "爱丽丝书屋",
       "mediaType": "novel",
-      "version": "0.1.8",
+      "version": "0.1.9",
       "apiVersion": "0.1",
       "author": "Zhang",
       "description": "爱丽丝书屋全站插件：发现页为热度周榜，浏览、搜索、分类与标签筛选、章节阅读；填入站点 access_token 后可看书架、读登录后章节。默认永久地址 alicesw.com，站点地址可在设置里切换镜像域名；自定义域名只接受已声明模式（alicesw.com、*.alicesw.com、alicesw.homes、*.alicesw.homes、alicesw1~20.homes 含 www），未声明域名会被拒绝、令牌不会发往未声明域名。",
@@ -75,16 +75,16 @@
           "https://cdn.jsdelivr.net/gh/zzh-ziyu/orbis-plugins@main/dist/cn.zhang.orbis.alicesw.zip",
           "https://zzh-ziyu.github.io/orbis-plugins/dist/cn.zhang.orbis.alicesw.zip"
         ],
-        "sha256": "a0963fc541039619ea9459e043752b81802ae19400c5e980c98218546ca88f75",
-        "size": 93161
+        "sha256": "df5e213878aad127dac364972c9984a9bed0dcdd4ed6a69abbf45ea5088a9251",
+        "size": 93912
       },
-      "updatedAt": "2026-12-26T08:01:33Z"
+      "updatedAt": "2026-12-26T11:29:38Z"
     },
     {
       "id": "cn.zhang.orbis.emby",
       "name": "Emby",
       "mediaType": "video",
-      "version": "0.1.6",
+      "version": "0.1.7",
       "apiVersion": "0.1",
       "author": "Zhang",
       "description": "连接 Emby 服务器（默认 c2.zdz.plus 仅登录时回退，登录时明示将连接的地址；未在设置填写地址时浏览等操作不会自动连接默认服务器）：发现页最新入库，浏览/搜索电影与剧集，按季选集播放（直连优先，可转码 HLS），收藏同步到 Emby。非默认地址（自己的公网 HTTPS、局域网或 http）不在声明域名内，需在插件详情开启信任模式（宽松网络）；http 为明文传输。改地址后旧登录会话失效；API 密钥模式下密钥会出现在媒体 URL 中，建议账号登录。",
@@ -106,16 +106,16 @@
           "https://cdn.jsdelivr.net/gh/zzh-ziyu/orbis-plugins@main/dist/cn.zhang.orbis.emby.zip",
           "https://zzh-ziyu.github.io/orbis-plugins/dist/cn.zhang.orbis.emby.zip"
         ],
-        "sha256": "27fb8dba9a6803a06e5d2d3f5a6a8884e70b3524a41c148abffc296b5c28eeb2",
-        "size": 60554
+        "sha256": "b5f239d40c8286099a55b99c16b9324e40a2cdb2db7889cc1bb0249f948ecf3e",
+        "size": 64714
       },
-      "updatedAt": "2026-12-26T08:01:33Z"
+      "updatedAt": "2026-12-26T11:29:38Z"
     },
     {
       "id": "cn.zhang.orbis.novel-library",
       "name": "我的小说库",
       "mediaType": "novel",
-      "version": "0.3.5",
+      "version": "0.3.6",
       "apiVersion": "0.1",
       "author": "Zhang",
       "description": "直连 GitHub 私有小说库仓库（catalog.json + 整本 TXT），插件内网页登录 GitHub 或填只读令牌，无需自建服务器。",
@@ -141,16 +141,16 @@
           "https://cdn.jsdelivr.net/gh/zzh-ziyu/orbis-plugins@main/dist/cn.zhang.orbis.novel-library.zip",
           "https://zzh-ziyu.github.io/orbis-plugins/dist/cn.zhang.orbis.novel-library.zip"
         ],
-        "sha256": "f9abd7d5578dbe0241c34e3a3b7a8ee77805ce13cc45765c389c8bbaadd270f3",
-        "size": 44534
+        "sha256": "3d23e403d82f98ff9d94b60d86f9980c83a0037a23baad304741819199712a14",
+        "size": 47694
       },
-      "updatedAt": "2026-12-26T08:01:33Z"
+      "updatedAt": "2026-12-26T11:29:38Z"
     },
     {
       "id": "cn.zhang.orbis.onedrive",
       "name": "OneDrive 书库",
       "mediaType": "novel",
-      "version": "0.2.2",
+      "version": "0.2.3",
       "apiVersion": "0.1",
       "author": "Zhang",
       "description": "浏览 OneDrive 目录，整本阅读 txt/epub。填 Entra 应用 Client ID 后在插件内设备码登录；授权为整个 OneDrive 只读（Files.Read），起始文件夹只是浏览起点、不限制授权范围。支持租户与世纪互联云环境配置。",
@@ -186,11 +186,11 @@
           "https://cdn.jsdelivr.net/gh/zzh-ziyu/orbis-plugins@main/dist/cn.zhang.orbis.onedrive.zip",
           "https://zzh-ziyu.github.io/orbis-plugins/dist/cn.zhang.orbis.onedrive.zip"
         ],
-        "sha256": "ed6eab7133db91265e3651dd260243f46a5b732e1ffc1b0468ab7764e1e74d3e",
-        "size": 65095
+        "sha256": "1bcc7033d53f52c5e8fe2c7d939e62f9df31317c59e89c4a821c9a9834c56c2a",
+        "size": 65843
       },
-      "updatedAt": "2026-12-26T08:01:33Z"
+      "updatedAt": "2026-12-26T11:29:38Z"
     }
   ],
-  "updatedAt": "2026-12-26T08:01:33Z"
+  "updatedAt": "2026-12-26T11:29:38Z"
 }

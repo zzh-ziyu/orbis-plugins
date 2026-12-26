@@ -14,7 +14,7 @@
 export default function createPlugin(host) {
   const API = 'https://api.github.com';
   const PAGE_SIZE = 30;
-  const PLUGIN_VERSION = '0.3.5';
+  const PLUGIN_VERSION = '0.3.6';
   const MEMO_TTL_MS = 600_000; // 10 minutes, same as the host-cache TTL below
   // Hosts declared in manifest.json network origins; an explicit catalog
   // cover URL is only honoured when it points at one of these.
@@ -31,6 +31,62 @@ export default function createPlugin(host) {
   // configure their own coverRepo. See settings() description.
   const DEFAULT_COVER_OWNER = 'zzh-ziyu';
   const DEFAULT_COVER_REPO = 'zzh-ziyu/orbis-plugins';
+
+  // The Orbis sandbox is plain ECMAScript: no URL / URLSearchParams
+  // globals (contract). Parse http(s) URLs by hand; returns null for
+  // anything malformed instead of throwing.
+  function parseHttpUrl(raw) {
+    const match = /^([a-z][a-z0-9+.-]*):\/\/([^/?#]+)([^?#]*)(?:\?([^#]*))?(?:#[\s\S]*)?$/i
+      .exec(String(raw || '').trim());
+    if (!match) return null;
+    const protocol = match[1].toLowerCase() + ':';
+    if (protocol !== 'http:' && protocol !== 'https:') return null;
+    let authority = match[2];
+    let username = '';
+    let password = '';
+    const at = authority.lastIndexOf('@');
+    if (at >= 0) {
+      const userinfo = authority.slice(0, at);
+      authority = authority.slice(at + 1);
+      const colon = userinfo.indexOf(':');
+      username = colon >= 0 ? userinfo.slice(0, colon) : userinfo;
+      password = colon >= 0 ? userinfo.slice(colon + 1) : '';
+    }
+    let hostname = '';
+    let port = '';
+    if (authority.startsWith('[')) {
+      const close = authority.indexOf(']');
+      if (close < 0) return null;
+      hostname = authority.slice(0, close + 1).toLowerCase();
+      const rest = authority.slice(close + 1);
+      if (rest) {
+        if (!/^:\d+$/.test(rest)) return null;
+        port = rest.slice(1);
+      }
+    } else {
+      const colon = authority.lastIndexOf(':');
+      if (colon >= 0) {
+        hostname = authority.slice(0, colon).toLowerCase();
+        port = authority.slice(colon + 1);
+        if (!/^\d+$/.test(port)) return null;
+      } else {
+        hostname = authority.toLowerCase();
+      }
+    }
+    if (!hostname || /[\s\\]/.test(hostname)) return null;
+    const isDefaultPort = (protocol === 'https:' && port === '443')
+      || (protocol === 'http:' && port === '80');
+    const origin = protocol + '//' + hostname
+      + (port && !isDefaultPort ? ':' + port : '');
+    return {
+      protocol, hostname, port: isDefaultPort ? '' : port,
+      username, password,
+      pathname: match[3] || '/',
+      search: match[4] ? '?' + match[4] : '',
+      origin,
+      href: String(raw).trim(),
+    };
+  }
 
   // ---------- generic shape helpers ----------
   // Every public method tolerates null / non-object input: it degrades to a
@@ -621,12 +677,11 @@ export default function createPlugin(host) {
     if (coverRepo === 'none') return '';
     const explicit = String(book.cover || '').trim();
     if (explicit) {
-      try {
-        const url = new URL(explicit);
-        if (url.protocol === 'https:' && DECLARED_HOSTS.has(url.hostname)) {
-          return explicit;
-        }
-      } catch { /* relative path or junk: fall through to mirror */ }
+      const url = parseHttpUrl(explicit);
+      if (url && url.protocol === 'https:' && DECLARED_HOSTS.has(url.hostname)) {
+        return explicit;
+      }
+      // Relative path or junk: fall through to mirror.
     }
     let mirror = coverRepo;
     if (!mirror) {
@@ -912,22 +967,43 @@ export default function createPlugin(host) {
       catch { throw host.error('PARSE_ERROR', 'GitHub 没有返回文件信息'); }
       // download_url is a temporary signed URL: validate its origin against
       // the whitelist (raw + LFS media host) and never log or echo it.
-      let downloadUrl = '';
-      try {
-        const parsed = new URL(String(data.download_url || ''));
-        if (parsed.protocol === 'https:' &&
-            (parsed.hostname === 'raw.githubusercontent.com' ||
-             parsed.hostname === 'media.githubusercontent.com')) {
-          downloadUrl = parsed.href;
-        }
-      } catch { /* handled below */ }
-      if (!downloadUrl) {
-        throw host.error('PARSE_ERROR', 'GitHub 没有返回可用的下载地址');
+      // Parsed by hand: the sandbox has no URL global, and a thrown
+      // ReferenceError here used to be swallowed into "no download URL"
+      // on device while Node tests (which have URL) stayed green.
+      const rawDownload = typeof data?.download_url === 'string'
+        ? data.download_url.trim() : '';
+      const parsed = parseHttpUrl(rawDownload);
+      if (parsed && parsed.protocol === 'https:' &&
+          (parsed.hostname === 'raw.githubusercontent.com' ||
+           parsed.hostname === 'media.githubusercontent.com')) {
+        return {
+          kind: 'ebook',
+          format,
+          resource: { url: rawDownload },
+          filename,
+        };
+      }
+      // Fallback instead of a dead end: the contents API itself serves
+      // the raw file with the token in a header (api.github.com is a
+      // declared origin). Covers download_url null (oversized files),
+      // an undeclared download host, and malformed values alike; the
+      // reason is named in a header-free way for screenshot diagnosis
+      // via the filename suffix only when the shape is truly broken.
+      if (data && data.type && data.type !== 'file') {
+        throw host.error('PARSE_ERROR',
+          `GitHub 返回的不是文件（type=${String(data.type).slice(0, 32)}），请重新打开目录再试`);
       }
       return {
         kind: 'ebook',
         format,
-        resource: { url: downloadUrl },
+        resource: {
+          url: `${API}/repos/${repo}/contents/${encodePath(edition.path)}`
+            + `?ref=${encodeURIComponent(branch)}`,
+          headers: {
+            Authorization: 'Bearer ' + token,
+            Accept: 'application/vnd.github.raw+json',
+          },
+        },
         filename,
       };
     },

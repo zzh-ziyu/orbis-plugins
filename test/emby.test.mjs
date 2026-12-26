@@ -139,7 +139,7 @@ function mockHost({
 
 test('emby plugin manifest and methods validate', () => {
   validateManifest(manifest, {unrestricted: true});
-  assert.equal(manifest.version, '0.1.6');
+  assert.equal(manifest.version, '0.1.7');
   assert.deepEqual(manifest.permissions.network.origins, ['https://c2.zdz.plus']);
   assert.match(manifest.description, /信任模式/);
   assert.match(manifest.description, /仅登录时回退/);
@@ -164,7 +164,7 @@ test('emby login, browse, detail, chapters, resolve, favorites', async () => {
     'http://192.168.1.10:8096/emby/Users/AuthenticateByName'));
   // Per-install random DeviceId, Version matches the manifest.
   assert.match(host.calls[0].headers['X-Emby-Authorization'],
-    /DeviceId="orbis-[^"]+", Version="0\.1\.6"/);
+    /DeviceId="orbis-[^"]+", Version="0\.1\.7"/);
   assert.doesNotMatch(host.calls[0].headers['X-Emby-Authorization'],
     /orbis-emby-plugin/);
 
@@ -269,7 +269,7 @@ test('loginUi and settings show the effective server address', async () => {
   const unfilledByKey = Object.fromEntries(
     unfilled.fields.map((field) => [field.key, field]));
   assert.match(unfilledByKey.server.description, /未填写地址：登录时将连接默认 https:\/\/c2\.zdz\.plus/);
-  assert.match(unfilledByKey.server.description, /其它操作不会自动连接默认服务器/);
+  assert.match(unfilledByKey.server.description, /登录后浏览自动使用会话绑定的服务器/);
   assert.equal('defaultValue' in unfilledByKey.server, false);
 
   const settings = plugin.settings({settings: {server: 'https://emby.example.org'}});
@@ -484,8 +484,8 @@ test('non-login calls without settings.server never connect to the default', asy
   const host = mockHost();
   const plugin = createPlugin(host);
   const unconfigured = (error) => error.code === 'BAD_INPUT'
-    && /未配置 Emby 服务器地址/.test(error.message)
-    && /仅在登录时回退/.test(error.message);
+    && /未配置 Emby 服务器地址且没有已登录会话/.test(error.message)
+    && /先在插件里点登录/.test(error.message);
 
   await assert.rejects(plugin.latest({page: 1}), unconfigured);
   await assert.rejects(plugin.search({page: 1, query: 'x'}), unconfigured);
@@ -509,19 +509,26 @@ test('non-login calls without settings.server never connect to the default', asy
     settings: {server: ''}, values: {username: 'zhang', password: 'secret'},
   });
   assert.equal(login.server, 'https://c2.zdz.plus');
-  assert.match(login.message, /请在插件设置把服务器地址填为 https:\/\/c2\.zdz\.plus/);
+  assert.match(login.message, /浏览会自动使用会话绑定的 https:\/\/c2\.zdz\.plus/);
   assert.ok(host.calls[0].url.startsWith(
     'https://c2.zdz.plus/emby/Users/AuthenticateByName'));
 
-  // Even with that session stored, an empty address does not reconnect
-  // to the default; explicitly filling it in works.
-  const callsAfterLogin = host.calls.length;
+  // Device regression: after logging in via the default address, an
+  // empty settings.server (or no settings at all) reuses the session's
+  // bound server instead of erroring as unconfigured.
+  const latestEmpty = await plugin.latest({page: 1, settings: {server: ''}});
+  assert.equal(latestEmpty.items.length, 2);
+  const latestNoSettings = await plugin.latest({page: 1});
+  assert.equal(latestNoSettings.items.length, 2);
+  const boundProfile = await plugin.profile({settings: {server: ''}});
+  assert.equal(boundProfile.loggedIn, true);
+  assert.equal(boundProfile.server, 'https://c2.zdz.plus');
+
+  // Filling a different address still invalidates the old session
+  // instead of sending its token to the new server.
   await assert.rejects(
-    plugin.latest({page: 1, settings: {server: ''}}), unconfigured);
-  assert.equal(host.calls.length, callsAfterLogin);
-  const latest = await plugin.latest(
-    {page: 1, settings: {server: 'https://c2.zdz.plus'}});
-  assert.equal(latest.items.length, 2);
+    plugin.latest({page: 1, settings: {server: 'https://other.example.org'}}),
+    (error) => error.code === 'AUTH_REQUIRED' && /旧登录会话已失效/.test(error.message));
 });
 
 test('local pagination caches a full set returned on page 1', async () => {
@@ -782,4 +789,36 @@ test('storage.get returning a parsed object still yields the session', async () 
   assert.equal(profile.username, 'Zhang');
   const latest = await second.latest({page: 1, settings});
   assert.equal(latest.items.length, 2);
+});
+
+// --- 0.1.7 device regression: sandbox has no URL global ---
+test('login/latest/resolve work with no URL global', async () => {
+  const savedUrl = globalThis.URL;
+  const savedParams = globalThis.URLSearchParams;
+  delete globalThis.URL;
+  delete globalThis.URLSearchParams;
+  try {
+    const host = mockHost();
+    const plugin = createPlugin(host);
+    const login = await plugin.login({
+      settings: {server: ''}, values: {username: 'zhang', password: 'secret'},
+    });
+    assert.equal(login.server, 'https://c2.zdz.plus');
+    const latest = await plugin.latest({page: 1, settings: {server: ''}});
+    assert.equal(latest.items.length, 2);
+    const resolved = await plugin.resolve(
+      {itemId: '101', chapterId: '101', settings: {server: ''}});
+    assert.ok(resolved.sources.length > 0);
+    // Bare LAN host + port parsing without URL.
+    const lan = createPlugin(mockHost());
+    const lanLogin = await lan.login({
+      settings: {server: '192.168.1.10:8096'},
+      values: {username: 'zhang', password: 'secret'},
+    }).catch((error) => error);
+    assert.match(String(lanLogin.message || lanLogin.server || ''),
+      /192\.168\.1\.10:8096|信任模式/);
+  } finally {
+    globalThis.URL = savedUrl;
+    globalThis.URLSearchParams = savedParams;
+  }
 });

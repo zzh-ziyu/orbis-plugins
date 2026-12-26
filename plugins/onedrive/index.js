@@ -110,16 +110,24 @@ export default function createPlugin(host) {
 
   function config(input = {}, { requireClient = true } = {}) {
     const settings = input?.settings || {};
-    const clientId = cleanPasted(settings.clientId);
+    // Settings may not be passed at all (host-dependent) or Client ID may
+    // be blank after a device-code login: the stored session carries the
+    // binding (clientId/tenant/cloud) confirmed at login, so reuse it
+    // instead of demanding the settings again. Explicit settings always
+    // win; rootPath/refreshToken/secret only ever come from settings.
+    const bound = sessionMemo && !sessionMemo.loggedOut ? sessionMemo : null;
+    const clientId = cleanPasted(settings.clientId)
+      || cleanPasted(bound?.clientId);
     if (requireClient && !clientId) {
       throw makeError('AUTH_REQUIRED', '请先在插件设置里填写 Entra 应用的 Client ID');
     }
-    const tenant = cleanPasted(settings.tenant) || 'common';
+    const tenant = cleanPasted(settings.tenant)
+      || cleanPasted(bound?.tenant) || 'common';
     if (!/^[A-Za-z0-9][A-Za-z0-9.-]*$/.test(tenant)) {
       throw makeError('BAD_INPUT',
         '租户填写不正确：填 common、organizations、consumers、租户 ID 或租户域名');
     }
-    const cloud = text(settings.cloud) || 'global';
+    const cloud = text(settings.cloud) || text(bound?.cloud) || 'global';
     if (!CLOUDS[cloud]) {
       throw makeError('BAD_INPUT', '云环境选择不正确：global、china（世纪互联）或 usgov');
     }
@@ -436,8 +444,8 @@ export default function createPlugin(host) {
   }
 
   async function accessToken(input, forceRefresh = false) {
-    const cfg = config(input);
     const stored = await loadSession();
+    const cfg = config(input);
     const { hash, matches: hashMatches } = await resolveSettingsHash(cfg, stored);
     if (stored?.loggedOut) {
       const sameBinding = stored.clientId === cfg.clientId &&
@@ -515,6 +523,7 @@ export default function createPlugin(host) {
   // path is a Graph-relative path, or an absolute @odata.nextLink which must
   // stay on the declared Graph origin for the configured cloud.
   async function graph(input, path) {
+    await loadSession();
     const cfg = config(input);
     const graphRoot = cfg.graphBase + '/v1.0';
     let url;
@@ -1039,6 +1048,7 @@ export default function createPlugin(host) {
   }
 
   async function latestItems(input) {
+    await loadSession();
     const type = typeFilterOf(input);
     const { items, truncated } = await walk(input, null, {
       maxDepth: LATEST_MAX_DEPTH,
@@ -1081,6 +1091,7 @@ export default function createPlugin(host) {
   // session, logged out, dead authorization); network/rate-limit errors
   // still surface as themselves.
   async function profileResult(input) {
+    await loadSession();
     let cfg;
     try {
       cfg = config(input);
@@ -1356,6 +1367,7 @@ export default function createPlugin(host) {
     async latest(input) { return latestItems(input); },
 
     async search(input) {
+      await loadSession();
       if (typeof input?.query !== 'string') {
         throw makeError('BAD_INPUT', '搜索词必须是文字');
       }
@@ -1390,6 +1402,7 @@ export default function createPlugin(host) {
     },
 
     async detail(input) {
+      await loadSession();
       const cfg = config(input);
       const { ref } = parseItemId(input?.itemId);
       const item = await itemMeta(input, ref);
@@ -1421,6 +1434,7 @@ export default function createPlugin(host) {
     },
 
     async related(input) {
+      await loadSession();
       const cfg = config(input);
       const { ref } = parseItemId(input?.itemId);
       const item = await itemMeta(input, ref);
@@ -1435,6 +1449,7 @@ export default function createPlugin(host) {
     },
 
     async chapters(input) {
+      await loadSession();
       const page = pageOf(input);
       const cfg = config(input);
       const { ref } = parseItemId(input?.itemId);
@@ -1477,6 +1492,7 @@ export default function createPlugin(host) {
     },
 
     async read(input) {
+      await loadSession();
       const cfg = config(input);
       const ref = parseChapterId(input?.chapterId);
       const data = await itemMeta(input, ref, { select: false });

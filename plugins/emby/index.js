@@ -8,11 +8,13 @@
 // silently inside the sandbox.
 //
 // Credential safety:
-// - The default server is only a login-time fallback. Every other call
-//   requires settings.server to be filled in explicitly; with no address
-//   configured it errors (profile reports loggedIn:false) instead of
-//   silently connecting to the default, so a stored token or a configured
-//   API key is never sent to an address the user did not confirm.
+// - The default server is only a login-time fallback. A non-login call
+//   with no settings.server uses the server bound to the stored account
+//   session (or the API-key binding) — the address the user already
+//   confirmed at login. With neither a filled address nor a bound
+//   session it errors (profile reports loggedIn:false) instead of
+//   silently connecting to the default, so a token or API key is never
+//   sent to an address the user did not confirm.
 // - Login shows the effective server address (the one filled in settings,
 //   or the default when empty) and credentials are only sent there.
 // - An account session is bound to the server it logged in to; changing
@@ -45,7 +47,7 @@
 //   POST|DELETE /emby/Users/{userId}/FavoriteItems/{itemId}
 /** @param {import('../../../orbis-connector-starter/sdk/fanfan.d.ts').Host} host */
 export default function createPlugin(host) {
-  const VERSION = '0.1.6';
+  const VERSION = '0.1.7';
   const DEFAULT_SERVER = 'https://c2.zdz.plus';
   const PAGE_SIZE = 24;
   const CHAPTER_PAGE = 200;
@@ -83,6 +85,77 @@ export default function createPlugin(host) {
   }
 
   // --- server address parsing / trust -------------------------------------
+
+  // The Orbis sandbox is plain ECMAScript: no URL / URLSearchParams
+  // globals (contract). Parse http(s) URLs by hand; null when malformed.
+  function parseHttpUrl(raw) {
+    const match = /^([a-z][a-z0-9+.-]*):\/\/([^/?#]+)([^?#]*)(?:\?([^#]*))?(?:#([\s\S]*))?$/i
+      .exec(String(raw || '').trim());
+    if (!match) return null;
+    const protocol = match[1].toLowerCase() + ':';
+    if (protocol !== 'http:' && protocol !== 'https:') return null;
+    let authority = match[2];
+    let username = '';
+    let password = '';
+    const at = authority.lastIndexOf('@');
+    if (at >= 0) {
+      const userinfo = authority.slice(0, at);
+      authority = authority.slice(at + 1);
+      const colon = userinfo.indexOf(':');
+      username = colon >= 0 ? userinfo.slice(0, colon) : userinfo;
+      password = colon >= 0 ? userinfo.slice(colon + 1) : '';
+    }
+    let hostname = '';
+    let port = '';
+    if (authority.startsWith('[')) {
+      const close = authority.indexOf(']');
+      if (close < 0) return null;
+      hostname = authority.slice(0, close + 1).toLowerCase();
+      const rest = authority.slice(close + 1);
+      if (rest) {
+        if (!/^:\d+$/.test(rest)) return null;
+        port = rest.slice(1);
+      }
+    } else {
+      const colon = authority.lastIndexOf(':');
+      if (colon >= 0) {
+        hostname = authority.slice(0, colon).toLowerCase();
+        port = authority.slice(colon + 1);
+        if (!/^\d+$/.test(port)) return null;
+      } else {
+        hostname = authority.toLowerCase();
+      }
+    }
+    if (!hostname || /[\s\\]/.test(hostname)) return null;
+    const isDefaultPort = (protocol === 'https:' && port === '443')
+      || (protocol === 'http:' && port === '80');
+    const origin = protocol + '//' + hostname
+      + (port && !isDefaultPort ? ':' + port : '');
+    return {
+      protocol, hostname, port: isDefaultPort ? '' : port,
+      username, password,
+      pathname: match[3] || '/',
+      search: match[4] ? '?' + match[4] : '',
+      hash: match[5] ? '#' + match[5] : '',
+      origin,
+    };
+  }
+
+  function queryHas(search, key) {
+    return String(search || '').replace(/^\?/, '').split('&')
+      .some((pair) => pair.split('=')[0] === key);
+  }
+  function querySet(search, key, value) {
+    const pairs = String(search || '').replace(/^\?/, '').split('&')
+      .filter((pair) => pair && pair.split('=')[0] !== key);
+    pairs.push(key + '=' + encodeURIComponent(value));
+    return '?' + pairs.join('&');
+  }
+  function queryDelete(search, key) {
+    const pairs = String(search || '').replace(/^\?/, '').split('&')
+      .filter((pair) => pair && pair.split('=')[0] !== key);
+    return pairs.length ? '?' + pairs.join('&') : '';
+  }
 
   function isPrivateHost(hostname) {
     const h = String(hostname || '').toLowerCase()
@@ -135,10 +208,8 @@ export default function createPlugin(host) {
       const hostPart = raw.split('/')[0].split(':')[0];
       raw = (isPrivateHost(hostPart) ? 'http://' : 'https://') + raw;
     }
-    let url;
-    try {
-      url = new URL(raw);
-    } catch {
+    const url = parseHttpUrl(raw);
+    if (!url) {
       throw badInput(`Emby 服务器地址格式不对：${text(raw, 120)}`);
     }
     if (url.protocol !== 'http:' && url.protocol !== 'https:') {
@@ -187,8 +258,9 @@ export default function createPlugin(host) {
 
   function unconfiguredError() {
     const error = host.error('BAD_INPUT',
-      '未配置 Emby 服务器地址：请先在插件设置填写服务器地址。'
-      + `默认地址 ${DEFAULT_SERVER} 仅在登录时回退，其它操作不会自动连接默认服务器，`
+      '未配置 Emby 服务器地址且没有已登录会话：请先在插件里点登录'
+      + `（未填地址时登录默认连接 ${DEFAULT_SERVER}，登录后浏览会自动使用会话绑定的服务器），`
+      + '或在插件设置填写服务器地址。未登录时不会自动连接默认服务器，'
       + '以免把令牌或 API 密钥发往未确认的地址');
     error.unconfigured = true;
     return error;
@@ -272,9 +344,8 @@ export default function createPlugin(host) {
       deviceIdMemo = stored;
       return deviceIdMemo;
     }
-    const random = globalThis.crypto?.randomUUID?.()
-      || `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`
-        + `-${Math.random().toString(36).slice(2, 12)}`;
+    const random = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`
+      + `-${Math.random().toString(36).slice(2, 12)}`;
     deviceIdMemo = `orbis-${random}`;
     try { await host.storage?.set(DEVICE_ID_KEY, deviceIdMemo); } catch { /* per-run id */ }
     return deviceIdMemo;
@@ -317,13 +388,40 @@ export default function createPlugin(host) {
   // address change invalidated the account session.
   async function session(input) {
     const settings = settingsOf(input);
-    // Non-login calls require an explicitly configured server: no
-    // settings / empty address throws unconfigured instead of falling
-    // back to the default (which would send a stored token or API key
-    // to an unconfirmed address). Format/trust problems likewise throw
-    // instead of being mistaken for "not logged in".
-    const parsed = configuredServer(input);
     const stored = await storedAccountSession();
+    // Empty settings.server (including the host not passing settings at
+    // all): fall back to the server bound to the stored account session,
+    // or to the API-key binding when the configured key matches it. That
+    // address was confirmed at login / first key use, so reusing it does
+    // not send credentials anywhere new. Only with no bound session at
+    // all is this "unconfigured" — never a silent default connection.
+    if (!text(settings?.server)) {
+      if (stored) {
+        let parsed = null;
+        try { parsed = parseServer(stored.server); } catch { parsed = null; }
+        if (parsed) {
+          assertTrust(parsed);
+          return {...stored, server: parsed.base};
+        }
+      }
+      const apiKey = text(settings?.apiKey);
+      if (apiKey) {
+        const binding = await storageGetJson(API_BINDING_KEY);
+        if (binding?.server && binding.fingerprint === fingerprint(apiKey)) {
+          const parsed = parseServer(binding.server);
+          assertTrust(parsed);
+          return {
+            kind: 'apiKey', server: parsed.base, token: apiKey,
+            userId: text(settings.userId), userName: '',
+            apiKeyFingerprint: binding.fingerprint,
+          };
+        }
+      }
+      throw unconfiguredError();
+    }
+    // Format/trust problems throw instead of being mistaken for
+    // "not logged in".
+    const parsed = configuredServer(input);
     let stale = null;
     if (stored) {
       let storedBase = null;
@@ -365,7 +463,10 @@ export default function createPlugin(host) {
         + '旧登录会话已失效，请重新登录');
     }
     if (!current?.token) {
-      const where = configuredServer(input).base;
+      let where = current?.server || '';
+      if (!where) {
+        try { where = configuredServer(input).base; } catch { where = DEFAULT_SERVER; }
+      }
       throw host.error('AUTH_REQUIRED',
         `请先登录 Emby（当前服务器 ${where}）：在插件设置确认地址后点登录，`
         + '或在设置里填 API 密钥');
@@ -879,7 +980,7 @@ export default function createPlugin(host) {
         ? (info.filled
           ? `当前生效地址：${info.base}（设置中填写）。`
           : `未填写地址：登录时将连接默认 ${info.base}，`
-            + '其它操作不会自动连接默认服务器，请填好地址后再浏览。')
+            + '登录后浏览自动使用会话绑定的服务器；未登录时不会自动连接默认服务器。')
         : '';
       return {
         fields: [
@@ -900,7 +1001,7 @@ export default function createPlugin(host) {
               + '已账号登录时优先用账号（封面/播放/字幕 URL 带可撤销的用户令牌）。'
               + '警告：API 密钥模式下密钥会出现在封面/播放/字幕 URL 的 api_key 参数中，'
               + '可能随日志或分享链接泄露，建议改用账号登录。'
-              + '未填写服务器地址时密钥不会发往默认服务器。'
+              + '未填写服务器地址且密钥未绑定过服务器时，密钥不会发往默认服务器。'
               + '密钥绑定首次使用的服务器，改地址后不会发送到新服务器，'
               + '需点退出登录清除绑定后重新确认。在 Emby 后台「API 密钥」里创建。',
           },
@@ -927,8 +1028,8 @@ export default function createPlugin(host) {
           + `（${info.filled ? '设置中填写的地址' : '未填写地址，使用默认服务器'}），`
           + '用户名和密码只会发送到这个地址。'
           + (warning ? `${warning}。` : '')
-          + (info.filled ? '' : '登录后请在插件设置把这个地址填上，'
-            + '未填时浏览等操作不会自动连接默认服务器。')
+          + (info.filled ? '' : '登录后浏览会自动使用这个会话绑定的服务器，'
+            + '不用再去设置里填地址。')
           + '如这不是你的服务器，请先在插件设置里改地址再登录。';
       } else {
         tips = '将连接插件设置中的服务器地址，未填时为默认 '
@@ -980,8 +1081,7 @@ export default function createPlugin(host) {
         username: sessionMemo.userName,
         message: `已登录 ${base}（用户 ${sessionMemo.userName}）`
           + (parsed.filled ? ''
-            : `；这是未填地址时登录回退的默认服务器，请在插件设置把服务器地址填为 ${base} 后再浏览，`
-              + '未填时其它操作不会自动连接默认服务器')
+            : `；这是未填地址时登录回退的默认服务器，浏览会自动使用会话绑定的 ${base}，不用再填设置`)
           + (hasApiKey
             ? '；设置里填有 API 密钥，浏览与播放将优先使用账号令牌，密钥保留未用'
             : ''),
@@ -1001,8 +1101,8 @@ export default function createPlugin(host) {
         if (error?.unconfigured) {
           return {
             loggedIn: false,
-            message: '未配置 Emby 服务器地址：请先在插件设置填写地址'
-              + `（默认 ${DEFAULT_SERVER} 仅登录时回退，未填时不会自动连接默认服务器）`,
+            message: '未配置 Emby 服务器地址且没有已登录会话：请先点登录'
+              + `（未填地址时登录默认连接 ${DEFAULT_SERVER}），或在插件设置填写地址`,
           };
         }
         if (error?.code === 'AUTH_REQUIRED') {
@@ -1017,7 +1117,10 @@ export default function createPlugin(host) {
         }
         throw error;
       }
-      const base = configuredServer(input).base;
+      let base = current?.server || '';
+      if (!base) {
+        try { base = configuredServer(input).base; } catch { base = DEFAULT_SERVER; }
+      }
       if (!current) {
         return {
           loggedIn: false,
@@ -1371,32 +1474,31 @@ export default function createPlugin(host) {
     const raw = text(rawUrl);
     if (!raw) return null;
     let url;
-    try {
-      if (/^https?:\/\//i.test(raw)) {
-        url = new URL(raw);
-      } else if (/^[a-z][a-z0-9+.-]*:/i.test(raw)) {
-        return null;
-      } else {
-        const base = new URL(current.server);
-        const path = raw.startsWith('/')
-          ? (base.pathname && base.pathname !== '/'
-            && !raw.startsWith(base.pathname + '/')
-            ? base.pathname + raw : raw)
-          : `/emby/${raw}`;
-        url = new URL(base.origin + path);
-      }
-    } catch {
+    if (/^https?:\/\//i.test(raw)) {
+      url = parseHttpUrl(raw);
+    } else if (/^[a-z][a-z0-9+.-]*:/i.test(raw)) {
       return null;
+    } else {
+      const base = parseHttpUrl(current.server);
+      if (!base) return null;
+      const path = raw.startsWith('/')
+        ? (base.pathname && base.pathname !== '/'
+          && !raw.startsWith(base.pathname + '/')
+          ? base.pathname + raw : raw)
+        : `/emby/${raw}`;
+      url = parseHttpUrl(base.origin + path);
     }
-    const serverOrigin = new URL(current.server).origin;
+    if (!url) return null;
+    const serverOrigin = parseHttpUrl(current.server)?.origin;
+    let search = url.search;
     if (url.origin === serverOrigin) {
-      if (!url.searchParams.has('api_key')) {
-        url.searchParams.set('api_key', current.token);
+      if (!queryHas(search, 'api_key')) {
+        search = querySet(search, 'api_key', current.token);
       }
     } else {
-      url.searchParams.delete('api_key');
+      search = queryDelete(search, 'api_key');
     }
-    return url.toString();
+    return url.origin + url.pathname + search + url.hash;
   }
 
   async function setFavorite(input, expected) {

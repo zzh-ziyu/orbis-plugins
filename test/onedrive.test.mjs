@@ -50,6 +50,10 @@ function mockHost() {
         return { status: 200, headers: {}, body: JSON.stringify({
           ...txt, '@microsoft.graph.downloadUrl': 'https://abc.files.1drv.com/y4mTemporaryDownloadToken' }) };
       }
+      if (url.includes('/me?')) {
+        return { status: 200, headers: {}, body: JSON.stringify({
+          id: 'user-1', displayName: 'Zhang', userPrincipalName: 'zhang@example.com' }) };
+      }
       if (url.includes('/search(')) {
         return { status: 200, headers: {}, body: JSON.stringify({ value: [txt, cbz] }) };
       }
@@ -179,10 +183,10 @@ const tokenOk = { status: 200, headers: {}, body: JSON.stringify({
 const json = (value, status = 200, headers = {}) =>
   ({ status, headers, body: JSON.stringify(value) });
 
-test('manifest declares download/device-login origins and accountProfile, version 0.2.2', () => {
+test('manifest declares download/device-login origins and accountProfile, version 0.2.3', () => {
   const manifest = JSON.parse(readFileSync(
     new URL('../plugins/onedrive/manifest.json', import.meta.url), 'utf8'));
-  assert.equal(manifest.version, '0.2.2');
+  assert.equal(manifest.version, '0.2.3');
   for (const origin of ['https://*.1drv.com', 'https://*.livefilestore.com',
     'https://1drv.ms', 'https://onedrive.com', 'https://microsoft.com',
     'https://graph.microsoft.com', 'https://login.microsoftonline.com',
@@ -892,4 +896,20 @@ test('storage.get returning a parsed object (or null) still loads the session', 
   nullHost.storage.get = async () => null;
   const plugin2 = createPlugin(nullHost);
   assert.equal((await plugin2.profile({ settings: { clientId: 'client-1' } })).loggedIn, false);
+});
+
+// --- 0.2.3: settings not passed reuses the stored session binding ---
+test('onedrive 0.2.3: latest/profile work with no settings after login', async () => {
+  const host = mockHost();
+  const plugin = createPlugin(host);
+  const first = await plugin.latest({ ...input, page: 1 });
+  assert.equal(first.items.length, 3);
+  // Cold instance, same storage: no settings at all.
+  const cold = createPlugin(host);
+  // No clientId anywhere in settings: binding comes from stored session.
+  const latest = await cold.latest(
+    { page: 1, settings: { rootPath: 'Archive/04_阅读' } });
+  assert.equal(latest.items.length, 3);
+  const profile = await cold.profile({});
+  assert.equal(profile.loggedIn, true);
 });

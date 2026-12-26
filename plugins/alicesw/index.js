@@ -1,4 +1,4 @@
-// 爱丽丝书屋 (alicesw) Orbis plugin. Version 0.1.8.
+// 爱丽丝书屋 (alicesw) Orbis plugin. Version 0.1.9.
 //
 // Site API (verified 2026-12-25 against www.alicesw.homes):
 //   GET  /api/v1/books?page&page_size&sort&keyword&category_id&tag&status
@@ -175,6 +175,7 @@ export default function createPlugin(host) {
   // later edits the settings tokens, the new settings win.
   let sessionMemo = null;
   let sessionMemoSettingsHash = null; // settings hash the memo was built under
+  let sessionMemoSettingsPassed = null; // whether settings were passed then
   // {settingsHash, unknown, sessionHash, observedHash} tombstone, in-memory.
   // It suppresses only the session/tokens present at logout: a different
   // token filled in afterwards clears it (see loadSession).
@@ -194,6 +195,15 @@ export default function createPlugin(host) {
     const {access, refresh} = settingsTokens(input);
     if (!access && !refresh) return '';
     return `${fingerprint(access)}:${fingerprint(refresh)}`;
+  }
+
+  // The host may call methods without passing settings at all. That is
+  // "unknown", not "user cleared the tokens": a stored login session
+  // must survive it. Only a settings object that is present (even with
+  // empty token fields) counts as the user having cleared/changed them.
+  function settingsPassed(input) {
+    return Boolean(input && typeof input === 'object'
+      && input.settings && typeof input.settings === 'object');
   }
 
   // host.storage.get may hand back the raw string we stored, an already
@@ -252,9 +262,11 @@ export default function createPlugin(host) {
     }
     // Compare the settings hash on every call: any change (access or
     // refresh only) invalidates the memo.
-    if (sessionMemo && sessionMemoSettingsHash === currentHash) return sessionMemo;
+    if (sessionMemo && sessionMemoSettingsHash === currentHash
+      && sessionMemoSettingsPassed === settingsPassed(input)) return sessionMemo;
     sessionMemo = null;
     sessionMemoSettingsHash = currentHash;
+    sessionMemoSettingsPassed = settingsPassed(input);
     const stored = await readStoredSession();
     if (stored?.loggedOut) {
       const suppressed = [stored.settingsHash, stored.sessionHash]
@@ -278,11 +290,13 @@ export default function createPlugin(host) {
       }
       // Different tokens since the persisted logout: tombstone is stale.
     } else if (stored?.access || stored?.refresh) {
-      const usable = stored.origin === 'login'
-        ? (stored.baseSettingsHash || '') === currentHash
-        : currentHash
-          ? stored.settingsHash === currentHash
-          : !stored.origin; // legacy login session; settings-derived ones die with their settings
+      const usable = !settingsPassed(input)
+        ? true // settings unknown: keep the stored session (see above)
+        : stored.origin === 'login'
+          ? (stored.baseSettingsHash || '') === currentHash
+          : currentHash
+            ? stored.settingsHash === currentHash
+            : !stored.origin; // legacy login session; settings-derived ones die with their settings
       if (usable) {
         sessionMemo = stored;
         return sessionMemo;
