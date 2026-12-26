@@ -175,6 +175,16 @@ export default function createPlugin(host) {
       }));
     const items = Array.isArray(data?.Items) ? data.Items : [];
     const total = Number(data?.TotalRecordCount) || items.length;
+    // Some servers ignore Limit/StartIndex and return the whole result set
+    // every time; paginate that locally instead of repeating page one.
+    if (items.length > PAGE_SIZE) {
+      const start = (pageNumber - 1) * PAGE_SIZE;
+      return {
+        items: items.slice(start, start + PAGE_SIZE)
+          .map((item) => toItem(current, item)),
+        nextPage: start + PAGE_SIZE < items.length ? pageNumber + 1 : null,
+      };
+    }
     return {
       items: items.map((item) => toItem(current, item)),
       nextPage: pageNumber * PAGE_SIZE < total ? pageNumber + 1 : null,
