@@ -1,0 +1,644 @@
+// QQ音乐 (y.qq.com) connector for Orbis.
+//
+// Verified against the live public endpoints on 2026-12-28 (unauthenticated):
+// - musicu.fcg: toplist GetAll/GetDetail, playlist plaza + CgiGetDiss,
+//   album detail/song list, song detail, vkey CgiGetVkey.
+// - c.y.qq.com: lyric query, smartbox search hints.
+// - Playback: CgiGetVkey returns a purl for free songs without login
+//   (C400 m4a / M500 128k mp3, full file, Range supported on
+//   *.tc.qq.com / *.stream.qqmusic.qq.com over HTTPS). VIP-only songs and
+//   M800 320k / F000 FLAC return result 104003 with an empty purl when not
+//   logged in as a paying member; those need the user's own QQ login cookie
+//   (web login capture or pasted cookie) and, for VIP tracks, 绿钻.
+// - Search (DoSearchForQQMusicDesktop) returned empty from the test VM's
+//   overseas IP; smartbox worked. Search falls back to smartbox when the
+//   main search returns nothing, so it still yields results anywhere.
+// No cookie/token is bundled; login state lives in the host session jar or
+// the user's own settings, never in this repository.
+/** @param {import('../../../orbis-connector-starter/sdk/fanfan.d.ts').Host} host */
+export default function createPlugin(host) {
+  const PAGE_SIZE = 30;
+  const TRACK_PAGE = 50;
+  const QUALITIES = {
+    auto: '自动',
+    flac: '无损',
+    '320': '320k',
+    '128': '128k',
+  };
+  // filename prefix -> [label, mimeType]
+  const FORMATS = {
+    F000: ['无损 FLAC', 'audio/flac'],
+    M800: ['320 kbps', 'audio/mpeg'],
+    M500: ['128 kbps', 'audio/mpeg'],
+    C400: ['AAC', 'audio/mp4'],
+  };
+  const QUALITY_ORDER = {
+    auto: ['F000', 'M800', 'M500', 'C400'],
+    flac: ['F000', 'M800', 'M500', 'C400'],
+    '320': ['M800', 'M500', 'C400'],
+    '128': ['M500', 'C400'],
+  };
+  const CATEGORIES = {
+    '10000000': '全部歌单',
+    '6': '流行',
+    '59': '甜蜜',
+  };
+
+  const rows = (v) => (Array.isArray(v) ? v : []);
+  const text = (v) => (typeof v === 'string' ? v.trim() : '');
+  const enc = (v) => encodeURIComponent(String(v));
+  const pageOf = (input) => {
+    const page = input?.page ?? 1;
+    if (!Number.isSafeInteger(page) || page < 1) throw host.error('BAD_INPUT', '页码无效');
+    return page;
+  };
+  const filterValue = (input, key) => {
+    const v = input?.filter?.[key];
+    return Array.isArray(v) ? text(v[0]) : text(v);
+  };
+
+  function cookieOf(input) {
+    const fromSettings = text(input?.settings?.cookie);
+    return fromSettings && !/[\r\n]/.test(fromSettings) ? fromSettings : '';
+  }
+  function parseCookie(cookie) {
+    const out = {};
+    for (const part of String(cookie || '').split(';')) {
+      const i = part.indexOf('=');
+      if (i > 0) out[part.slice(0, i).trim()] = part.slice(i + 1).trim();
+    }
+    return out;
+  }
+  async function sessionCookie(input) {
+    const pasted = cookieOf(input);
+    if (pasted) return pasted;
+    try {
+      return (await host.cookies.get('https://y.qq.com/')) || '';
+    } catch {
+      return '';
+    }
+  }
+  function uinOf(cookie) {
+    const map = parseCookie(cookie);
+    const raw = String(map.uin || map.qqmusic_uin || '').replace(/^o0*/, '');
+    return /^\d+$/.test(raw) ? raw : '';
+  }
+  function gtkOf(cookie) {
+    const skey = parseCookie(cookie).p_skey || parseCookie(cookie).skey || '';
+    let hash = 5381;
+    for (let i = 0; i < skey.length; i++) hash += (hash << 5) + skey.charCodeAt(i);
+    return String(hash & 0x7fffffff);
+  }
+
+  async function requestJson(url, {method = 'GET', body, cookie} = {}) {
+    const headers = {Referer: 'https://y.qq.com/'};
+    if (cookie) headers.Cookie = cookie;
+    if (body) headers['Content-Type'] = 'application/json';
+    const reply = await host.request({url, method, headers, body});
+    if (reply.status === 429) throw host.error('RATE_LIMITED', 'QQ音乐请求过于频繁，请稍后重试');
+    if (reply.status < 200 || reply.status >= 300) {
+      throw host.error('HTTP_ERROR', 'QQ音乐暂不可用（HTTP ' + reply.status + '）');
+    }
+    try {
+      return JSON.parse(reply.body);
+    } catch {
+      throw host.error('PARSE_ERROR', 'QQ音乐没有返回有效数据');
+    }
+  }
+
+  async function musicu(input, module, method, param) {
+    const cookie = await sessionCookie(input);
+    const uin = uinOf(cookie);
+    const data = await requestJson('https://u.y.qq.com/cgi-bin/musicu.fcg', {
+      method: 'POST',
+      cookie,
+      body: JSON.stringify({
+        comm: {ct: 24, cv: 0, ...(uin ? {uin: Number(uin)} : {})},
+        req: {module, method, param},
+      }),
+    });
+    const req = data?.req;
+    if (!req || typeof req !== 'object') throw host.error('PARSE_ERROR', 'QQ音乐响应缺少数据');
+    return req;
+  }
+  async function musicuData(input, module, method, param) {
+    const req = await musicu(input, module, method, param);
+    if (req.code !== 0 || !req.data) {
+      throw host.error('HTTP_ERROR', 'QQ音乐接口未完成请求（code ' + (req.code ?? '?') + '）');
+    }
+    return req.data;
+  }
+
+  function httpsUrl(url) {
+    let u = text(url);
+    if (!u) return '';
+    if (u.startsWith('http://')) u = 'https://' + u.slice(7);
+    if (!u.startsWith('https://')) return '';
+    // Only return covers on declared origins; an undeclared host makes the
+    // host reject the whole page.
+    const hostPart = u.slice(8).split('/')[0].split(':')[0].toLowerCase();
+    const allowed = ['y.qq.com', 'y.gtimg.cn', 'p.qpic.cn'].includes(hostPart) ||
+      hostPart.endsWith('.y.qq.com') || hostPart.endsWith('.gtimg.cn') ||
+      hostPart.endsWith('.qpic.cn');
+    return allowed ? u : '';
+  }
+  function albumCover(albumMid) {
+    return albumMid
+      ? {cover: {url: 'https://y.gtimg.cn/music/photo_new/T002R300x300M000' + albumMid + '.jpg'}}
+      : {};
+  }
+  function singerNames(song) {
+    return rows(song?.singer).map((s) => text(s?.name || s?.title)).filter(Boolean);
+  }
+  function songItem(song) {
+    const mid = text(song?.mid);
+    const title = text(song?.name || song?.title);
+    if (!mid || !title) return null;
+    const artists = singerNames(song);
+    const albumMid = text(song?.album?.mid);
+    return {
+      id: 'song:' + mid,
+      kind: 'song',
+      title,
+      url: 'https://y.qq.com/n/ryqq/songDetail/' + mid,
+      authors: artists,
+      ...(artists.length ? {artist: artists.join(' / ')} : {}),
+      subtitle: text(song?.album?.name || song?.album?.title),
+      description: '',
+      ...albumCover(albumMid),
+    };
+  }
+  function songChapter(song) {
+    const mid = text(song?.mid);
+    const title = text(song?.name || song?.title);
+    if (!mid || !title) return null;
+    const artists = singerNames(song);
+    const interval = Number(song?.interval);
+    const pay = song?.pay || {};
+    const vip = Number(pay.pay_play) > 0 || Number(pay.payplay) > 0;
+    return {
+      id: mid,
+      title,
+      ...(artists.length ? {artist: artists.join(' / ')} : {}),
+      ...(text(song?.album?.name) ? {album: text(song.album.name)} : {}),
+      ...(text(song?.album?.mid) ? {albumId: 'album:' + text(song.album.mid)} : {}),
+      ...(Number.isFinite(interval) && interval > 0 ? {durationMs: Math.round(interval * 1000)} : {}),
+      ...(vip ? {vip: true} : {}),
+      playable: true,
+      ...albumCover(text(song?.album?.mid)),
+    };
+  }
+  function playlistItem(p) {
+    const tid = String(p?.tid ?? p?.dissid ?? p?.id ?? '');
+    const title = text(p?.title || p?.dissname || p?.name);
+    if (!/^\d+$/.test(tid) || !title) return null;
+    const cover = httpsUrl(p?.cover_url_medium || p?.cover_url_big || p?.logo || p?.picurl);
+    const count = Number(p?.song_cnt ?? p?.songnum ?? p?.songNum);
+    return {
+      id: 'playlist:' + tid,
+      kind: 'playlist',
+      title,
+      url: 'https://y.qq.com/n/ryqq/playlist/' + tid,
+      authors: text(p?.creator_info?.nick || p?.nick || p?.nickname || p?.host_nick)
+        ? [text(p?.creator_info?.nick || p?.nick || p?.nickname || p?.host_nick)]
+        : [],
+      description: text(p?.desc).slice(0, 500),
+      ...(Number.isSafeInteger(count) && count >= 0 ? {trackCount: count} : {}),
+      ...(cover ? {cover: {url: cover}} : {}),
+    };
+  }
+  function albumItem(a) {
+    const mid = text(a?.albumMid || a?.mid);
+    const title = text(a?.albumName || a?.name || a?.title);
+    if (!mid || !title) return null;
+    const artists = rows(a?.singerList || a?.singer).map((s) => text(s?.name)).filter(Boolean);
+    const singerName = text(a?.singerName);
+    if (!artists.length && singerName) artists.push(singerName);
+    return {
+      id: 'album:' + mid,
+      kind: 'album',
+      title,
+      url: 'https://y.qq.com/n/ryqq/albumDetail/' + mid,
+      authors: artists,
+      ...(artists.length ? {artist: artists.join(' / ')} : {}),
+      description: text(a?.desc).slice(0, 500),
+      ...albumCover(mid),
+    };
+  }
+  function toplistItem(t, groupName) {
+    const topId = Number(t?.topId);
+    const title = text(t?.title);
+    if (!Number.isSafeInteger(topId) || !title) return null;
+    const cover = httpsUrl(rows(t?.song)[0]?.cover);
+    const count = Number(t?.totalNum);
+    return {
+      id: 'toplist:' + topId,
+      kind: 'playlist',
+      title,
+      url: 'https://y.qq.com/n/ryqq/toplist/' + topId,
+      authors: ['QQ音乐'],
+      subtitle: groupName || '',
+      description: text(t?.intro).replace(/<br\s*\/?>/gi, '\n').slice(0, 500),
+      ...(Number.isSafeInteger(count) && count >= 0 ? {trackCount: count} : {}),
+      ...(cover ? {cover: {url: cover}} : {}),
+    };
+  }
+  function unique(items) {
+    return Array.from(new Map(items.filter(Boolean).map((i) => [i.id, i])).values());
+  }
+  function itemKey(itemId) {
+    const m = /^(song|album|playlist|toplist|singer):(.+)$/.exec(text(itemId));
+    if (!m) throw host.error('BAD_INPUT', '作品标识无效');
+    return [m[1], m[2]];
+  }
+
+  async function toplists(input) {
+    const data = await musicuData(input, 'musicToplist.ToplistInfoServer', 'GetAll', {});
+    const out = [];
+    for (const group of rows(data.group)) {
+      for (const t of rows(group?.toplist)) out.push(toplistItem(t, text(group?.groupName)));
+    }
+    return unique(out);
+  }
+  async function plaza(input, page, categoryId) {
+    const data = await musicuData(input, 'playlist.PlayListPlazaServer', 'get_playlist_by_tag', {
+      id: Number(categoryId) || 10000000,
+      sin: (page - 1) * PAGE_SIZE,
+      size: PAGE_SIZE,
+      order: 5,
+      curPage: page,
+    });
+    const items = unique(rows(data.v_playlist).map(playlistItem));
+    const total = Number(data.total) || 0;
+    return {items, nextPage: page * PAGE_SIZE < total ? page + 1 : null};
+  }
+
+  async function searchSongs(input, query, page) {
+    const req = await musicu(input, 'music.search.SearchCgiService', 'DoSearchForQQMusicDesktop', {
+      num_per_page: PAGE_SIZE,
+      page_num: page,
+      query,
+      search_type: 0,
+    });
+    const body = req?.data?.body || {};
+    const songs = rows(body.song?.list).map(songItem);
+    const albums = rows(body.album?.list).map(albumItem);
+    const lists = rows(body.songlist?.list).map((p) =>
+      playlistItem({tid: p?.dissid ?? p?.tid, title: p?.dissname ?? p?.title, logo: p?.imgurl, song_cnt: p?.song_count}));
+    const items = unique([...songs, ...albums, ...lists]);
+    const meta = req?.data?.meta || {};
+    const more = Number(meta.nextpage) > 0 || songs.length >= PAGE_SIZE;
+    return {items, nextPage: more ? page + 1 : null};
+  }
+  async function smartbox(input, query) {
+    const cookie = await sessionCookie(input);
+    const data = await requestJson(
+      'https://c.y.qq.com/splcloud/fcgi-bin/smartbox_new.fcg?key=' + enc(query) +
+        '&g_tk=' + gtkOf(cookie) + '&format=json&inCharset=utf8&outCharset=utf-8&platform=yqq.json',
+      {cookie});
+    const d = data?.data || {};
+    const songs = rows(d.song?.itemlist).map((s) =>
+      songItem({mid: s?.mid, name: s?.name, singer: [{name: s?.singer}], album: {name: s?.album}}));
+    const albums = rows(d.album?.itemlist).map((a) =>
+      albumItem({mid: a?.mid, name: a?.name, singerName: a?.singer}));
+    const singers = rows(d.singer?.itemlist).map((s) => {
+      const mid = text(s?.mid);
+      const name = text(s?.name);
+      if (!mid || !name) return null;
+      const pic = httpsUrl(s?.pic);
+      return {
+        id: 'singer:' + mid, kind: 'singer', title: name,
+        url: 'https://y.qq.com/n/ryqq/singer/' + mid,
+        authors: [name], artist: name, description: '',
+        ...(pic ? {cover: {url: pic}} : {}),
+      };
+    });
+    return {items: unique([...songs, ...albums, ...singers]), nextPage: null};
+  }
+
+  async function songDetail(input, mid) {
+    const data = await musicuData(input, 'music.pf_song_detail_svr', 'get_song_detail_yqq', {song_mid: mid});
+    const track = data.track_info;
+    if (!track || text(track.mid) !== mid) throw host.error('NOT_FOUND', 'QQ音乐上没有找到这首歌');
+    return {track, info: data.info || {}};
+  }
+  async function playlistDetail(input, tid, begin, num) {
+    const data = await musicuData(input, 'music.srfDissInfo.DissInfo', 'CgiGetDiss', {
+      disstid: Number(tid), userinfo: 1, tag: 1, song_begin: begin, song_num: num,
+    });
+    if (!data.dirinfo) throw host.error('NOT_FOUND', 'QQ音乐上没有找到这个歌单');
+    return data;
+  }
+  async function albumDetail(input, mid) {
+    const data = await musicuData(input, 'music.musichallAlbum.AlbumInfoServer', 'GetAlbumDetail', {albumMid: mid});
+    if (!data.basicInfo) throw host.error('NOT_FOUND', 'QQ音乐上没有找到这张专辑');
+    return data;
+  }
+  async function toplistDetail(input, topId, offset, num) {
+    const data = await musicuData(input, 'musicToplist.ToplistInfoServer', 'GetDetail', {
+      topId: Number(topId), offset, num, period: '',
+    });
+    if (!data.data) throw host.error('NOT_FOUND', 'QQ音乐上没有找到这个榜单');
+    return data;
+  }
+  async function singerDetail(input, mid) {
+    const data = await musicuData(input, 'music.musichallSinger.SingerInfoInter', 'GetSingerDetail', {
+      singer_mids: [mid], ex_singer: 1, wiki_singer: 1, group_singer: 0, pic: 1, photos: 0,
+    });
+    const singer = rows(data.singer_list)[0];
+    if (!singer?.basic_info) throw host.error('NOT_FOUND', 'QQ音乐上没有找到这位歌手');
+    return singer;
+  }
+
+  async function checkProfile(input, explicitCookie) {
+    const cookie = explicitCookie ?? (await sessionCookie(input));
+    const map = parseCookie(cookie);
+    const uin = uinOf(cookie);
+    if (!uin || !(map.qm_keyst || map.qqmusic_key || map.p_skey || map.skey)) {
+      return {loggedIn: false};
+    }
+    try {
+      const data = await requestJson(
+        'https://c.y.qq.com/rsc/fcgi-bin/fcg_get_profile_homepage.fcg?cid=205360838&reqfrom=1&reqtype=0' +
+          '&hostUin=' + enc(uin) + '&sin=0&size=1&g_tk=' + gtkOf(cookie) +
+          '&format=json&inCharset=utf8&outCharset=utf-8&platform=yqq.json&needNewCode=0',
+        {cookie});
+      const creator = data?.data?.creator || {};
+      const nick = text(creator.nick || creator.nickname);
+      if (data?.code === 0 && (nick || creator.uin || data?.data?.mymusic)) {
+        return {loggedIn: true, nickname: nick || 'QQ音乐用户', uin};
+      }
+    } catch {
+      // Fall through: a present login cookie still counts as signed in for
+      // playback purposes; profile validation is best-effort.
+    }
+    return {loggedIn: true, nickname: 'QQ音乐用户', uin};
+  }
+
+  return {
+    async settings() {
+      return {items: [
+        {key: 'quality', title: '音质', type: 'radio', defaultValue: 'auto', options: QUALITIES},
+      ]};
+    },
+    async filters() {
+      return {items: {
+        channel: {title: '发现', default: 'playlist', options: {playlist: '推荐歌单', toplist: '排行榜'}},
+        category: {title: '歌单分类', default: '10000000', options: CATEGORIES},
+      }};
+    },
+    async latest(input) {
+      const page = pageOf(input);
+      if (filterValue(input, 'channel') === 'toplist') {
+        const all = await toplists(input);
+        const start = (page - 1) * PAGE_SIZE;
+        return {
+          items: all.slice(start, start + PAGE_SIZE),
+          nextPage: start + PAGE_SIZE < all.length ? page + 1 : null,
+        };
+      }
+      return plaza(input, page, filterValue(input, 'category') || '10000000');
+    },
+    async search(input) {
+      const page = pageOf(input);
+      const query = text(input?.query);
+      if (!query) return this.latest(input);
+      const result = await searchSongs(input, query, page);
+      if (result.items.length || page > 1) return result;
+      // Main search can come back empty (region/IP dependent); smartbox is
+      // the site's own suggestion endpoint and still returns matches.
+      return smartbox(input, query);
+    },
+    async detail(input) {
+      const [kind, id] = itemKey(input.itemId);
+      if (kind === 'song') {
+        const {track, info} = await songDetail(input, id);
+        const item = songItem(track);
+        const intro = text(rows(info.intro?.content)[0]?.value);
+        return {...item, description: intro.slice(0, 2000), authors: singerNames(track)};
+      }
+      if (kind === 'album') {
+        const data = await albumDetail(input, id);
+        const basic = data.basicInfo;
+        const item = albumItem({...basic, singerList: data.singer?.singerList || data.singerList});
+        const count = Number(data.totalNum ?? basic.songNum ?? basic.totalNum);
+        return {
+          ...item,
+          description: text(basic.desc).slice(0, 4000),
+          authors: item.authors.length ? item.authors : ['QQ音乐'],
+          ...(Number.isSafeInteger(count) && count >= 0 ? {trackCount: count} : {}),
+        };
+      }
+      if (kind === 'playlist') {
+        const data = await playlistDetail(input, id, 0, 1);
+        const dir = data.dirinfo;
+        const item = playlistItem({...dir, tid: dir.id, title: dir.title, songnum: dir.songnum});
+        return {...item, description: text(dir.desc).slice(0, 4000), authors: item.authors.length ? item.authors : ['QQ音乐']};
+      }
+      if (kind === 'toplist') {
+        const data = await toplistDetail(input, id, 0, 1);
+        const item = toplistItem({...data.data, song: rows(data.songInfoList).map((s) => ({cover: ''}))}, '');
+        const cover = albumCover(text(rows(data.songInfoList)[0]?.album?.mid));
+        return {
+          ...item,
+          description: text(data.data.intro).replace(/<br\s*\/?>/gi, '\n').slice(0, 4000),
+          authors: ['QQ音乐'],
+          ...cover,
+        };
+      }
+      const singer = await singerDetail(input, id);
+      const basic = singer.basic_info;
+      const pic = basic.singer_pmid
+        ? 'https://y.gtimg.cn/music/photo_new/T001R300x300M000' + basic.singer_pmid + '.jpg'
+        : '';
+      return {
+        id: 'singer:' + id, kind: 'singer', title: text(basic.name),
+        url: 'https://y.qq.com/n/ryqq/singer/' + id,
+        authors: [text(basic.name)], artist: text(basic.name),
+        description: text(singer.ex_info?.desc).slice(0, 4000),
+        ...(pic ? {cover: {url: pic}} : {}),
+      };
+    },
+    async chapters(input) {
+      const [kind, id] = itemKey(input.itemId);
+      const page = pageOf(input);
+      const offset = (page - 1) * TRACK_PAGE;
+      if (kind === 'song') {
+        if (page > 1) return {items: [], nextPage: null};
+        const {track} = await songDetail(input, id);
+        const chapter = songChapter(track);
+        return {items: chapter ? [chapter] : [], nextPage: null};
+      }
+      if (kind === 'album') {
+        const data = await musicuData(input, 'music.musichallAlbum.AlbumSongList', 'GetAlbumSongList', {
+          albumMid: id, begin: offset, num: TRACK_PAGE, order: 2,
+        });
+        const items = unique(rows(data.songList).map((row) => songChapter(row?.songInfo || row)));
+        const total = Number(data.totalNum) || 0;
+        return {items, nextPage: offset + TRACK_PAGE < total ? page + 1 : null};
+      }
+      if (kind === 'playlist') {
+        const data = await playlistDetail(input, id, offset, TRACK_PAGE);
+        const items = unique(rows(data.songlist).map(songChapter));
+        const total = Number(data.total_song_num ?? data.dirinfo?.songnum) || 0;
+        return {items, nextPage: offset + TRACK_PAGE < total ? page + 1 : null};
+      }
+      if (kind === 'toplist') {
+        const data = await toplistDetail(input, id, offset, TRACK_PAGE);
+        const items = unique(rows(data.songInfoList).map(songChapter));
+        const total = Number(data.data?.totalNum) || items.length;
+        return {items, nextPage: offset + TRACK_PAGE < total ? page + 1 : null};
+      }
+      // Singer: no stable public song-list module; use search by name and
+      // keep only tracks credited to this singer when mids are present.
+      if (page > 1) return {items: [], nextPage: null};
+      const singer = await singerDetail(input, id);
+      const name = text(singer.basic_info.name);
+      const req = await musicu(input, 'music.search.SearchCgiService', 'DoSearchForQQMusicDesktop', {
+        num_per_page: TRACK_PAGE, page_num: 1, query: name, search_type: 0,
+      });
+      let songs = rows(req?.data?.body?.song?.list);
+      const credited = songs.filter((s) => rows(s?.singer).some((x) => text(x?.mid) === id));
+      if (credited.length) songs = credited;
+      if (!songs.length) {
+        const box = await smartbox(input, name);
+        return {
+          items: box.items.filter((i) => i.kind === 'song').map((i) => ({
+            id: i.id.slice(5), title: i.title, artist: i.artist, playable: true,
+            ...(i.cover ? {cover: i.cover} : {}),
+          })),
+          nextPage: null,
+        };
+      }
+      return {items: unique(songs.map(songChapter)), nextPage: null};
+    },
+    async resolve(input) {
+      const [, itemMid] = itemKey(input.itemId);
+      const mid = text(input.chapterId) || itemMid;
+      if (!/^[A-Za-z0-9]{10,20}$/.test(mid)) throw host.error('BAD_INPUT', '曲目标识无效');
+      const {track} = await songDetail(input, mid);
+      const mediaMid = text(track.file?.media_mid) || mid;
+      const quality = Object.hasOwn(QUALITY_ORDER, input?.settings?.quality)
+        ? input.settings.quality : 'auto';
+      const order = QUALITY_ORDER[quality];
+      const cookie = await sessionCookie(input);
+      const uin = uinOf(cookie);
+      const guid = String(1000000000 + Math.floor(Math.random() * 9000000000));
+      const data = await musicuData(input, 'vkey.GetVkeyServer', 'CgiGetVkey', {
+        guid,
+        songmid: order.map(() => mid),
+        songtype: order.map(() => 0),
+        uin: uin || '0',
+        loginflag: 1,
+        platform: '20',
+        filename: order.map((prefix) => prefix + mediaMid + (prefix === 'F000' ? '.flac' : prefix === 'C400' ? '.m4a' : '.mp3')),
+      });
+      const byPrefix = {};
+      for (const info of rows(data.midurlinfo)) {
+        const filename = text(info?.filename);
+        const prefix = filename.slice(0, 4);
+        if (text(info?.purl)) byPrefix[prefix] = text(info.purl);
+      }
+      const chosen = order.find((prefix) => byPrefix[prefix]);
+      if (!chosen) {
+        throw host.error('VIP_REQUIRED',
+          'QQ音乐未返回播放地址：这首歌需要登录或绿钻会员。请在插件里网页登录 QQ音乐（VIP 歌曲需绿钻）后再播。');
+      }
+      let sipHost = 'aqqmusic.tc.qq.com';
+      for (const sip of rows(data.sip)) {
+        const m = /^https?:\/\/([a-z0-9.-]+)\//i.exec(text(sip));
+        if (m && (m[1].endsWith('.tc.qq.com') || m[1].endsWith('.stream.qqmusic.qq.com'))) {
+          sipHost = m[1];
+          break;
+        }
+      }
+      const [label, mimeType] = FORMATS[chosen];
+      return {
+        kind: 'audio',
+        sources: [{
+          id: chosen.toLowerCase(),
+          label,
+          mimeType,
+          url: 'https://' + sipHost + '/' + byPrefix[chosen],
+          headers: {Referer: 'https://y.qq.com/'},
+          expiresAt: Date.now() + 2 * 60 * 60 * 1000,
+        }],
+      };
+    },
+    async lyrics(input) {
+      const [, itemMid] = itemKey(input.itemId);
+      const mid = text(input.chapterId) || itemMid;
+      const cookie = await sessionCookie(input);
+      const data = await requestJson(
+        'https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg?songmid=' + enc(mid) +
+          '&format=json&nobase64=1&g_tk=' + gtkOf(cookie) +
+          '&inCharset=utf8&outCharset=utf-8&platform=yqq.json',
+        {cookie});
+      const lyric = text(data?.lyric);
+      const trans = text(data?.trans);
+      if (!lyric) return {format: 'lrc', text: '', instrumental: true};
+      return {
+        format: 'lrc',
+        text: lyric.slice(0, 262144),
+        ...(trans ? {translation: trans.slice(0, 262144)} : {}),
+        instrumental: false,
+      };
+    },
+    async loginUi() {
+      return {
+        webLoginUrl: 'https://y.qq.com/',
+        captureWebCookies: true,
+        requiredCookies: ['qm_keyst', 'qqmusic_key'],
+        requireAnyCookie: true,
+        cookieProbeUrls: ['https://y.qq.com/'],
+        fields: [
+          {key: 'cookie', label: 'Cookie', type: 'password', secret: true},
+        ],
+        tips: '网页登录 QQ音乐后返回。免费歌不登录可播 128k；320k、无损、VIP 需绿钻。',
+      };
+    },
+    async login(values) {
+      const cookie = text(values?.cookie);
+      if (!cookie || /[\r\n]/.test(cookie)) return {success: false};
+      const profile = await checkProfile(values, cookie);
+      return profile.loggedIn ? {success: true, session: {cookie}} : {success: false};
+    },
+    async profile(input) {
+      const p = await checkProfile(input);
+      return p.loggedIn ? {loggedIn: true, nickname: p.nickname} : {loggedIn: false};
+    },
+    async accountProfile(input) {
+      const p = await checkProfile(input);
+      return p.loggedIn
+        ? {signedIn: true, displayName: p.nickname, handle: p.uin ? 'QQ ' + p.uin : undefined}
+        : {signedIn: false};
+    },
+    async library(input) {
+      const page = pageOf(input);
+      const cookie = await sessionCookie(input);
+      const uin = uinOf(cookie);
+      if (!uin) throw host.error('AUTH_REQUIRED', '请先在插件里网页登录 QQ音乐，再看我的歌单');
+      const data = await requestJson(
+        'https://c.y.qq.com/rsc/fcgi-bin/fcg_get_profile_homepage.fcg?cid=205360838&reqfrom=1&reqtype=0' +
+          '&hostUin=' + enc(uin) + '&sin=' + (page - 1) * PAGE_SIZE + '&size=' + PAGE_SIZE +
+          '&g_tk=' + gtkOf(cookie) + '&format=json&inCharset=utf8&outCharset=utf-8&platform=yqq.json&needNewCode=0',
+        {cookie});
+      const mine = rows(data?.data?.mymusic);
+      const items = unique(mine.map((p) => playlistItem({
+        tid: p?.id ?? p?.dissid ?? p?.tid,
+        title: p?.title ?? p?.dissname ?? p?.name,
+        logo: p?.picurl ?? p?.logo ?? p?.cover,
+        songnum: p?.songnum ?? p?.song_cnt,
+        nick: data?.data?.creator?.nick,
+      })));
+      if (!items.length && page === 1) {
+        throw host.error('AUTH_REQUIRED', '没有读到我的歌单：登录可能已失效，请重新网页登录 QQ音乐');
+      }
+      return {items, nextPage: mine.length >= PAGE_SIZE ? page + 1 : null};
+    },
+    async logout() {
+      try { await host.cookies.clear('https://y.qq.com/'); } catch { /* best effort */ }
+      return {ok: true};
+    },
+  };
+}
