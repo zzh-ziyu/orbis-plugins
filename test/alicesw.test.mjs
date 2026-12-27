@@ -219,7 +219,7 @@ const emptyBooksPage = () => jsonResp(
   {total: 0, page: 1, page_size: 24, total_pages: 0, books: []});
 
 test('alicesw 0.1.7: custom domain whitelist, tokens never leave declared hosts', async () => {
-  assert.equal(manifest.version, '0.1.10');
+  assert.equal(manifest.version, '0.1.11');
   const host = hostWith(() => emptyBooksPage());
   const plugin = createPlugin(host);
   for (const bad of [
@@ -1383,4 +1383,85 @@ test('alicesw 0.1.9: profile/library survive missing settings, cleared settings 
   // Settings present but tokens cleared: that IS a logout signal.
   const cleared = await plugin.profile({settings: {accessToken: '', refreshToken: ''}});
   assert.equal(cleared.loggedIn, false);
+});
+// --- 0.1.11: guided paste login (web entry + bookmarklet tips, no fake
+// cookie login; combined two-token paste is split) ---
+test('alicesw 0.1.11: loginUi guided paste shape follows the chosen domain', async () => {
+  const plugin = createPlugin(mockHost());
+  const ui = await plugin.loginUi({});
+  validateResult('loginUi', ui, manifest);
+  assert.equal(ui.webLoginUrl, 'https://www.alicesw.com/login');
+  // No fake web login: cookie capture off, no required cookies/probes.
+  assert.equal(ui.captureWebCookies, false);
+  assert.equal(ui.requiredCookies, undefined);
+  assert.equal(ui.cookieProbeUrls, undefined);
+  assert.deepEqual(ui.fields.map((f) => f.key), ['accessToken', 'refreshToken']);
+  assert.ok(ui.fields.every((f) => f.secret === true));
+  // Tips: phone-browser steps + bookmarklet copying both tokens.
+  assert.match(ui.tips, /手机浏览器/);
+  assert.match(ui.tips, /javascript:prompt\(/);
+  assert.match(ui.tips, /localStorage\.getItem\('access_token'\)/);
+  assert.match(ui.tips, /localStorage\.getItem\('refresh_token'\)/);
+  assert.match(ui.tips, /整段粘贴到 access_token 框/);
+  // Entry follows mirror preset and declared custom domain.
+  const mirror = await plugin.loginUi(
+    {settings: {site: 'https://www.alicesw5.homes'}});
+  assert.equal(mirror.webLoginUrl, 'https://www.alicesw5.homes/login');
+  assert.match(mirror.tips, /https:\/\/www\.alicesw5\.homes/);
+  const custom = await plugin.loginUi(
+    {settings: {customSite: 'alicesw7.homes'}});
+  assert.equal(custom.webLoginUrl, 'https://alicesw7.homes/login');
+  // Undeclared domain is rejected before any entry is offered.
+  await assert.rejects(
+    () => plugin.loginUi({settings: {customSite: 'evil.example.com'}}),
+    (error) => error.code === 'BAD_INPUT');
+});
+
+test('alicesw 0.1.11: combined paste splits, login validates and profiles', async () => {
+  const host = mockHost();
+  const plugin = createPlugin(host);
+  // Bookmarklet output: "<access> <refresh>" in the access field alone.
+  const login = await plugin.login({accessToken: 'good-token refresh-xyz'});
+  validateResult('login', login, manifest);
+  assert.equal(login.loggedIn, true);
+  assert.equal(login.nickname, '主人');
+  assert.ok(host.calls.some((call) => call.url.includes('/users/me')
+    && call.headers.Authorization === 'Bearer good-token'));
+  const profile = await plugin.profile({});
+  assert.equal(profile.loggedIn, true);
+  assert.equal(profile.nickname, '主人');
+  const library = await plugin.library({page: 1});
+  assert.equal(library.items[0].title, '测试书');
+  // Stored session carries the split refresh token for auto-renewal.
+  const stored = JSON.parse(host.store.get('alicesw.session'));
+  assert.equal(stored.access, 'good-token');
+  assert.equal(stored.refresh, 'refresh-xyz');
+});
+
+test('alicesw 0.1.11: JSON paste and settings combined paste; bad token located', async () => {
+  const host = mockHost();
+  const plugin = createPlugin(host);
+  const login = await plugin.login({
+    accessToken: '{"access_token":"good-token","refresh_token":"r-1"}'});
+  assert.equal(login.loggedIn, true);
+  assert.equal(JSON.parse(host.store.get('alicesw.session')).refresh, 'r-1');
+
+  // Settings paste of both tokens in the access field works the same.
+  const host2 = mockHost();
+  const plugin2 = createPlugin(host2);
+  const profile = await plugin2.profile(
+    {settings: {accessToken: 'good-token r-2', refreshToken: ''}});
+  assert.equal(profile.loggedIn, true);
+  assert.ok(host2.calls.some((call) => call.url.includes('/users/me')
+    && call.headers.Authorization === 'Bearer good-token'));
+
+  // Invalid pasted token: login rejects with a locatable auth error and
+  // does not claim success.
+  const plugin3 = createPlugin(mockHost());
+  await assert.rejects(() => plugin3.login({accessToken: 'wrong-token'}),
+    (error) => error.code === 'AUTH_REQUIRED');
+  assert.equal((await plugin3.profile({})).loggedIn, false);
+  // Bad pair: refresh attempt fails distinctly, never as a missing book.
+  await assert.rejects(() => plugin3.login({accessToken: 'wrong-token r-3'}),
+    (error) => /令牌续期失败/.test(error.message));
 });

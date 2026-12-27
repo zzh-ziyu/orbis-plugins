@@ -1,4 +1,4 @@
-// 爱丽丝书屋 (alicesw) Orbis plugin. Version 0.1.9.
+// 爱丽丝书屋 (alicesw) Orbis plugin. Version 0.1.11.
 //
 // Site API (verified 2026-12-25 against www.alicesw.homes):
 //   GET  /api/v1/books?page&page_size&sort&keyword&category_id&tag&status
@@ -13,9 +13,13 @@
 // Login note: the site logs in with email+password+image captcha and keeps
 // tokens in browser localStorage (access_token / refresh_token), so Orbis
 // cookie capture cannot see them and the captcha image is only returned as
-// a data URI from a POST, which login fields cannot display. The plugin
-// therefore takes the tokens directly (settings or the login form) and
-// refreshes them itself.
+// a data URI from a POST, which login fields cannot display. A pure web
+// login would therefore be fake (the only cookie is a login flag, the API
+// answers 401 to it), so loginUi is guided paste instead: a site login-page
+// entry (webLoginUrl, captureWebCookies off, no requiredCookies) plus token
+// fields and step-by-step tips, including a bookmarklet that copies both
+// tokens at once. The plugin takes the tokens directly (login form or
+// settings, one shared session store) and refreshes them itself.
 //
 // Security note (0.1.7 audit): a custom domain is only accepted when it
 // matches a host pattern declared in manifest.json (alicesw.com and its
@@ -184,11 +188,46 @@ export default function createPlugin(host) {
   // already in flight cannot resurrect the session when it completes.
   let sessionGeneration = 0;
 
-  function settingsTokens(input) {
-    return {
-      access: text(input?.settings?.accessToken),
-      refresh: text(input?.settings?.refreshToken),
+  // Guided paste: the bookmarklet in the login tips copies BOTH tokens in
+  // one go ("<access> <refresh>"), so accept a combined paste in the
+  // access field (whitespace/comma separated, or a JSON object with
+  // access_token/refresh_token keys) and split it here. Tokens themselves
+  // never contain whitespace. An explicitly filled refresh field wins.
+  function normalizeTokens(accessRaw, refreshRaw) {
+    let access = text(accessRaw);
+    let refresh = text(refreshRaw);
+    const fromJson = (raw) => {
+      if (!raw.startsWith('{')) return null;
+      try {
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== 'object') return null;
+        return {
+          access: text(parsed.access_token || parsed.accessToken),
+          refresh: text(parsed.refresh_token || parsed.refreshToken),
+        };
+      } catch { return null; }
     };
+    const json = fromJson(access) || fromJson(refresh);
+    if (json && (json.access || json.refresh)) {
+      access = json.access || access;
+      refresh = refresh && !refresh.startsWith('{') ? refresh : json.refresh;
+    }
+    const parts = access.split(/[\s,;]+/).filter(Boolean)
+      .map((part) => part.replace(/^["']|["']$/g, ''));
+    if (parts.length > 1) {
+      access = parts[0];
+      if (!refresh) refresh = parts[1];
+    } else if (parts.length === 1) {
+      access = parts[0];
+    }
+    const refreshParts = refresh.split(/[\s,;]+/).filter(Boolean);
+    if (refreshParts.length > 1) refresh = refreshParts[0];
+    return {access, refresh};
+  }
+
+  function settingsTokens(input) {
+    return normalizeTokens(
+      input?.settings?.accessToken, input?.settings?.refreshToken);
   }
 
   function settingsHashOf(input) {
@@ -510,7 +549,10 @@ export default function createPlugin(host) {
         try {
           throwForResult(result, 'refresh_token 无效或已过期，请重新从浏览器复制');
         } catch (error) {
-          if (error.code === 'HTTP_ERROR' || error.code === 'PARSE_ERROR') {
+          if (error.code === 'NOT_FOUND') {
+            // A 404 here is the refresh endpoint, not a missing book.
+            error.message = '令牌续期失败：站点续期接口返回 404，稍后再试或重新复制令牌';
+          } else if (error.code === 'HTTP_ERROR' || error.code === 'PARSE_ERROR') {
             error.message = `令牌续期失败：${error.message}`;
           }
           throw error;
@@ -1256,24 +1298,46 @@ export default function createPlugin(host) {
           },
           {
             key: 'accessToken', title: 'access_token', type: 'secret', secret: true,
-            description: '可选。浏览器登录爱丽丝书屋后，在开发者工具的 localStorage 里复制 access_token 填这里，书架和登录后章节才能用。不填也能浏览、搜索和读免费章节。',
+            description: '可选，书架和登录后章节才需要。推荐点插件「登录」按引导粘贴（有站点入口和手机复制令牌的步骤）；也可以把两个令牌整段粘到这里，插件会自动拆分。登录表单和这里共用同一份登录状态，填一处即可。不填也能浏览、搜索和读免费章节。',
           },
           {
             key: 'refreshToken', title: 'refresh_token', type: 'secret', secret: true,
-            description: '可选，和 access_token 一起复制。填了之后令牌过期插件会自动续期，不用反复粘贴。',
+            description: '可选，和 access_token 一起复制（整段粘到上面时这里可空）。填了之后令牌过期插件会自动续期，不用反复粘贴。',
           },
         ],
       };
     },
 
     async loginUi(input) {
+      // Guided paste, not web login: the site keeps its tokens in browser
+      // localStorage and the API only accepts Bearer tokens, so capturing
+      // cookies after an in-app web login would fake a login that then
+      // 401s everywhere. webLoginUrl is only an entry to the site login
+      // page (follows the chosen mirror/custom domain); cookie capture
+      // stays off and no cookie is required. The bookmarklet below runs
+      // in the user's own phone browser on the logged-in site page and
+      // shows both tokens in one prompt to copy; login() splits the
+      // combined paste. (Chrome Android strips "javascript:" pasted
+      // into the address bar, hence the bookmark route; the in-app
+      // webview's localStorage cannot be read back, so the copy step
+      // must happen in the phone browser, same domain.)
+      const site = base(input);
       return {
-        webLoginUrl: base(input) + '/login',
+        webLoginUrl: site + '/login',
+        captureWebCookies: false,
         fields: [
-          {key: 'accessToken', label: 'access_token', type: 'password', secret: true},
-          {key: 'refreshToken', label: 'refresh_token（可选）', type: 'password', secret: true},
+          {key: 'accessToken', label: 'access_token（两个令牌可整段粘这里）', type: 'password', secret: true},
+          {key: 'refreshToken', label: 'refresh_token（可选，整段粘时可空）', type: 'password', secret: true},
         ],
-        tips: '站点登录带图片验证码且令牌存在浏览器 localStorage 里，插件没法直接接管登录表单。先在浏览器登录爱丽丝书屋，从 localStorage 复制 access_token（和 refresh_token）填到这里或插件设置里；只浏览和读免费章节不用填。',
+        tips: [
+          '书架和登录后章节需要账号令牌。站点令牌只存在浏览器里，插件没法替你登录，要复制一次；只浏览和读免费章节不用填。',
+          `1. 用手机浏览器打开 ${site} 并登录账号（上方网页入口也能打开登录页，但复制令牌要在手机浏览器里做，应用内网页的令牌复制不出来）。`,
+          '2. 把下面整行存成浏览器书签的网址（随便收藏一页，编辑它：名字改成 alice，网址换成这行）：',
+          "javascript:prompt('全选复制，粘贴到插件 access_token 框',(localStorage.getItem('access_token')||'')+' '+(localStorage.getItem('refresh_token')||''))",
+          '3. 回到已登录的站点页面，点浏览器地址栏，输入 alice，点带星号的那条书签，弹窗里全选复制。',
+          '4. 回到这里，把复制内容整段粘贴到 access_token 框（两个令牌一起粘，插件会自动拆分），点登录。',
+          '电脑更简单：浏览器登录后按 F12，应用/存储 → localStorage，复制 access_token 和 refresh_token 分别填。令牌等同账号凭证，不要发给任何人。',
+        ].join('\n'),
       };
     },
 
@@ -1309,8 +1373,9 @@ export default function createPlugin(host) {
         origin: pick('origin') || root.origin,
       };
       base(input); // reject undeclared custom domains before sending tokens
-      const access = pick('accessToken', 'access_token');
-      const refresh = pick('refreshToken', 'refresh_token');
+      const {access, refresh} = normalizeTokens(
+        pick('accessToken', 'access_token'),
+        pick('refreshToken', 'refresh_token'));
       const generationAtStart = sessionGeneration;
       if (!access && !refresh) {
         throw makeError('BAD_INPUT', '请填入 access_token');
