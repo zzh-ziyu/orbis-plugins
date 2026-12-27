@@ -148,7 +148,11 @@ function mockHost({
       }
       if (url.includes('/Items?')) {
         if (listHandler) return json(listHandler(new URL(url)));
-        const list = items || [movie, series];
+        // Server ignores Filters=IsFavorite but returns UserData when
+        // asked: library() must client-filter or favorites flood.
+        const list = (items || [movie, series]).map((item) => ({
+          ...item, UserData: {IsFavorite: favorites.has(String(item.Id))},
+        }));
         return json({Items: list, TotalRecordCount: list.length});
       }
       throw new Error('unexpected url ' + url);
@@ -158,7 +162,7 @@ function mockHost({
 
 test('emby plugin manifest and methods validate', () => {
   validateManifest(manifest, {unrestricted: true});
-  assert.equal(manifest.version, '0.1.12');
+  assert.equal(manifest.version, '0.1.13');
   assert.deepEqual(manifest.permissions.network.origins, ['https://c2.zdz.plus']);
   assert.match(manifest.description, /信任模式/);
   assert.match(manifest.description, /仅登录时回退/);
@@ -285,7 +289,9 @@ test('emby login, browse, detail, chapters, resolve, favorites', async () => {
   assert.deepEqual(favoriteCalls.map((call) => call.method), ['POST', 'DELETE']);
 
   const library = await plugin.library({page: 1, settings});
-  assert.ok(library.items.length >= 0);
+  // Favorite was removed above and the mock server ignores the
+  // IsFavorite filter: client-side filtering must keep library empty.
+  assert.equal(library.items.length, 0);
   const libraryCall = host.calls.filter((call) => call.url.includes('/Items?')).at(-1);
   assert.match(decodeURIComponent(libraryCall.url),
     /IncludeItemTypes=Movie,Series,Episode/);

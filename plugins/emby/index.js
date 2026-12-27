@@ -940,7 +940,7 @@ export default function createPlugin(host) {
     });
   }
 
-  async function listItems(input, extra) {
+  async function listItems(input, extra, {favoriteOnly = false} = {}) {
     const current = await requireSession(input);
     const pageNumber = page(input?.page);
     const queryKey = Object.keys(extra).sort()
@@ -955,14 +955,24 @@ export default function createPlugin(host) {
             Recursive: 'true',
             IncludeItemTypes: 'Movie,Series',
             Fields: ITEM_FIELDS,
+            ...(favoriteOnly ? {EnableUserData: 'true'} : {}),
             StartIndex: startIndex,
             Limit: limit,
             ...extra,
           }));
         return {raw: data?.Items, total: data?.TotalRecordCount};
       });
+    let rawItems = paged.rawItems;
+    if (favoriteOnly && rawItems.some((item) => item?.UserData)) {
+      // Some servers ignore Filters=IsFavorite (the same class of server
+      // that ignores paging/Ids), which would flood the host favorites
+      // page with the whole library. When UserData came back, trust it
+      // over the server filter; when no item carries UserData at all,
+      // fall back to trusting the server-side filter.
+      rawItems = rawItems.filter((item) => item?.UserData?.IsFavorite === true);
+    }
     return pageResult(
-      dedupeById(paged.rawItems.map((item) => toItem(current, item))), paged);
+      dedupeById(rawItems.map((item) => toItem(current, item))), paged);
   }
 
   function firstFilter(input, key) {
@@ -1578,7 +1588,7 @@ export default function createPlugin(host) {
         IncludeItemTypes: 'Movie,Series,Episode',
         SortBy: 'SortName',
         SortOrder: 'Ascending',
-      });
+      }, {favoriteOnly: true});
     },
 
     async addToLibrary(input) {
