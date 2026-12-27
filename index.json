@@ -147,6 +147,41 @@
       "updatedAt": "2026-12-27T17:02:25Z"
     },
     {
+      "id": "cn.zhang.orbis.qidian",
+      "name": "起点中文网",
+      "mediaType": "novel",
+      "version": "0.1.0",
+      "apiVersion": "0.1",
+      "author": "Zhang",
+      "description": "起点中文网插件（移动站 m.qidian.com）：发现页为月票榜等榜单，支持搜索、分类筛选、书籍详情、全量目录与免费章节阅读；点「登录」在插件内网页登录起点账号（cookie 自动捕获）后可读已订阅章节、看书架与登录状态，cookie 粘贴为备选。VIP 章未订阅时明确提示去起点订阅，不绕过付费。www.qidian.com 反爬较强，本插件只走移动站。",
+      "license": "UNLICENSED",
+      "languages": [
+        "zh-CN"
+      ],
+      "permissions": {
+        "network": {
+          "origins": [
+            "https://m.qidian.com",
+            "https://passport.qidian.com",
+            "https://passport.yuewen.com",
+            "https://bookcover.yuewen.com",
+            "https://imgservices-1252317822.image.myqcloud.com"
+          ]
+        }
+      },
+      "download": {
+        "url": "https://gh-proxy.org/https://raw.githubusercontent.com/zzh-ziyu/orbis-plugins/main/dist/cn.zhang.orbis.qidian.zip",
+        "mirrors": [
+          "https://raw.githubusercontent.com/zzh-ziyu/orbis-plugins/main/dist/cn.zhang.orbis.qidian.zip",
+          "https://cdn.jsdelivr.net/gh/zzh-ziyu/orbis-plugins@main/dist/cn.zhang.orbis.qidian.zip",
+          "https://zzh-ziyu.github.io/orbis-plugins/dist/cn.zhang.orbis.qidian.zip"
+        ],
+        "sha256": "e7082d0f08de6943b4142039ccf6b570269df3414e6aeeb412ae1d34c242bf0e",
+        "size": 21596
+      },
+      "updatedAt": "2026-12-27T17:02:40Z"
+    },
+    {
       "id": "cn.zhang.orbis.qqmusic",
       "name": "QQ音乐",
       "mediaType": "audio",
@@ -189,5 +224,5 @@
       "updatedAt": "2026-12-27T16:59:25Z"
     }
   ],
-  "updatedAt": "2026-12-27T17:02:25Z"
+  "updatedAt": "2026-12-27T17:02:40Z"
 }

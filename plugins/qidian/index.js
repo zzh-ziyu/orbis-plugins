@@ -1,0 +1,489 @@
+// 起点中文网 (qidian) Orbis plugin. Version 0.1.0.
+//
+// Site surface (verified 2026-12-28 against m.qidian.com, logged out):
+//   GET /rank/{type}/                 SSR榜单, 20本/页 (pageNum被SSR忽略, 只出前20)
+//   GET /soushu/{kw}.html?pageNum=N   SSR搜索, 分页有效
+//   GET /category/catid{id}/          分类精选页 (主编精选等板块, 非全量列表)
+//   GET /book/{bid}/                  详情, 内嵌 pageProps.bookInfo JSON
+//   GET /book/{bid}/catalog/          全量目录一页 (卷名+免费/VIP标记)
+//   GET /chapter/{bid}/{cid}/         正文SSR; 免费章全文, VIP未订只有预览
+//                                     且正文容器带 lock-mask 类
+//   GET /user/                        未登录跳转 passport.qidian.com/mobile/login
+//   GET /bookshelf/history/           书架页 (未登录显示登录引导)
+// www.qidian.com 对脚本请求回 202 反爬页, 本插件只走移动站。
+//
+// Login: 起点认 cookie, loginUi 给 passport 登录页 + captureWebCookies,
+// 宿主隔离 cookie 罐自动带会话; 粘贴 cookie 为备选 (存 host.storage,
+// 请求时手动带 Cookie 头, 声明 account 后沙箱放行)。requiredCookies
+// 未实测 (无账号可验), 故不设, 登录成功与否以 profile() 实测为准。
+// VIP 章未订阅: read() 抛 VIP_REQUIRED 并提示去起点订阅, 不绕过付费。
+/** @param {import('../../../orbis-connector-starter/sdk/fanfan.d.ts').Host} host */
+export default function createPlugin(host) {
+  const BASE = 'https://m.qidian.com';
+  const LOGIN_URL = 'https://passport.qidian.com/mobile/login?appid=13&areaid=31'
+    + '&autotime=30&source=m&version=1.0&ticket=1&needRegister=1&unionshow=0'
+    + '&returnurl=' + encodeURIComponent(BASE + '/user/');
+  const COOKIE_KEY = 'qidian.cookie';
+  const CHAPTER_PAGE = 1000;
+  const RANKS = {
+    yuepiao: '月票榜', hotsales: '畅销榜', readindex: '阅读榜',
+    newfans: '书友榜', rec: '推荐榜', update: '更新榜',
+    sign: '签约榜', newbook: '新书榜', newauthor: '新人榜',
+  };
+  const CATEGORIES = {
+    21: '玄幻', 1: '奇幻', 2: '武侠', 22: '仙侠', 4: '都市', 15: '现实',
+    6: '军事', 5: '历史', 7: '游戏', 8: '体育', 9: '科幻', 10: '悬疑灵异',
+    20109: '诸天无限', 12: '轻小说', 20076: '短篇',
+  };
+
+  function text(value, max) {
+    const s = String(value ?? '').trim();
+    return !max || s.length <= max ? s : s.slice(0, max);
+  }
+  function pageOf(input) {
+    const page = Number(input?.page ?? 1);
+    return Number.isSafeInteger(page) && page >= 1 ? page : 1;
+  }
+  function decodeEntities(s) {
+    return String(s ?? '')
+      .replace(/&nbsp;/gi, ' ').replace(/&amp;/gi, '&')
+      .replace(/&lt;/gi, '<').replace(/&gt;/gi, '>')
+      .replace(/&quot;/gi, '"').replace(/&#0?39;|&apos;/gi, "'")
+      .replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(Number(n)))
+      .replace(/&#x([0-9a-f]+);/gi, (_, n) => String.fromCodePoint(parseInt(n, 16)));
+  }
+  function stripTags(html) {
+    return decodeEntities(String(html ?? '').replace(/<[^>]+>/g, ' '))
+      .replace(/\s+/g, ' ').trim();
+  }
+  function cleanTitle(raw) {
+    return stripTags(raw)
+      .replace(/(最新章节在线阅读|在线阅读|最新章节|小说)$/u, '').trim();
+  }
+  function coverUrl(bid) {
+    return 'https://bookcover.yuewen.com/qdbimg/349573/' + bid + '/180';
+  }
+  function bookIdOf(input) {
+    const id = text(input?.itemId ?? input?.id);
+    if (!/^\d+$/.test(id)) throw host.error('BAD_INPUT', '书籍 ID 不正确');
+    return id;
+  }
+
+  // ---------- session (pasted cookie fallback) ----------
+  async function pastedCookie() {
+    try {
+      const stored = await host.storage?.get(COOKIE_KEY);
+      return text(typeof stored === 'string' ? stored : '');
+    } catch { return ''; }
+  }
+
+  async function fetchPage(input, path) {
+    const cookie = await pastedCookie();
+    let response;
+    try {
+      response = await host.request({
+        url: BASE + path,
+        headers: {
+          // 起点 WAF 按 UA 拦: 非移动 UA 回 x-waf-captcha 拦截页 (实测)。
+          'User-Agent': 'Mozilla/5.0 (Linux; Android 14; Pixel 8) '
+            + 'AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Mobile Safari/537.36',
+          Referer: BASE + '/',
+          Accept: 'text/html,application/xhtml+xml',
+          'Accept-Language': 'zh-CN,zh;q=0.9',
+          ...(cookie ? {Cookie: cookie} : {}),
+        },
+        maxBytes: 8 * 1024 * 1024,
+      });
+    } catch (error) {
+      throw host.error('NETWORK_ERROR',
+        '连不上起点移动站：' + text(error?.message || error, 200));
+    }
+    const body = String(response?.body ?? '');
+    // WAF 拦截页是几百字节的纯脚本页; 正常页也含 x-waf-captcha-referer
+    // 脚本片段, 不能只看字符串。
+    if (response?.status === 202
+      || (body.length < 4000 && body.includes('x-waf-captcha'))
+      || /访问过于频繁/.test(body.slice(0, 4000))) {
+      throw host.error('CAPTCHA_REQUIRED',
+        '起点触发了人机验证，请在验证页完成后再试',
+        {verifyUrl: BASE + path});
+    }
+    if (response?.status === 404) throw host.error('NOT_FOUND', '起点没有这个页面');
+    if (response?.status >= 400) {
+      throw host.error('HTTP_ERROR', '起点返回 HTTP ' + response.status);
+    }
+    return {body, url: text(response?.url)};
+  }
+
+  // ---------- list parsing (rank / search / category / shelf share shape) ----------
+  function parseBookList(html) {
+    const items = [];
+    const seen = new Set();
+    const anchor = /<a\b[^>]*href="\/\/m\.qidian\.com\/(?:book|chapter)\/(\d+)(?:\/\d+)?\/"[^>]*>([\s\S]*?)<\/a>/g;
+    let match;
+    while ((match = anchor.exec(html)) !== null) {
+      const bid = match[1];
+      if (seen.has(bid)) continue;
+      const inner = match[2];
+      const h2 = inner.match(/<h2[^>]*>([\s\S]*?)<\/h2>/);
+      const titleAttr = match[0].match(/\btitle="([^"]*)"/);
+      const title = cleanTitle(h2 ? h2[1] : (titleAttr ? titleAttr[1] : ''));
+      if (!title) continue;
+      seen.add(bid);
+      const desc = inner.match(/<p[^>]*class="[^"]*(?:[Dd]esc)[^"]*"[^>]*>([\s\S]*?)<\/p>/);
+      const subtitle = inner.match(/<p[^>]*class="[^"]*(?:[Ss]ubTitle)[^"]*"[^>]*>([\s\S]*?)<\/p>/);
+      const authorP = inner.match(/<p[^>]*class="[^"]*(?:[Aa]uthor)[^"]*"[^>]*>([\s\S]*?)<\/p>/);
+      const tagPs = [...inner.matchAll(/<div[^>]*class="[^"]*_tags_[^"]*"[^>]*>([\s\S]*?)<\/div>/g)]
+        .flatMap((m) => [...m[1].matchAll(/<p[^>]*>([\s\S]*?)<\/p>/g)]
+          .map((p) => stripTags(p[1])).filter(Boolean));
+      let author = authorP ? stripTags(authorP[1]) : '';
+      let category = '';
+      let words = '';
+      if (subtitle) {
+        const parts = stripTags(subtitle[1]).split('·').map((s) => s.trim());
+        [author, category, words] = [parts[0] || author, parts[1] || '', parts[2] || ''];
+      }
+      if (!author) {
+        // category curated cards: <figcaption><h2>..</h2></figcaption><p>作者</p>
+        const tail = html.slice(anchor.lastIndex, anchor.lastIndex + 300);
+        const p = tail.match(/<\/figcaption>(?:<!--\[-->)?<p[^>]*>([\s\S]*?)<\/p>/);
+        if (p) author = stripTags(p[1]);
+      }
+      const tags = [...new Set([category, ...tagPs].filter(Boolean))];
+      items.push({
+        id: bid,
+        title,
+        url: BASE + '/book/' + bid + '/',
+        cover: {url: coverUrl(bid)},
+        authors: author ? [author] : [],
+        description: desc ? text(stripTags(desc[1]), 500) : '',
+        tags,
+        subtitle: [author, category, words].filter(Boolean).join(' · '),
+        isComplete: tagPs.includes('完本') || tagPs.includes('完结') ? true : undefined,
+      });
+    }
+    return items;
+  }
+
+  function filterValue(input, key) {
+    const value = input?.filter?.[key];
+    return Array.isArray(value) ? text(value[0]) : text(value);
+  }
+
+  // ---------- detail ----------
+  function extractBookInfo(html) {
+    const marker = '"bookInfo":{';
+    const start = html.indexOf(marker);
+    if (start < 0) return null;
+    let i = start + marker.length - 1;
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    for (; i < html.length; i += 1) {
+      const ch = html[i];
+      if (inString) {
+        if (escaped) escaped = false;
+        else if (ch === '\\') escaped = true;
+        else if (ch === '"') inString = false;
+      } else if (ch === '"') inString = true;
+      else if (ch === '{') depth += 1;
+      else if (ch === '}') {
+        depth -= 1;
+        if (depth === 0) break;
+      }
+    }
+    try { return JSON.parse(html.slice(start + marker.length - 1, i + 1)); }
+    catch { return null; }
+  }
+  function metaContent(html, property) {
+    const m = html.match(new RegExp(
+      '<meta[^>]+(?:property|name)="' + property + '"[^>]+content="([^"]*)"'))
+      || html.match(new RegExp(
+        '<meta[^>]+content="([^"]*)"[^>]+(?:property|name)="' + property + '"'));
+    return m ? decodeEntities(m[1]) : '';
+  }
+
+  async function detail(input) {
+    const bid = bookIdOf(input);
+    const {body} = await fetchPage(input, '/book/' + bid + '/');
+    const info = extractBookInfo(body);
+    const title = text(info?.bookName) || metaContent(body, 'og:novel:book_name');
+    if (!title) throw host.error('PARSE_ERROR', '没解析到书籍信息，起点页面可能改版了');
+    const author = text(info?.authorName) || metaContent(body, 'og:novel:author');
+    const desc = text(info?.desc).replace(/<br\s*\/?>/gi, '\n').replace(/[　 ]+/g, ' ').trim()
+      || metaContent(body, 'og:description');
+    const status = text(info?.bookStatus) || metaContent(body, 'og:novel:status');
+    const tags = [...new Set([
+      text(info?.chanName), text(info?.subCateName),
+      ...(Array.isArray(info?.bookLabels) ? info.bookLabels.map((t) => text(t?.tagName || t)) : []),
+    ].filter(Boolean))];
+    const chapterCount = Number(body.match(/"cTCnt":(\d+)/)?.[1]) || undefined;
+    return {
+      id: bid,
+      title,
+      url: BASE + '/book/' + bid + '/',
+      cover: {url: coverUrl(bid)},
+      authors: author ? [author] : [],
+      authorId: info?.authorId ? String(info.authorId) : undefined,
+      description: desc,
+      tags,
+      tagIds: Object.fromEntries(tags.map((t) => [t, t])),
+      isComplete: /完本|完结/.test(status) ? true : /连载/.test(status) ? false : undefined,
+      wordCount: Number(info?.wordsCnt) || undefined,
+      chapterCount,
+      latestChapter: text(info?.updChapterName) || undefined,
+      lastUpdate: text(info?.updTime) || undefined,
+      subtitle: [author, text(info?.chanName), status,
+        text(info?.showWordsCnt) ? text(info.showWordsCnt) + '字' : '']
+        .filter(Boolean).join(' · '),
+    };
+  }
+
+  // ---------- chapters / read ----------
+  async function loadChapters(input, bid) {
+    const {body} = await fetchPage(input, '/book/' + bid + '/catalog/');
+    const chapters = [];
+    const seen = new Set();
+    let volume = '';
+    const token = /_chapterBar_[^"]*">([^<]+)<\/div>|<a\b[^>]*class="[^"]*_chapterItem_[^"]*"[^>]*href="\/\/m\.qidian\.com\/chapter\/\d+\/(\d+)\/"[^>]*>([\s\S]*?)<\/a>/g;
+    let match;
+    while ((match = token.exec(body)) !== null) {
+      if (match[1] !== undefined) { volume = stripTags(match[1]); continue; }
+      const cid = match[2];
+      if (seen.has(cid)) continue;
+      seen.add(cid);
+      const anchorTag = match[0].slice(0, match[0].indexOf('>') + 1);
+      const vip = /_unPay_/.test(anchorTag);
+      const h2 = match[3].match(/<h2[^>]*>([\s\S]*?)<\/h2>/);
+      const title = h2 ? stripTags(h2[1]) : '';
+      if (!title) continue;
+      chapters.push({
+        id: cid,
+        title,
+        group: volume || undefined,
+        vip,
+        tags: vip ? ['VIP'] : ['免费'],
+      });
+    }
+    if (!chapters.length) {
+      throw host.error('PARSE_ERROR', '没解析到目录，起点页面可能改版了');
+    }
+    return chapters;
+  }
+
+  async function read(input) {
+    const bid = bookIdOf(input);
+    const cid = text(input?.chapterId);
+    if (!/^\d+$/.test(cid)) throw host.error('BAD_INPUT', '章节 ID 不正确');
+    const {body} = await fetchPage(input, '/chapter/' + bid + '/' + cid + '/');
+    const content = body.match(
+      /<(?:main|div)[^>]*class="content [^"]*"[^>]*>([\s\S]*?)<\/(?:main|div)>/);
+    const locked = /class="content [^"]*lock-mask/.test(body);
+    const html = content ? content[1] : '';
+    const paragraphs = [...html.matchAll(/<p[^>]*>([\s\S]*?)<\/p>/g)]
+      .map((m) => stripTags(m[1].replace(/<br\s*\/?>/gi, '\n')))
+      .filter(Boolean);
+    if (locked) {
+      const price = body.match(/订阅本章[:：]\s*(\d+)\s*点/)?.[1];
+      throw host.error('VIP_REQUIRED',
+        '本章是 VIP 章节，尚未订阅' + (price ? '（订阅需 ' + price + ' 起点币）' : '')
+        + '。请点插件「登录」登录起点账号后在起点订阅本章，已订阅章节可直接在这里读；未登录时免费章节可直接读。');
+    }
+    if (!paragraphs.length) {
+      throw host.error('PARSE_ERROR', '没解析到正文，起点页面可能改版或触发了验证');
+    }
+    // Long paragraphs split at sentence ends for reader comfort.
+    const blocks = [];
+    for (const para of paragraphs) {
+      if (para.length <= 220) { blocks.push({type: 'paragraph', text: para}); continue; }
+      let rest = para;
+      while (rest.length > 220) {
+        const cut = Math.max(
+          rest.lastIndexOf('。', 220), rest.lastIndexOf('！', 220),
+          rest.lastIndexOf('？', 220), rest.lastIndexOf('”', 220));
+        if (cut < 80) break;
+        blocks.push({type: 'paragraph', text: rest.slice(0, cut + 1).trim()});
+        rest = rest.slice(cut + 1).trim();
+      }
+      if (rest) blocks.push({type: 'paragraph', text: rest});
+    }
+    return {kind: 'novel', blocks};
+  }
+
+  // ---------- account ----------
+  async function fetchProfile(input) {
+    let result;
+    try {
+      result = await fetchPage(input, '/user/');
+    } catch {
+      return {loggedIn: false};
+    }
+    if (/passport\.(?:qidian|yuewen)\.com/.test(result.url)
+      || /mobile\/login/.test(result.url)) {
+      return {loggedIn: false};
+    }
+    const nickname = result.body.match(/"nickName"\s*:\s*"([^"]+)"/)?.[1]
+      || result.body.match(/"nickname"\s*:\s*"([^"]+)"/)?.[1]
+      || result.body.match(/"userName"\s*:\s*"([^"]+)"/)?.[1]
+      || '';
+    // /user/ only renders for a signed-in session; logged out it redirects
+    // to passport (verified). A 200 here without the login redirect means
+    // the session cookie works even if the nickname shape is unknown.
+    const looksLoggedOut = /请登录|立即登录|登录\/注册/.test(result.body)
+      && !nickname;
+    if (looksLoggedOut) return {loggedIn: false};
+    return {loggedIn: true, nickname: decodeEntities(nickname)};
+  }
+
+  async function loadShelf(input) {
+    const {body, url} = await fetchPage(input, '/bookshelf/history/');
+    if (/passport\.(?:qidian|yuewen)\.com/.test(url)) {
+      throw host.error('AUTH_REQUIRED', '未登录起点账号，点插件「登录」网页登录后可看书架');
+    }
+    const items = parseBookList(body);
+    if (!items.length && /请登录|立即登录|登录后/.test(body)) {
+      throw host.error('AUTH_REQUIRED', '未登录起点账号，点插件「登录」网页登录后可看书架');
+    }
+    return items;
+  }
+
+  async function latestImpl(input) {
+      const rank = filterValue(input, 'rank');
+      const type = RANKS[rank] ? rank : 'yuepiao';
+      // Rank SSR only ever renders the first 20; pageNum is ignored
+      // upstream (verified), so page 2+ is honestly empty.
+      if (pageOf(input) > 1) return {items: [], nextPage: null};
+      const {body} = await fetchPage(input, '/rank/' + type + '/');
+      const items = parseBookList(body);
+      if (!items.length) throw host.error('PARSE_ERROR', '没解析到榜单，起点页面可能改版了');
+      return {items, nextPage: null};
+      }
+
+  return {
+    async settings() {
+      return {items: []};
+    },
+
+    async loginUi() {
+      return {
+        webLoginUrl: LOGIN_URL,
+        captureWebCookies: true,
+        cookieProbeUrls: [BASE + '/user/'],
+        fields: [{
+          key: 'cookie', label: 'Cookie（备选）',
+          type: 'password', secret: true,
+        }],
+        tips: '网页登录起点账号后返回即可。登录后可读已订阅章节、看书架；'
+          + '网页登录不可用时，把 m.qidian.com 的 Cookie 粘贴到下方备选框。',
+      };
+    },
+
+    async login(values) {
+      const cookie = text(values?.cookie);
+      if (cookie) {
+        try { await host.storage?.set(COOKIE_KEY, cookie); } catch { /* ignore */ }
+      }
+      const profile = await fetchProfile({});
+      return {loggedIn: profile.loggedIn, nickname: profile.nickname};
+    },
+
+    async logout() {
+      try { await host.storage?.remove(COOKIE_KEY); } catch { /* ignore */ }
+      try { await host.cookies?.clear(BASE + '/'); } catch { /* ignore */ }
+      return {ok: true, message: '已清除本插件保存的起点登录状态'};
+    },
+
+    async profile(input) {
+      const profile = await fetchProfile(input);
+      return profile.loggedIn
+        ? {loggedIn: true, nickname: profile.nickname || '起点账号'}
+        : {loggedIn: false};
+    },
+
+    async accountProfile(input) {
+      const profile = await fetchProfile(input);
+      return profile.loggedIn
+        ? {signedIn: true, displayName: profile.nickname || '起点账号'}
+        : {signedIn: false};
+    },
+
+    async filters() {
+      return {
+        items: {
+          rank: {title: '榜单', default: 'yuepiao', options: RANKS},
+          category: {
+            title: '分类',
+            options: Object.fromEntries(
+              Object.entries(CATEGORIES).map(([id, name]) => [id, name])),
+          },
+        },
+      };
+    },
+
+    latest: latestImpl,
+
+    async search(input) {
+      const query = text(input?.query);
+      const page = pageOf(input);
+      const category = filterValue(input, 'category');
+      if (!query && category && CATEGORIES[category]) {
+        if (page > 1) return {items: [], nextPage: null};
+        const {body} = await fetchPage(input, '/category/catid' + category + '/');
+        return {items: parseBookList(body), nextPage: null};
+      }
+      if (!query) {
+        const rank = filterValue(input, 'rank');
+        return latestImpl({...input, filter: {rank: [rank || 'yuepiao']}});
+      }
+      const path = '/soushu/' + encodeURIComponent(query) + '.html'
+        + (page > 1 ? '?pageNum=' + page : '');
+      const {body} = await fetchPage(input, path);
+      const items = parseBookList(body);
+      const hasNext = body.includes('pageNum=' + (page + 1));
+      return {items, nextPage: items.length && hasNext ? page + 1 : null};
+    },
+
+    detail,
+
+    async chapters(input) {
+      const bid = bookIdOf(input);
+      const all = await loadChapters(input, bid);
+      const page = pageOf(input);
+      const start = (page - 1) * CHAPTER_PAGE;
+      return {
+        items: all.slice(start, start + CHAPTER_PAGE),
+        nextPage: start + CHAPTER_PAGE < all.length ? page + 1 : null,
+      };
+    },
+
+    read,
+
+    async library(input) {
+      const items = await loadShelf(input);
+      const page = pageOf(input);
+      if (page > 1) return {items: [], nextPage: null};
+      return {items, nextPage: null};
+    },
+
+    async accountCollections(input) {
+      let items = [];
+      try { items = await loadShelf(input); } catch { items = []; }
+      return {
+        collections: [{
+          id: 'qidian-shelf', title: '起点书架', kind: 'shelf',
+          count: items.length, writable: false, canCreate: false,
+          containsItem: input?.itemId
+            ? items.some((item) => item.id === text(input.itemId))
+            : undefined,
+          subtitle: items.length ? '书架共 ' + items.length + ' 本' : '登录后显示书架本数',
+        }],
+        canCreate: false,
+      };
+    },
+
+    async mutateCollection() {
+      throw host.error('UNSUPPORTED_METHOD',
+        '插件内暂不能增删起点书架，请在起点网站或 App 操作');
+    },
+  };
+}
