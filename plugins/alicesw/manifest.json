@@ -2,7 +2,7 @@
   "apiVersion": "0.1",
   "author": "Zhang",
   "baseUrl": "https://www.alicesw.com",
-  "description": "爱丽丝书屋全站插件：发现页为热度周榜，浏览、搜索、分类与标签筛选、章节阅读；点「登录」按引导粘贴站点令牌后可看书架、读登录后章节（站点令牌只存浏览器 localStorage、接口不认 cookie，真网页登录不可行，登录页给站点入口和手机复制令牌的步骤，两个令牌可整段粘贴自动拆分）。默认永久地址 alicesw.com，站点地址可在设置里切换镜像域名；自定义域名只接受已声明模式（alicesw.com、*.alicesw.com、alicesw.homes、*.alicesw.homes、alicesw1~20.homes 含 www），未声明域名会被拒绝、令牌不会发往未声明域名。",
+  "description": "爱丽丝书屋全站插件：发现页为热度周榜，浏览、搜索、分类与标签筛选、章节阅读；点「登录」按引导粘贴站点令牌后可看书架、读登录后章节（站点令牌只存浏览器 localStorage、接口不认 cookie，真网页登录不可行，登录页给站点入口和手机复制令牌的步骤，两个令牌可整段粘贴自动拆分）。默认永久地址 alicesw.com，站点地址可在设置里切换镜像域名；自定义域名只接受已声明模式（alicesw.com、*.alicesw.com、alicesw.homes、*.alicesw.homes、alicesw1~20.homes 含 www），未声明域名会被拒绝、令牌不会发往未声明域名。来源检测可验账号登录状态与书架（profile/accountProfile 报登录状态与昵称，令牌失效明确报未登录并引导重新粘贴；书架集合带本数，插件内只能加入书架、移除请在网站操作）。",
   "entry": "index.js",
   "features": [
     "browse",
@@ -10,7 +10,10 @@
     "account",
     "library",
     "bookshelf",
-    "tags"
+    "tags",
+    "accountProfile",
+    "accountCollections",
+    "accountSync:bookshelf"
   ],
   "id": "cn.zhang.orbis.alicesw",
   "languages": [
@@ -94,5 +97,5 @@
       ]
     }
   },
-  "version": "0.1.11"
+  "version": "0.1.12"
 }

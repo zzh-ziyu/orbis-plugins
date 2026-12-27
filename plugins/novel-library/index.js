@@ -19,7 +19,7 @@ export default function createPlugin(host) {
 // the 1000 cap matches the SDK per-page item limit and keeps nextPage
 // semantics for larger libraries.
   const PAGE_SIZE = 1000;
-  const PLUGIN_VERSION = '0.3.8';
+  const PLUGIN_VERSION = '0.3.9';
   const MEMO_TTL_MS = 600_000; // 10 minutes, same as the host-cache TTL below
   // Hosts declared in manifest.json network origins; an explicit catalog
   // cover URL is only honoured when it points at one of these.
@@ -810,7 +810,7 @@ export default function createPlugin(host) {
     return `${book.id}_${capped}${ext ? '.' + ext : ''}`;
   }
 
-  return {
+  const plugin = {
     async settings() {
       return { items: [
         { key: 'githubToken', title: 'GitHub 只读令牌（可选）', type: 'secret', secret: true,
@@ -854,9 +854,22 @@ export default function createPlugin(host) {
       const { repo, token } = cfg;
       if (token) {
         // Lightweight validation: the token must actually see this repo.
-        // Failures throw with a specific code instead of claiming logged-in.
-        await github(input, `/repos/${repo}`, 'application/vnd.github+json');
-        return { loggedIn: true, nickname: `只读令牌 · ${repo}` };
+        // An invalid/expired token reports logged-out with guidance so
+        // the host source check can show the login state; network and
+        // other errors still surface as themselves.
+        try {
+          await github(input, `/repos/${repo}`, 'application/vnd.github+json');
+        } catch (error) {
+          if (error?.code === 'AUTH_REQUIRED') {
+            return { loggedIn: false,
+              message: 'GitHub 令牌无效或已过期：请在插件设置里换新的只读令牌，'
+                + '或清空令牌后点「登录」网页登录 GitHub' };
+          }
+          throw error;
+        }
+        return { loggedIn: true, nickname: `只读令牌 · ${repo}`,
+          name: `只读令牌 · ${repo}`,
+          message: `已用只读令牌登录 GitHub（${repo}）` };
       }
       const login = await webLoginState();
       // 'unknown' (unrecognised page shape) degrades to logged-out rather
@@ -865,8 +878,19 @@ export default function createPlugin(host) {
       // The nickname carries the repo so the account row identifies which
       // library this login serves (cross-plugin convention).
       return login.state === 'in'
-        ? { loggedIn: true, nickname: `${login.nickname} · ${repo}` }
-        : { loggedIn: false };
+        ? { loggedIn: true, nickname: `${login.nickname} · ${repo}`,
+            name: `${login.nickname} · ${repo}`,
+            message: `已网页登录 GitHub（${login.nickname} · ${repo}）` }
+        : { loggedIn: false,
+            message: '还没登录 GitHub：点插件「登录」网页登录，'
+              + '或在设置里填只读令牌' };
+    },
+
+    async accountProfile(input) {
+      const state = await plugin.profile(input);
+      if (!state.loggedIn) return { signedIn: false };
+      return { signedIn: true,
+        displayName: String(state.nickname || '').slice(0, 512) };
     },
 
     // Clears the in-memory memo and the host-cached catalog for the current
@@ -1025,4 +1049,5 @@ export default function createPlugin(host) {
       };
     },
   };
+  return plugin;
 }

@@ -108,8 +108,8 @@ function defaultHandler(state = {}) {
 
 const tokenSettings = { repo: 'someone/novel-library', branch: 'main', githubToken: 'mock-token-1' };
 
-test('manifest is 0.3.8 and declares the LFS media origin', () => {
-  assert.equal(manifest.version, '0.3.8');
+test('manifest is 0.3.9 and declares the LFS media origin', () => {
+  assert.equal(manifest.version, '0.3.9');
   assert.ok(manifest.permissions.network.origins.includes('https://media.githubusercontent.com'));
 });
 
@@ -234,7 +234,7 @@ test('switching tokens does not serve the previous identity cache', async () => 
   assert.equal(keys.length, 2);
   assert.notEqual(keys[0], keys[1]);
   for (const key of keys) {
-    assert.match(key, /:v0.3.8:/);
+    assert.match(key, /:v0.3.9:/);
     assert.doesNotMatch(key, /mock-token/);
   }
   const catalogCalls = host.calls.filter((call) => call.url.includes('/contents/catalog.json'));
@@ -339,15 +339,28 @@ test('LFS catalog pointer and LFS download_url handling', async () => {
 
 test('profile: token validation and status-code handling', async () => {
   const plugin = createPlugin(mockHost(defaultHandler()));
-  assert.deepEqual(await plugin.profile({ settings: tokenSettings }),
-    { loggedIn: true, nickname: '只读令牌 · someone/novel-library' });
-  await assert.rejects(
-    plugin.profile({ settings: { ...tokenSettings, githubToken: 'bad-token' } }),
-    (error) => error.code === 'AUTH_REQUIRED');
+  const tokenProfile = await plugin.profile({ settings: tokenSettings });
+  assert.equal(tokenProfile.loggedIn, true);
+  assert.equal(tokenProfile.nickname, '只读令牌 · someone/novel-library');
+  assert.match(tokenProfile.message, /已用只读令牌登录 GitHub/);
+  // Invalid token reports logged-out with guidance (source check can
+  // show the login state) instead of throwing.
+  const badProfile = await plugin.profile(
+    { settings: { ...tokenSettings, githubToken: 'bad-token' } });
+  assert.equal(badProfile.loggedIn, false);
+  assert.match(badProfile.message, /令牌无效或已过期/);
+  const account = await plugin.accountProfile({ settings: tokenSettings });
+  assert.equal(account.signedIn, true);
+  assert.match(account.displayName, /只读令牌/);
+  assert.deepEqual(await plugin.accountProfile(
+    { settings: { ...tokenSettings, githubToken: 'bad-token' } }),
+    { signedIn: false });
 
   const webSettings = { repo: 'someone/novel-library' };
-  assert.deepEqual(await plugin.profile({ settings: webSettings }),
-    { loggedIn: true, nickname: 'zhang · someone/novel-library' });
+  const webProfile = await plugin.profile({ settings: webSettings });
+  assert.equal(webProfile.loggedIn, true);
+  assert.equal(webProfile.nickname, 'zhang · someone/novel-library');
+  assert.match(webProfile.message, /已网页登录 GitHub/);
 
   // 429 / 500 must not be misreported as logged-out.
   const limited = createPlugin(mockHost(defaultHandler({ profileStatus: 429 })));
@@ -358,8 +371,9 @@ test('profile: token validation and status-code handling', async () => {
     (error) => error.code === 'HTTP_ERROR');
   // Unrecognised page shape degrades to logged-out, no crash.
   const unknown = createPlugin(mockHost(defaultHandler({ unknownProfile: true })));
-  assert.deepEqual(await unknown.profile({ settings: webSettings }),
-    { loggedIn: false });
+  const unknownProfile = await unknown.profile({ settings: webSettings });
+  assert.equal(unknownProfile.loggedIn, false);
+  assert.match(unknownProfile.message, /还没登录 GitHub/);
 });
 
 test('web read blocks only on positive logout, with token hint', async () => {

@@ -8,7 +8,8 @@
     "browse",
     "filters",
     "account",
-    "tags"
+    "tags",
+    "accountProfile"
   ],
   "id": "cn.zhang.orbis.novel-library",
   "languages": [
@@ -28,5 +29,5 @@
       ]
     }
   },
-  "version": "0.3.8"
+  "version": "0.3.9"
 }

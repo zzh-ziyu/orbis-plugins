@@ -219,7 +219,7 @@ const emptyBooksPage = () => jsonResp(
   {total: 0, page: 1, page_size: 24, total_pages: 0, books: []});
 
 test('alicesw 0.1.7: custom domain whitelist, tokens never leave declared hosts', async () => {
-  assert.equal(manifest.version, '0.1.11');
+  assert.equal(manifest.version, '0.1.12');
   const host = hostWith(() => emptyBooksPage());
   const plugin = createPlugin(host);
   for (const bad of [
@@ -784,12 +784,11 @@ test('alicesw rescan: empty /users/me is not logged in, id-only carries identifi
     return rawResp(404, {});
   });
   const plugin = createPlugin(host);
-  assert.deepEqual(
-    await plugin.profile({settings: {accessToken: 'empty-token'}}),
-    {loggedIn: false});
-  assert.deepEqual(
-    await plugin.profile({settings: {accessToken: 'blank-token'}}),
-    {loggedIn: false});
+  for (const accessToken of ['empty-token', 'blank-token']) {
+    const state = await plugin.profile({settings: {accessToken}});
+    assert.equal(state.loggedIn, false);
+    assert.match(state.message, /登录已失效/);
+  }
   const profile = await plugin.profile({settings: {accessToken: 'id-token'}});
   validateResult('profile', profile, manifest);
   assert.equal(profile.loggedIn, true);
@@ -1044,7 +1043,9 @@ test('alicesw rescan: logout during in-flight refresh does not resurrect', async
   await profilePromise; // in-flight caller may finish either way
   const stored = JSON.parse(host.store.get('alicesw.session'));
   assert.equal(stored.loggedOut, true, 'refresh did not overwrite tombstone');
-  assert.deepEqual(await plugin.profile({settings}), {loggedIn: false});
+  const loggedOut = await plugin.profile({settings});
+  assert.equal(loggedOut.loggedIn, false);
+  assert.match(loggedOut.message, /还没登录|登录已失效/);
 });
 
 test('alicesw rescan: login values/fields/data shapes, detail has no undefined', async () => {
@@ -1464,4 +1465,93 @@ test('alicesw 0.1.11: JSON paste and settings combined paste; bad token located'
   // Bad pair: refresh attempt fails distinctly, never as a missing book.
   await assert.rejects(() => plugin3.login({accessToken: 'wrong-token r-3'}),
     (error) => /令牌续期失败/.test(error.message));
+});
+
+test('alicesw 0.1.12: login state + shelf detection surface', async () => {
+  validateManifest(manifest);
+  assert.ok(manifest.features.includes('accountProfile'));
+  assert.ok(manifest.features.includes('accountCollections'));
+  assert.ok(manifest.features.includes('accountSync:bookshelf'));
+
+  // Logged out: profile/accountProfile say so with guidance, shelf
+  // surfaces throw AUTH_REQUIRED instead of faking an empty shelf.
+  const fresh = createPlugin(mockHost());
+  validateMethods(fresh, manifest);
+  const outProfile = await fresh.profile({});
+  validateResult('profile', outProfile, manifest);
+  assert.equal(outProfile.loggedIn, false);
+  assert.match(outProfile.message, /还没登录.*粘贴/);
+  assert.deepEqual(await fresh.accountProfile({}), {signedIn: false});
+  await assert.rejects(() => fresh.accountCollections({media: 'novel'}),
+    (error) => error.code === 'AUTH_REQUIRED' && /粘贴/.test(error.message));
+  await assert.rejects(() => fresh.library({page: 1}),
+    (error) => error.code === 'AUTH_REQUIRED' && /粘贴/.test(error.message));
+
+  // Expired/invalid token: logged-out with re-paste guidance, no throw.
+  const stale = createPlugin(mockHost());
+  const staleProfile = await stale.profile(
+    {settings: {accessToken: 'wrong-token'}});
+  assert.equal(staleProfile.loggedIn, false);
+  assert.match(staleProfile.message, /登录已失效.*重新/);
+  assert.deepEqual(await stale.accountProfile(
+    {settings: {accessToken: 'wrong-token'}}), {signedIn: false});
+
+  // Logged in: profile/accountProfile carry the nickname, library
+  // carries the shelf total, accountCollections exposes the shelf
+  // with its count and containsItem.
+  const host = mockHost();
+  const plugin = createPlugin(host);
+  await plugin.login({accessToken: 'good-token'});
+  const profile = await plugin.profile({});
+  validateResult('profile', profile, manifest);
+  assert.equal(profile.loggedIn, true);
+  assert.equal(profile.nickname, '主人');
+  assert.match(profile.message, /已登录爱丽丝书屋/);
+  const account = await plugin.accountProfile({});
+  validateResult('accountProfile', account, manifest);
+  assert.equal(account.signedIn, true);
+  assert.equal(account.displayName, '主人');
+  assert.equal(account.handle, 'zzh');
+
+  const library = await plugin.library({page: 1});
+  validateResult('library', library, manifest, {page: 1});
+  assert.equal(library.total, 1);
+
+  const collections = await plugin.accountCollections(
+    {media: 'novel', itemId: '51291'});
+  validateResult('accountCollections', collections, manifest);
+  assert.equal(collections.canCreate, false);
+  assert.equal(collections.collections.length, 1);
+  const shelf = collections.collections[0];
+  assert.equal(shelf.kind, 'shelf');
+  assert.equal(shelf.title, '我的书架');
+  assert.equal(shelf.count, 1);
+  assert.equal(shelf.containsItem, true);
+  const notOnShelf = await plugin.accountCollections(
+    {media: 'novel', itemId: '99999'});
+  assert.equal(notOnShelf.collections[0].containsItem, false);
+  assert.equal(notOnShelf.collections[0].count, 1);
+
+  // mutateCollection/syncAccountState: add works, remove/create are
+  // honest failures (DELETE is sandbox-blocked), never fake success.
+  const added = await plugin.mutateCollection({
+    action: 'add', collectionId: shelf.id, media: 'novel', itemId: '51291'});
+  validateResult('mutateCollection', added, manifest);
+  assert.equal(added.ok, true);
+  assert.equal(added.collectionId, shelf.id);
+  await assert.rejects(() => plugin.mutateCollection({
+    action: 'remove', collectionId: shelf.id, media: 'novel', itemId: '51291'}),
+    (error) => error.code === 'ACCESS_DENIED' && /网站上移除/.test(error.message));
+  await assert.rejects(() => plugin.mutateCollection({
+    action: 'create', collectionId: '', media: 'novel', title: '分组'}),
+    (error) => error.code === 'ACCESS_DENIED');
+
+  const synced = await plugin.syncAccountState(
+    {event: 'bookshelf', media: 'novel', itemId: '51291', active: true});
+  validateResult('syncAccountState', synced, manifest);
+  assert.deepEqual([synced.ok, synced.synced], [true, true]);
+  const unsynced = await plugin.syncAccountState(
+    {event: 'bookshelf', media: 'novel', itemId: '51291', active: false});
+  assert.deepEqual([unsynced.ok, unsynced.synced], [false, false]);
+  assert.match(unsynced.message, /网站上移除/);
 });

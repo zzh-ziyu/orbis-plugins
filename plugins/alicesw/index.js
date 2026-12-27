@@ -1,4 +1,4 @@
-// 爱丽丝书屋 (alicesw) Orbis plugin. Version 0.1.11.
+// 爱丽丝书屋 (alicesw) Orbis plugin. Version 0.1.12.
 //
 // Site API (verified 2026-12-25 against www.alicesw.homes):
 //   GET  /api/v1/books?page&page_size&sort&keyword&category_id&tag&status
@@ -20,6 +20,14 @@
 // fields and step-by-step tips, including a bookmarklet that copies both
 // tokens at once. The plugin takes the tokens directly (login form or
 // settings, one shared session store) and refreshes them itself.
+//
+// Account detection surface (0.1.12): profile/accountProfile report the
+// real login state (loggedIn + nickname, expired tokens report logged
+// out with re-paste guidance), library returns the shelf Page with its
+// total, and accountCollections exposes the shelf as one kind:'shelf'
+// collection with its book count and containsItem. mutateCollection and
+// syncAccountState(bookshelf) only add: removal needs DELETE, which the
+// sandbox blocks, so remove/create fail with a plain explanation.
 //
 // Security note (0.1.7 audit): a custom domain is only accepted when it
 // matches a host pattern declared in manifest.json (alicesw.com and its
@@ -1156,7 +1164,7 @@ export default function createPlugin(host) {
     } else if (rows.length >= PAGE_SIZE && rows.length > 0) {
       nextPage = pageNumber + 1;
     }
-    return {items, nextPage};
+    return {items, nextPage, ...(totalKnown ? {total} : {})};
   }
 
   function queryString(params) {
@@ -1268,6 +1276,103 @@ export default function createPlugin(host) {
       }
     }
     return null;
+  }
+
+
+  // ---- account / bookshelf detection surface ------------------------------
+  // Shared by profile/accountProfile/library/accountCollections so the
+  // host source check and the shelf page all read the same truth.
+  const SHELF_COLLECTION_ID = 'alicesw-bookshelf';
+  const LOGIN_GUIDE = '点插件「登录」，按引导在手机浏览器登录站点后复制'
+    + ' access_token（建议连 refresh_token 一起）整段粘贴登录';
+
+  async function requireShelfSession(input) {
+    const session = await loadSession(input);
+    if (!session?.access && !session?.refresh) {
+      throw makeError('AUTH_REQUIRED', `还没登录爱丽丝书屋：${LOGIN_GUIDE}`);
+    }
+    return session;
+  }
+
+  async function fetchShelfPage(input, pageNumber, pageSize = PAGE_SIZE) {
+    const data = await api(input, '/bookshelf' + queryString({
+      page: pageNumber, page_size: pageSize,
+    }), {auth: true});
+    return {data, ...unwrapPage(data)};
+  }
+
+  // Shelf book count (+ whether itemId is on it). The count comes from
+  // the pagination total; containsItem scans pages until found or the
+  // shelf ends (bounded, shelf pages are small).
+  async function shelfState(input, itemId) {
+    const wanted = validId(itemId);
+    let count = null;
+    let containsItem = wanted ? false : undefined;
+    for (let pageNumber = 1; pageNumber <= 50; pageNumber += 1) {
+      const {rows, total, totalPages, totalKnown} =
+        await fetchShelfPage(input, pageNumber, 100);
+      if (count === null && totalKnown) count = total;
+      if (wanted && !containsItem) {
+        containsItem = rows.some((row) => {
+          const book = normalizeBook(row, {shelfRow: true});
+          return book && book.id === wanted;
+        });
+      }
+      const more = totalPages ? pageNumber < totalPages
+        : totalKnown ? pageNumber * 100 < total
+        : rows.length >= 100;
+      if (!more || (containsItem && count !== null)) break;
+      if (!wanted && count !== null) break;
+    }
+    return {count, containsItem};
+  }
+
+  async function addBookToShelf(input, itemId) {
+    try {
+      await api(input, `/bookshelf/books/${encodeURIComponent(itemId)}`, {
+        method: 'POST', body: {}, auth: true,
+      });
+    } catch (error) {
+      // Idempotent: already on the shelf counts as success.
+      const status = error?.status;
+      const serverCode = Number(error?.serverCode);
+      const already = /已在书架|已经在书架|已加入书架|已收藏|重复|already/i
+        .test(`${error?.serverMessage || ''} ${error?.message || ''} ${error?.serverCode ?? ''}`);
+      if ((status === 400 || status === 409 || serverCode === 400
+        || serverCode === 409) && already) {
+        return {ok: true, message: '这本书已经在爱丽丝书屋书架里了'};
+      }
+      throw error;
+    }
+    return {ok: true, message: '已加入爱丽丝书屋书架'};
+  }
+
+  // Real login state for profile/accountProfile: a stored token is only
+  // "logged in" once /users/me confirms it; expired/invalid tokens
+  // report logged out with re-paste guidance instead of throwing.
+  async function meState(input) {
+    const session = await loadSession(input);
+    if (!session?.access && !session?.refresh) {
+      return {loggedIn: false, message: `还没登录爱丽丝书屋：${LOGIN_GUIDE}`};
+    }
+    let raw;
+    try {
+      raw = await api(input, '/users/me', {auth: true});
+    } catch (error) {
+      if (error?.code === 'AUTH_REQUIRED') {
+        return {loggedIn: false,
+          message: `爱丽丝书屋登录已失效（令牌过期或无效）：重新${LOGIN_GUIDE}`};
+      }
+      throw error;
+    }
+    const me = meIdentity(raw);
+    if (!me) {
+      return {loggedIn: false,
+        message: `爱丽丝书屋登录已失效（站点没返回账号信息）：重新${LOGIN_GUIDE}`};
+    }
+    const nickname = me.nickname || me.username || me.email || me.id;
+    const name = me.username || me.nickname || me.email || me.id;
+    return {loggedIn: true, nickname, name, me};
   }
 
   return {
@@ -1531,27 +1636,25 @@ export default function createPlugin(host) {
     },
 
     async profile(input) {
-      const session = await loadSession(input);
-      if (!session?.access && !session?.refresh) return {loggedIn: false};
-      let raw;
-      try {
-        raw = await api(input, '/users/me', {auth: true});
-      } catch (error) {
-        // Only an auth failure means "not logged in"; network / rate-limit
-        // / server errors surface as themselves.
-        if (error?.code === 'AUTH_REQUIRED') return {loggedIn: false};
-        throw error;
+      const state = await meState(input);
+      if (!state.loggedIn) {
+        return {loggedIn: false, message: state.message};
       }
-      // Empty / identifier-less /users/me is not a login; report
-      // logged-out instead of throwing or claiming an anonymous login.
-      const me = meIdentity(raw);
-      if (!me) return {loggedIn: false};
-      const nickname = me.nickname || me.username || me.email || me.id;
-      const name = me.username || me.nickname || me.email || me.id;
       return {
         loggedIn: true,
-        ...(nickname ? {nickname} : {}),
-        ...(name ? {name} : {}),
+        nickname: state.nickname,
+        name: state.name,
+        message: `已登录爱丽丝书屋（${state.nickname}）`,
+      };
+    },
+
+    async accountProfile(input) {
+      const state = await meState(input);
+      if (!state.loggedIn) return {signedIn: false};
+      return {
+        signedIn: true,
+        displayName: text(state.nickname, 512),
+        ...(state.me.username ? {handle: text(state.me.username, 512)} : {}),
       };
     },
 
@@ -1896,39 +1999,20 @@ export default function createPlugin(host) {
 
     async library(input) {
       const pageNumber = page(input?.page);
-      const session = await loadSession(input);
-      if (!session?.access && !session?.refresh) {
-        throw makeError('AUTH_REQUIRED', '看书架要先在插件设置里填 access_token');
-      }
-      const data = await api(input, '/bookshelf' + queryString({
-        page: pageNumber, page_size: PAGE_SIZE,
-      }), {auth: true});
+      await requireShelfSession(input);
+      const {data} = await fetchShelfPage(input, pageNumber);
       // Flat shelf rows (book_id/book_title/...) and nested {book:{...}}
       // rows share normalizeBook via pageResult. Rows missing a title are
       // kept with a counted placeholder; rows missing an id are filtered.
+      // pageResult carries the shelf total when the site reports it.
       return pageResult(input, data, pageNumber, {countMissingTitles: true, shelfRows: true});
     },
 
     async addToLibrary(input) {
       const itemId = validId(input?.itemId);
       if (!itemId) throw makeError('BAD_INPUT', '缺少书籍 id');
-      try {
-        await api(input, `/bookshelf/books/${encodeURIComponent(itemId)}`, {
-          method: 'POST', body: {}, auth: true,
-        });
-      } catch (error) {
-        // Idempotent: already on the shelf counts as success.
-        const status = error?.status;
-        const serverCode = Number(error?.serverCode);
-        const already = /已在书架|已经在书架|已加入书架|已收藏|重复|already/i
-          .test(`${error?.serverMessage || ''} ${error?.message || ''} ${error?.serverCode ?? ''}`);
-        if ((status === 400 || status === 409 || serverCode === 400
-          || serverCode === 409) && already) {
-          return {ok: true, message: '这本书已经在爱丽丝书屋书架里了'};
-        }
-        throw error;
-      }
-      return {ok: true, message: '已加入爱丽丝书屋书架'};
+      await requireShelfSession(input);
+      return addBookToShelf(input, itemId);
     },
 
     async removeFromLibrary(input) {
@@ -1940,6 +2024,71 @@ export default function createPlugin(host) {
       // so the host does not offer the control; this stays as a clear
       // explanation if it is ever called anyway.
       throw makeError('ACCESS_DENIED', '插件里暂时移不出书架，请在爱丽丝书屋网站上移除');
+    },
+
+    // The site shelf as one host-visible collection, so source checks
+    // and the favorites page can see the account shelf and its count.
+    async accountCollections(input) {
+      await requireShelfSession(input);
+      const {count, containsItem} = await shelfState(input, input?.itemId);
+      return {
+        canCreate: false,
+        collections: [{
+          id: SHELF_COLLECTION_ID,
+          title: '我的书架',
+          subtitle: '爱丽丝书屋账号书架（插件内只能加入，移除请在网站上操作）',
+          ...(count !== null ? {count} : {}),
+          kind: 'shelf',
+          writable: true,
+          ...(containsItem !== undefined ? {containsItem} : {}),
+          canCreate: false,
+        }],
+      };
+    },
+
+    async mutateCollection(input) {
+      const action = text(input?.action);
+      if (action === 'remove' || action === 'create') {
+        throw makeError('ACCESS_DENIED', action === 'remove'
+          ? '插件里暂时移不出书架（站点移除走 DELETE，沙箱不允许），请在爱丽丝书屋网站上移除'
+          : '爱丽丝书屋书架不能新建分组');
+      }
+      if (action !== 'add') {
+        throw makeError('BAD_INPUT', `不支持的书架操作：${text(action, 40)}`);
+      }
+      if (text(input?.collectionId) !== SHELF_COLLECTION_ID) {
+        throw makeError('NOT_FOUND', '这个书架集合不存在，请刷新后重试');
+      }
+      const ids = [...new Set([
+        ...(Array.isArray(input?.itemIds) ? input.itemIds : []),
+        ...(input?.itemId ? [input.itemId] : []),
+      ].map(validId).filter(Boolean))];
+      if (!ids.length) throw makeError('BAD_INPUT', '缺少书籍 id');
+      await requireShelfSession(input);
+      let message = '';
+      for (const id of ids) {
+        message = (await addBookToShelf(input, id)).message;
+      }
+      return {ok: true, collectionId: SHELF_COLLECTION_ID,
+        message: ids.length > 1 ? `已加入爱丽丝书屋书架（${ids.length} 本）` : message};
+    },
+
+    // Host bookshelf sync: adding in Orbis adds to the site shelf;
+    // removing cannot (DELETE blocked), reported honestly as unsynced.
+    async syncAccountState(input) {
+      if (text(input?.event) !== 'bookshelf') {
+        return {ok: true, synced: false,
+          message: '爱丽丝书屋只同步书架加入，其他状态不同步'};
+      }
+      const itemId = validId(input?.itemId);
+      if (!itemId) throw makeError('BAD_INPUT', '缺少书籍 id');
+      if (input?.active === false) {
+        return {ok: false, synced: false,
+          message: '插件里暂时移不出爱丽丝书屋书架，请在网站上移除'};
+      }
+      await requireShelfSession(input);
+      const result = await addBookToShelf(input, itemId);
+      return {ok: true, synced: true, message: result.message};
     },
   };
 

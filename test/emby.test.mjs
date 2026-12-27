@@ -162,7 +162,7 @@ function mockHost({
 
 test('emby plugin manifest and methods validate', () => {
   validateManifest(manifest, {unrestricted: true});
-  assert.equal(manifest.version, '0.1.13');
+  assert.equal(manifest.version, '0.1.14');
   assert.deepEqual(manifest.permissions.network.origins, ['https://c2.zdz.plus']);
   assert.match(manifest.description, /信任模式/);
   assert.match(manifest.description, /仅登录时回退/);
@@ -200,6 +200,10 @@ test('emby login, browse, detail, chapters, resolve, favorites', async () => {
   assert.equal(profile.username, 'Zhang');
   assert.equal(profile.server, 'http://192.168.1.10:8096');
   assert.match(profile.message, /已登录 http:\/\/192\.168\.1\.10:8096（用户 Zhang）/);
+  const account = await plugin.accountProfile({settings});
+  validateResult('accountProfile', account, manifest);
+  assert.equal(account.signedIn, true);
+  assert.equal(account.displayName, 'Zhang');
 
   const latest = await plugin.latest({page: 1, settings});
   validateResult('latest', latest, manifest, {page: 1}, {unrestricted: true});

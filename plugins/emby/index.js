@@ -1116,7 +1116,7 @@ export default function createPlugin(host) {
 
   // --- plugin surface ---------------------------------------------------------
 
-  return {
+  const plugin = {
     settings(input) {
       const info = effectiveServerInfo(input);
       const currentLine = info && !info.error
@@ -1309,6 +1309,16 @@ export default function createPlugin(host) {
         }
         throw error;
       }
+    },
+
+    async accountProfile(input) {
+      const state = await plugin.profile(input);
+      if (!state.loggedIn) return {signedIn: false};
+      const displayName = text(state.nickname || state.username, 512);
+      return {
+        signedIn: true,
+        ...(displayName ? {displayName, handle: displayName} : {}),
+      };
     },
 
     async logout(input) {
@@ -1599,6 +1609,7 @@ export default function createPlugin(host) {
       return setFavorite(input, false);
     },
   };
+  return plugin;
 
   // Resolve a server-provided TranscodingUrl. The token is only appended
   // when the URL stays on the configured server origin; a cross-origin
