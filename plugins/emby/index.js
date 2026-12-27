@@ -1116,9 +1116,9 @@ export default function createPlugin(host) {
             + '登录后浏览自动使用会话绑定的服务器；未登录时不会自动连接默认服务器。')
         : '';
       return {
-        fields: [
+        items: [
           {
-            key: 'server', title: 'Emby 服务器地址', type: 'text',
+            key: 'server', title: 'Emby 服务器地址', type: 'text', role: 'baseUrl',
             description: currentLine
               + `默认 ${DEFAULT_SERVER}（仅登录时回退）；也可以填自己的，例如 http://192.168.1.10:8096。`
               + '非默认地址（自己的公网 HTTPS、局域网、http）不在插件声明域名内，'
@@ -1126,7 +1126,6 @@ export default function createPlugin(host) {
               + 'http 为明文传输，账号密码与令牌可能被窃听，仅建议可信局域网使用。'
               + '改地址后旧登录会话失效、需重新登录；API 密钥绑定旧服务器，'
               + '不会自动发往新地址。',
-            placeholder: DEFAULT_SERVER,
           },
           {
             key: 'apiKey', title: 'API 密钥（可选）', type: 'secret', secret: true,

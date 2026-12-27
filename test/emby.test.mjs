@@ -158,7 +158,7 @@ function mockHost({
 
 test('emby plugin manifest and methods validate', () => {
   validateManifest(manifest, {unrestricted: true});
-  assert.equal(manifest.version, '0.1.11');
+  assert.equal(manifest.version, '0.1.12');
   assert.deepEqual(manifest.permissions.network.origins, ['https://c2.zdz.plus']);
   assert.match(manifest.description, /信任模式/);
   assert.match(manifest.description, /仅登录时回退/);
@@ -316,13 +316,13 @@ test('loginUi and settings show the effective server address', async () => {
 
   const unfilled = plugin.settings({settings: {server: ''}});
   const unfilledByKey = Object.fromEntries(
-    unfilled.fields.map((field) => [field.key, field]));
+    unfilled.items.map((field) => [field.key, field]));
   assert.match(unfilledByKey.server.description, /未填写地址：登录时将连接默认 https:\/\/c2\.zdz\.plus/);
   assert.match(unfilledByKey.server.description, /登录后浏览自动使用会话绑定的服务器/);
   assert.equal('defaultValue' in unfilledByKey.server, false);
 
   const settings = plugin.settings({settings: {server: 'https://emby.example.org'}});
-  const byKey = Object.fromEntries(settings.fields.map((field) => [field.key, field]));
+  const byKey = Object.fromEntries(settings.items.map((field) => [field.key, field]));
   assert.match(byKey.server.description, /当前生效地址：https:\/\/emby\.example\.org/);
   assert.match(byKey.server.description, /信任模式/);
   assert.match(byKey.server.description, /明文传输/);
