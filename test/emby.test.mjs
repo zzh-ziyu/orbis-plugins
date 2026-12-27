@@ -162,7 +162,7 @@ function mockHost({
 
 test('emby plugin manifest and methods validate', () => {
   validateManifest(manifest, {unrestricted: true});
-  assert.equal(manifest.version, '0.1.14');
+  assert.equal(manifest.version, '0.1.15');
   assert.deepEqual(manifest.permissions.network.origins, ['https://c2.zdz.plus']);
   assert.match(manifest.description, /信任模式/);
   assert.match(manifest.description, /仅登录时回退/);
@@ -190,7 +190,7 @@ test('emby login, browse, detail, chapters, resolve, favorites', async () => {
     'http://192.168.1.10:8096/emby/Users/AuthenticateByName'));
   // Per-install random DeviceId, Version matches the manifest.
   assert.match(host.calls[0].headers['X-Emby-Authorization'],
-    /DeviceId="orbis-[^"]+", Version="0\.1\.10"/);
+    /DeviceId="orbis-[^"]+", Version="0\.1\.15"/);
   assert.doesNotMatch(host.calls[0].headers['X-Emby-Authorization'],
     /orbis-emby-plugin/);
 
@@ -304,41 +304,57 @@ test('emby login, browse, detail, chapters, resolve, favorites', async () => {
 test('loginUi and settings show the effective server address', async () => {
   const plugin = createPlugin(mockHost());
 
-  // Filled in settings: that address is the one shown.
   const filled = plugin.loginUi({settings: {server: 'https://emby.example.org:8920'}});
   assert.match(filled.tips, /将连接 https:\/\/emby\.example\.org:8920/);
-  assert.match(filled.tips, /设置中填写的地址/);
   assert.match(filled.tips, /信任模式/);
+  assert.match(filled.tips, /API 密钥会出现在媒体 URL/);
   assert.doesNotMatch(filled.tips, /将连接 https:\/\/c2\.zdz\.plus/);
+  assert.deepEqual(filled.fields.map((f) => f.key),
+    ['username', 'password', 'apiKey', 'userId']);
 
-  // Empty: the default is shown as the effective address.
   const empty = plugin.loginUi({settings: {server: ''}});
   assert.match(empty.tips, /将连接 https:\/\/c2\.zdz\.plus/);
-  assert.match(empty.tips, /未填写地址，使用默认服务器/);
 
-  // Host passed no settings: the rule is stated instead of a fixed address.
   const noSettings = plugin.loginUi();
-  assert.match(noSettings.tips, /将连接插件设置中的服务器地址，未填时为默认 https:\/\/c2\.zdz\.plus/);
+  assert.match(noSettings.tips, /未填时为默认 https:\/\/c2\.zdz\.plus/);
 
-  // http LAN address: plaintext warning.
   const lan = plugin.loginUi({settings: {server: 'http://192.168.1.10:8096'}});
   assert.match(lan.tips, /明文传输/);
 
+  // Settings: server address only, short description, no key fields.
   const unfilled = plugin.settings({settings: {server: ''}});
-  const unfilledByKey = Object.fromEntries(
-    unfilled.items.map((field) => [field.key, field]));
-  assert.match(unfilledByKey.server.description, /未填写地址：登录时将连接默认 https:\/\/c2\.zdz\.plus/);
-  assert.match(unfilledByKey.server.description, /登录后浏览自动使用会话绑定的服务器/);
-  assert.equal('defaultValue' in unfilledByKey.server, false);
+  assert.deepEqual(unfilled.items.map((f) => f.key), ['server']);
+  assert.match(unfilled.items[0].description,
+    /留空登录默认 https:\/\/c2\.zdz\.plus/);
+  assert.equal('defaultValue' in unfilled.items[0], false);
 
   const settings = plugin.settings({settings: {server: 'https://emby.example.org'}});
-  const byKey = Object.fromEntries(settings.items.map((field) => [field.key, field]));
-  assert.match(byKey.server.description, /当前生效地址：https:\/\/emby\.example\.org/);
-  assert.match(byKey.server.description, /信任模式/);
-  assert.match(byKey.server.description, /明文传输/);
-  assert.match(byKey.apiKey.description, /api_key 参数/);
-  assert.match(byKey.apiKey.description, /建议改用账号登录/);
-  assert.match(byKey.userId.description, /留空自动取服务器第一个可用用户/);
+  assert.deepEqual(settings.items.map((f) => f.key), ['server']);
+  assert.match(settings.items[0].description,
+    /当前：https:\/\/emby\.example\.org/);
+  assert.match(settings.items[0].description, /信任模式/);
+});
+
+test('api-key login from the login page persists and binds to its server', async () => {
+  const host = mockHost({acceptedTokens: ['mock-api-key']});
+  const plugin = createPlugin(host);
+  const login = await plugin.login({
+    settings: {server: 'https://a.example.org'},
+    values: {apiKey: 'mock-api-key'},
+  });
+  assert.equal(login.loggedIn, true);
+  // No apiKey in settings anymore: stored key drives browsing, even
+  // with the server setting empty (bound server is reused).
+  const latest = await plugin.latest({page: 1, settings: {server: ''}});
+  assert.ok(latest.items.length > 0);
+  // Changing the server must not send the bound key to the new address.
+  await assert.rejects(
+    plugin.latest({page: 1, settings: {server: 'https://b.example.org'}}),
+    (error) => error.code === 'AUTH_REQUIRED' && /绑定/.test(error.message));
+  await plugin.logout({settings: {server: 'https://a.example.org'}});
+  await assert.rejects(
+    plugin.latest({page: 1, settings: {server: 'https://a.example.org'}}),
+    (error) => error.code === 'AUTH_REQUIRED');
 });
 
 test('non-declared servers require trust mode with an actionable error', async () => {
@@ -421,7 +437,7 @@ test('api key is bound to its server and the first user is cached', async () => 
 
   const logout = await plugin.logout({settings: settingsB});
   assert.equal(logout.loggedIn, false);
-  assert.match(logout.message, /仍填有 API 密钥/);
+  assert.match(logout.message, /旧版设置里填的 API 密钥删不掉/);
   // After explicitly clearing the binding, B can be confirmed and used.
   const latestB = await plugin.latest({page: 1, settings: settingsB});
   assert.equal(latestB.items.length, 2);
@@ -721,7 +737,7 @@ test('non-login calls without settings.server never connect to the default', asy
     settings: {server: ''}, values: {username: 'zhang', password: 'secret'},
   });
   assert.equal(login.server, 'https://c2.zdz.plus');
-  assert.match(login.message, /浏览会自动使用会话绑定的 https:\/\/c2\.zdz\.plus/);
+  assert.match(login.message, /已登录 https:\/\/c2\.zdz\.plus/);
   assert.ok(host.calls[0].url.startsWith(
     'https://c2.zdz.plus/emby/Users/AuthenticateByName'));
 

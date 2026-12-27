@@ -28,7 +28,7 @@
 //   api_key query parameter (that is Emby's URL scheme); the value is
 //   the user's revocable AccessToken whenever account login is used.
 //   Server API keys only end up in those URLs in API-key mode, which the
-//   settings text warns about. Stream URLs get a finite expiresAt so
+//   login tips warn about. Stream URLs get a finite expiresAt so
 //   the host re-resolves instead of caching a token URL forever.
 //
 // Playback reporting (Playing/Progress/Stopped) is deferred: the host
@@ -48,7 +48,7 @@
 //   POST|DELETE /emby/Users/{userId}/FavoriteItems/{itemId}
 /** @param {import('../../../orbis-connector-starter/sdk/fanfan.d.ts').Host} host */
 export default function createPlugin(host) {
-  const VERSION = '0.1.10';
+  const VERSION = '0.1.15';
   const DEFAULT_SERVER = 'https://c2.zdz.plus';
   const PAGE_SIZE = 24;
   const CHAPTER_PAGE = 200;
@@ -56,6 +56,7 @@ export default function createPlugin(host) {
   const DEVICE_ID_KEY = 'emby.deviceId';
   const API_BINDING_KEY = 'emby.apiKeyBinding';
   const API_USER_KEY = 'emby.apiKeyUser';
+  const API_KEY_KEY = 'emby.apiKeyLogin'; // login-page API key, bound to its server
   // Finite stream-URL lifetime: the token itself may live longer, but the
   // host should re-resolve after this instead of caching a token URL.
   const STREAM_TTL_MS = 6 * 60 * 60 * 1000;
@@ -386,6 +387,16 @@ export default function createPlugin(host) {
     return null;
   }
 
+  // API key entered on the login page (0.1.15 removed it from
+  // settings; a legacy settings key is still read as fallback).
+  let apiKeyMemo = null; // null = not loaded, false = none stored
+  async function storedApiKey() {
+    if (apiKeyMemo !== null) return apiKeyMemo || null;
+    const raw = await storageGetJson(API_KEY_KEY);
+    apiKeyMemo = (raw?.apiKey && raw?.server) ? raw : false;
+    return apiKeyMemo || null;
+  }
+
   // Resolve the current session, enforcing server binding:
   // - account session for the current server wins over a configured API
   //   key (media URLs then carry the revocable AccessToken);
@@ -412,16 +423,24 @@ export default function createPlugin(host) {
           return {...stored, server: parsed.base};
         }
       }
-      const apiKey = text(settings?.apiKey);
+      const keyRecord = await storedApiKey();
+      const apiKey = text(settings?.apiKey) || text(keyRecord?.apiKey);
       if (apiKey) {
+        // Login-page key carries its bound server; a legacy settings
+        // key must match the recorded binding fingerprint.
+        const boundServer = text(settings?.apiKey)
+          ? (await storageGetJson(API_BINDING_KEY))?.server
+          : keyRecord?.server;
         const binding = await storageGetJson(API_BINDING_KEY);
-        if (binding?.server && binding.fingerprint === fingerprint(apiKey)) {
-          const parsed = parseServer(binding.server);
+        if (boundServer && (text(settings?.apiKey)
+          ? binding?.fingerprint === fingerprint(apiKey) : true)) {
+          const parsed = parseServer(boundServer);
           assertTrust(parsed);
           return {
             kind: 'apiKey', server: parsed.base, token: apiKey,
-            userId: text(settings.userId), userName: '',
-            apiKeyFingerprint: binding.fingerprint,
+            userId: text(settings?.userId) || text(keyRecord?.userId),
+            userName: text(keyRecord?.userName),
+            apiKeyFingerprint: fingerprint(apiKey),
           };
         }
       }
@@ -438,9 +457,18 @@ export default function createPlugin(host) {
       await clearAccountSession();
       stale = {stale: true, previousServer: stored.server, server: parsed.base};
     }
-    const apiKey = text(settings?.apiKey);
+    const keyRecord = await storedApiKey();
+    const apiKey = text(settings?.apiKey) || text(keyRecord?.apiKey);
     if (apiKey) {
       const fp = fingerprint(apiKey);
+      if (!text(settings?.apiKey) && keyRecord?.server
+        && keyRecord.server !== parsed.base) {
+        throw host.error('AUTH_REQUIRED',
+          `服务器地址已变更：API 密钥绑定的是 ${keyRecord.server}，`
+          + `未向 ${parsed.base} 发送。确认改用新服务器，`
+          + '请先点退出登录清除绑定，再在登录页重新填密钥；'
+          + '或把服务器地址改回旧地址。');
+      }
       const binding = await storageGetJson(API_BINDING_KEY);
       if (binding?.server && binding.server !== parsed.base
         && binding.fingerprint === fp) {
@@ -457,7 +485,8 @@ export default function createPlugin(host) {
       }
       return {
         kind: 'apiKey', server: parsed.base, token: apiKey,
-        userId: text(settings.userId), userName: '', apiKeyFingerprint: fp,
+        userId: text(settings?.userId) || text(keyRecord?.userId),
+        userName: text(keyRecord?.userName), apiKeyFingerprint: fp,
       };
     }
     return stale;
@@ -477,7 +506,7 @@ export default function createPlugin(host) {
       }
       throw host.error('AUTH_REQUIRED',
         `请先登录 Emby（当前服务器 ${where}）：在插件设置确认地址后点登录，`
-        + '或在设置里填 API 密钥');
+        + '或在登录页填 API 密钥');
     }
     if (!current.userId) {
       // API-key mode without a user id: first enabled user on the server,
@@ -494,7 +523,7 @@ export default function createPlugin(host) {
         .find((user) => user?.Id && !user?.Policy?.IsDisabled);
       if (!first) {
         throw host.error('AUTH_REQUIRED',
-          `服务器 ${current.server} 上没有可用用户，请在设置里填用户 ID`);
+          `服务器 ${current.server} 上没有可用用户，请在登录页填用户 ID`);
       }
       current.userId = first.Id;
       current.userName = first.Name || '';
@@ -1118,40 +1147,19 @@ export default function createPlugin(host) {
 
   const plugin = {
     settings(input) {
+      // Server address only; account/API key live on the login page
+      // (legacy settings apiKey/userId are still read as fallback).
       const info = effectiveServerInfo(input);
-      const currentLine = info && !info.error
-        ? (info.filled
-          ? `当前生效地址：${info.base}（设置中填写）。`
-          : `未填写地址：登录时将连接默认 ${info.base}，`
-            + '登录后浏览自动使用会话绑定的服务器；未登录时不会自动连接默认服务器。')
-        : '';
+      const description = info?.error
+        ? `地址有问题：${info.raw || info.error}`
+        : info?.filled
+          ? `当前：${info.base}。非默认地址需信任模式，http 为明文。`
+          : `留空登录默认 ${DEFAULT_SERVER}。非默认地址需信任模式。`;
       return {
         items: [
           {
-            key: 'server', title: 'Emby 服务器地址', type: 'text', role: 'baseUrl',
-            description: currentLine
-              + `默认 ${DEFAULT_SERVER}（仅登录时回退）；也可以填自己的，例如 http://192.168.1.10:8096。`
-              + '非默认地址（自己的公网 HTTPS、局域网、http）不在插件声明域名内，'
-              + '需在插件详情开启信任模式（宽松网络）才能连接。'
-              + 'http 为明文传输，账号密码与令牌可能被窃听，仅建议可信局域网使用。'
-              + '改地址后旧登录会话失效、需重新登录；API 密钥绑定旧服务器，'
-              + '不会自动发往新地址。',
-          },
-          {
-            key: 'apiKey', title: 'API 密钥（可选）', type: 'secret', secret: true,
-            description: '填了且未账号登录时用 API 密钥连接，不用账号登录；'
-              + '已账号登录时优先用账号（封面/播放/字幕 URL 带可撤销的用户令牌）。'
-              + '警告：API 密钥模式下密钥会出现在封面/播放/字幕 URL 的 api_key 参数中，'
-              + '可能随日志或分享链接泄露，建议改用账号登录。'
-              + '未填写服务器地址且密钥未绑定过服务器时，密钥不会发往默认服务器。'
-              + '密钥绑定首次使用的服务器，改地址后不会发送到新服务器，'
-              + '需点退出登录清除绑定后重新确认。在 Emby 后台「API 密钥」里创建。',
-          },
-          {
-            key: 'userId', title: '用户 ID（可选）', type: 'text',
-            description: '用 API 密钥时可指定以哪个用户身份浏览；'
-              + '留空自动取服务器第一个可用用户（结果缓存并绑定该服务器，'
-              + '改服务器后自动重新获取）。',
+            key: 'server', title: '服务器地址', type: 'text', role: 'baseUrl',
+            description, placeholder: DEFAULT_SERVER,
           },
         ],
       };
@@ -1161,29 +1169,26 @@ export default function createPlugin(host) {
       const info = effectiveServerInfo(input);
       let tips;
       if (info?.error) {
-        tips = `插件设置中的服务器地址有问题（${info.raw || info.error}），`
-          + '请先在设置里修正再登录，修正前不会发送用户名和密码；'
-          + `地址未填时登录默认连接 ${DEFAULT_SERVER}。`;
+        tips = `设置中的服务器地址有问题（${info.raw || info.error}），`
+          + '请先在设置里修正再登录。';
       } else if (info) {
         const warning = trustWarning(info);
-        tips = `将连接 ${info.base}`
-          + `（${info.filled ? '设置中填写的地址' : '未填写地址，使用默认服务器'}），`
-          + '用户名和密码只会发送到这个地址。'
+        tips = `将连接 ${info.base}，凭据只发往这个地址。`
           + (warning ? `${warning}。` : '')
-          + (info.filled ? '' : '登录后浏览会自动使用这个会话绑定的服务器，'
-            + '不用再去设置里填地址。')
-          + '如这不是你的服务器，请先在插件设置里改地址再登录。';
+          + '账号登录优先；API 密钥会出现在媒体 URL 中，不如账号安全。';
       } else {
-        tips = '将连接插件设置中的服务器地址，未填时为默认 '
-          + `${DEFAULT_SERVER}；用户名和密码只会发送到该地址。`
-          + '请先在设置里确认地址，如不是你的服务器请改后再登录。'
-          + '非默认域名、局域网或 http 地址需先在插件详情开启信任模式（宽松网络），'
-          + 'http 为明文传输。';
+        tips = '将连接设置中的服务器地址，未填时为默认 '
+          + `${DEFAULT_SERVER}；凭据只发往该地址。`
+          + '非默认地址需信任模式，http 为明文。'
+          + 'API 密钥会出现在媒体 URL 中，不如账号安全。';
       }
       return {
         fields: [
-          {key: 'username', label: 'Emby 用户名', type: 'text'},
-          {key: 'password', label: 'Emby 密码', type: 'password', secret: true},
+          {key: 'username', label: '用户名', type: 'text'},
+          {key: 'password', label: '密码', type: 'password', secret: true},
+          {key: 'apiKey', label: 'API 密钥（可选，代替账号）',
+            type: 'password', secret: true},
+          {key: 'userId', label: '用户 ID（可选）', type: 'text'},
         ],
         tips,
       };
@@ -1193,9 +1198,40 @@ export default function createPlugin(host) {
       const values = input?.values || input?.fields || input?.data || input || {};
       const username = text(values.username);
       const password = String(values.password ?? '');
-      if (!username) throw badInput('请输入 Emby 用户名');
+      const apiKey = text(values.apiKey);
       const parsed = loginServer(input);
       const base = parsed.base;
+      if (!username && apiKey) {
+        // API-key login: validate against the server and resolve the
+        // user before storing anything.
+        const users = await request(input,
+          {server: base, kind: 'apiKey', token: apiKey}, '/emby/Users',
+          {authMessage: `登录 ${base} 失败：API 密钥无效或不属于这台服务器`});
+        const rows = Array.isArray(users) ? users : [];
+        const wanted = text(values.userId);
+        const user = wanted
+          ? rows.find((row) => String(row?.Id) === wanted)
+          : rows.find((row) => row?.Id && !row?.Policy?.IsDisabled);
+        if (!user?.Id) {
+          throw host.error('AUTH_REQUIRED', wanted
+            ? `服务器 ${base} 上没有用户 ID ${wanted}`
+            : `服务器 ${base} 上没有可用用户，请填用户 ID`);
+        }
+        pageCache.clear();
+        await clearAccountSession(); // explicit key login takes over
+        apiKeyMemo = {
+          server: base, apiKey, userId: user.Id,
+          userName: text(user.Name, 100),
+        };
+        await storageSetJson(API_KEY_KEY, apiKeyMemo);
+        await storageSetJson(API_BINDING_KEY,
+          {server: base, fingerprint: fingerprint(apiKey)});
+        return {
+          loggedIn: true, server: base, username: apiKeyMemo.userName,
+          message: `已用 API 密钥登录 ${base}（用户 ${apiKeyMemo.userName || user.Id}）`,
+        };
+      }
+      if (!username) throw badInput('请输入 Emby 用户名，或填 API 密钥');
       const data = await request(input, {server: base, kind: 'login'},
         '/emby/Users/AuthenticateByName',
         {method: 'POST', body: {Username: username, Pw: password},
@@ -1216,17 +1252,11 @@ export default function createPlugin(host) {
         server: base, token: data.AccessToken,
         userId: data.User.Id, userName: sessionMemo.userName,
       });
-      const hasApiKey = Boolean(text(settingsOf(input)?.apiKey));
       return {
         loggedIn: true,
         server: base,
         username: sessionMemo.userName,
-        message: `已登录 ${base}（用户 ${sessionMemo.userName}）`
-          + (parsed.filled ? ''
-            : `；这是未填地址时登录回退的默认服务器，浏览会自动使用会话绑定的 ${base}，不用再填设置`)
-          + (hasApiKey
-            ? '；设置里填有 API 密钥，浏览与播放将优先使用账号令牌，密钥保留未用'
-            : ''),
+        message: `已登录 ${base}（用户 ${sessionMemo.userName}）`,
         session: {token: data.AccessToken},
       };
     },
@@ -1267,7 +1297,7 @@ export default function createPlugin(host) {
         return {
           loggedIn: false,
           server: base,
-          message: `未登录 ${base}，请先登录或在设置里填 API 密钥`,
+          message: `未登录 ${base}，请先登录或在登录页填 API 密钥`,
         };
       }
       if (current.stale) {
@@ -1323,6 +1353,8 @@ export default function createPlugin(host) {
 
     async logout(input) {
       await clearAccountSession();
+      apiKeyMemo = false;
+      await storageRemove(API_KEY_KEY);
       await storageRemove(API_BINDING_KEY);
       await storageRemove(API_USER_KEY);
       pageCache.clear();
@@ -1334,8 +1366,7 @@ export default function createPlugin(host) {
         ok: true,
         ...(base ? {server: base} : {}),
         message: hasApiKey
-          ? '已清除本地登录会话与 API 密钥的服务器绑定；设置里仍填有 API 密钥，'
-            + '下次使用会重新绑定当前服务器，如需彻底停用请在设置里删除 API 密钥'
+          ? '已退出登录；旧版设置里填的 API 密钥删不掉，下次打开仍会被读到'
           : '已退出登录',
       };
     },

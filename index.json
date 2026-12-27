@@ -7,10 +7,10 @@
       "id": "cn.zhang.orbis.alicesw",
       "name": "爱丽丝书屋",
       "mediaType": "novel",
-      "version": "0.1.12",
+      "version": "0.1.13",
       "apiVersion": "0.1",
       "author": "Zhang",
-      "description": "爱丽丝书屋全站插件：发现页为热度周榜，浏览、搜索、分类与标签筛选、章节阅读；点「登录」按引导粘贴站点令牌后可看书架、读登录后章节（站点令牌只存浏览器 localStorage、接口不认 cookie，真网页登录不可行，登录页给站点入口和手机复制令牌的步骤，两个令牌可整段粘贴自动拆分）。默认永久地址 alicesw.com，站点地址可在设置里切换镜像域名；自定义域名只接受已声明模式（alicesw.com、*.alicesw.com、alicesw.homes、*.alicesw.homes、alicesw1~20.homes 含 www），未声明域名会被拒绝、令牌不会发往未声明域名。来源检测可验账号登录状态与书架（profile/accountProfile 报登录状态与昵称，令牌失效明确报未登录并引导重新粘贴；书架集合带本数，插件内只能加入书架、移除请在网站操作）。",
+      "description": "爱丽丝书屋全站插件：热度周榜发现、浏览、搜索、分类与标签、章节阅读。点「登录」按引导粘贴令牌后可看书架、读登录后章节。默认永久地址 alicesw.com，可切镜像或填自定义域名（仅已声明模式）。",
       "license": "UNLICENSED",
       "languages": [
         "zh-CN"
@@ -75,16 +75,16 @@
           "https://cdn.jsdelivr.net/gh/zzh-ziyu/orbis-plugins@main/dist/cn.zhang.orbis.alicesw.zip",
           "https://zzh-ziyu.github.io/orbis-plugins/dist/cn.zhang.orbis.alicesw.zip"
         ],
-        "sha256": "17e18b8f78604c97c5c44dd0f9c97cd56c719ff50f1042a7ef516266874e5f95",
-        "size": 104866
+        "sha256": "b53f2d624536888f6b9d13ecaca6ae8e7fdc0444f534578921522d7e4e25107c",
+        "size": 103290
       },
-      "updatedAt": "2026-12-27T16:42:23Z"
+      "updatedAt": "2026-12-27T17:02:25Z"
     },
     {
       "id": "cn.zhang.orbis.emby",
       "name": "Emby",
       "mediaType": "video",
-      "version": "0.1.14",
+      "version": "0.1.15",
       "apiVersion": "0.1",
       "author": "Zhang",
       "description": "连接 Emby 服务器（默认 c2.zdz.plus 仅登录时回退，登录时明示将连接的地址；登录后未在设置填写地址时浏览自动使用会话绑定的服务器，未登录不会自动连接默认服务器）：发现页默认显示最近上映的电影，分类按媒体库划分，可切换类型与排序；浏览/搜索电影与剧集，按季选集播放（直连优先，可转码 HLS），收藏同步到 Emby。非默认地址（自己的公网 HTTPS、局域网或 http）不在声明域名内，需在插件详情开启信任模式（宽松网络）；http 为明文传输。改地址后旧登录会话失效；API 密钥模式下密钥会出现在媒体 URL 中，建议账号登录。",
@@ -106,16 +106,16 @@
           "https://cdn.jsdelivr.net/gh/zzh-ziyu/orbis-plugins@main/dist/cn.zhang.orbis.emby.zip",
           "https://zzh-ziyu.github.io/orbis-plugins/dist/cn.zhang.orbis.emby.zip"
         ],
-        "sha256": "33098c05a640860792e5498448365d78f8e01a9bdc70c381d5fe4bfd37216edd",
-        "size": 72038
+        "sha256": "b843455c10fa883058a47b34e7b2005b79e373da0dc2a704c960924ae95f7b1e",
+        "size": 72581
       },
-      "updatedAt": "2026-12-27T16:42:23Z"
+      "updatedAt": "2026-12-27T17:02:25Z"
     },
     {
       "id": "cn.zhang.orbis.novel-library",
       "name": "我的小说库",
       "mediaType": "novel",
-      "version": "0.3.9",
+      "version": "0.3.10",
       "apiVersion": "0.1",
       "author": "Zhang",
       "description": "直连 GitHub 私有小说库仓库（catalog.json + 整本 TXT），插件内网页登录 GitHub 或填只读令牌，无需自建服务器。",
@@ -141,10 +141,10 @@
           "https://cdn.jsdelivr.net/gh/zzh-ziyu/orbis-plugins@main/dist/cn.zhang.orbis.novel-library.zip",
           "https://zzh-ziyu.github.io/orbis-plugins/dist/cn.zhang.orbis.novel-library.zip"
         ],
-        "sha256": "af8495b7579995b2b69bc315101b450b372fd265a57e2563ef068c66a0e589c6",
-        "size": 49719
+        "sha256": "c649405bc84d94795488405e3cfff14648c778841c7e1c2790083dd92219d25b",
+        "size": 52651
       },
-      "updatedAt": "2026-12-27T16:42:23Z"
+      "updatedAt": "2026-12-27T17:02:25Z"
     },
     {
       "id": "cn.zhang.orbis.qqmusic",
@@ -189,5 +189,5 @@
       "updatedAt": "2026-12-27T16:59:25Z"
     }
   ],
-  "updatedAt": "2026-12-27T16:59:25Z"
+  "updatedAt": "2026-12-27T17:02:25Z"
 }

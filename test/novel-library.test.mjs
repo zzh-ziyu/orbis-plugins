@@ -108,20 +108,39 @@ function defaultHandler(state = {}) {
 
 const tokenSettings = { repo: 'someone/novel-library', branch: 'main', githubToken: 'mock-token-1' };
 
-test('manifest is 0.3.9 and declares the LFS media origin', () => {
-  assert.equal(manifest.version, '0.3.9');
+test('manifest is 0.3.10 and declares the LFS media origin', () => {
+  assert.equal(manifest.version, '0.3.10');
   assert.ok(manifest.permissions.network.origins.includes('https://media.githubusercontent.com'));
 });
 
-test('settings expose coverRepo and the unverified web-cookie warning', async () => {
+test('settings are short with no token field; token lives on login page', async () => {
   const plugin = createPlugin(mockHost(defaultHandler()));
   const { items } = await plugin.settings();
-  const coverRepo = items.find((item) => item.key === 'coverRepo');
-  assert.ok(coverRepo);
-  assert.match(coverRepo.description, /zzh-ziyu\/orbis-plugins/);
-  assert.match(coverRepo.description, /none/);
-  const token = items.find((item) => item.key === 'githubToken');
-  assert.match(token.description, /未经真机验证/);
+  assert.deepEqual(items.map((item) => item.key),
+    ['repo', 'branch', 'coverRepo']);
+  assert.ok(items.every((item) => !item.description
+    || item.description.length <= 30));
+  const ui = await plugin.loginUi({settings: tokenSettings});
+  assert.deepEqual(ui.fields.map((f) => f.key), ['githubToken']);
+  assert.match(ui.tips, /未经真机验证/);
+});
+
+test('login-page token is stored and works without settings token', async () => {
+  const host = mockHost(defaultHandler({loggedOut: true}));
+  const plugin = createPlugin(host);
+  const login = await plugin.login({
+    settings: {repo: 'someone/novel-library'},
+    values: {githubToken: 'mock-token-1'},
+  });
+  assert.equal(login.loggedIn, true);
+  // No token in settings anymore: stored login token drives profile.
+  const profile = await plugin.profile(
+    {settings: {repo: 'someone/novel-library'}});
+  assert.equal(profile.loggedIn, true);
+  await plugin.logout({settings: {repo: 'someone/novel-library'}});
+  const after = await plugin.profile(
+    {settings: {repo: 'someone/novel-library'}});
+  assert.equal(after.loggedIn, false);
 });
 
 test('IDs do not collide for same title/author or same filename stem', async () => {
@@ -234,7 +253,7 @@ test('switching tokens does not serve the previous identity cache', async () => 
   assert.equal(keys.length, 2);
   assert.notEqual(keys[0], keys[1]);
   for (const key of keys) {
-    assert.match(key, /:v0.3.9:/);
+    assert.match(key, /:v0.3.10:/);
     assert.doesNotMatch(key, /mock-token/);
   }
   const catalogCalls = host.calls.filter((call) => call.url.includes('/contents/catalog.json'));
@@ -357,7 +376,12 @@ test('profile: token validation and status-code handling', async () => {
     { signedIn: false });
 
   const webSettings = { repo: 'someone/novel-library' };
-  const webProfile = await plugin.profile({ settings: webSettings });
+  // The legacy settings token migrated to storage, so tokenless
+  // settings still report the token login (0.3.10).
+  const migrated = await plugin.profile({ settings: webSettings });
+  assert.equal(migrated.nickname, '只读令牌 · someone/novel-library');
+  const webPlugin = createPlugin(mockHost(defaultHandler()));
+  const webProfile = await webPlugin.profile({ settings: webSettings });
   assert.equal(webProfile.loggedIn, true);
   assert.equal(webProfile.nickname, 'zhang · someone/novel-library');
   assert.match(webProfile.message, /已网页登录 GitHub/);
@@ -439,7 +463,7 @@ test('unfilled repo: profile logged-out with hint, loginUi prompts first', async
   assert.equal((await plugin.profile({ settings: { repo: 'not-a-slug' } })).loggedIn, false);
 
   const ui = await plugin.loginUi({ settings: {} });
-  assert.match(ui.tips, /^请先在插件设置里填写私有书库仓库/);
+  assert.match(ui.tips, /^请先在设置里填书库仓库/);
   const ready = await plugin.loginUi({ settings: { repo: 'someone/novel-library' } });
   assert.doesNotMatch(ready.tips, /请先/);
   // values / fields / data wrappings are accepted for settings.
@@ -701,7 +725,7 @@ test('logout clears memo and host cache, says token needs manual deletion', asyn
   const result = await plugin.logout({ settings: tokenSettings });
   assert.equal(result.ok, true);
   assert.equal(result.loggedIn, false);
-  assert.match(result.message, /手动删掉令牌/);
+  assert.match(result.message, /旧版设置里填的令牌删不掉/);
   assert.equal(host.sharedCache.size, 0);
 
   await plugin.latest({ page: 1, settings: tokenSettings });

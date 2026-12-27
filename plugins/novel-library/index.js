@@ -19,7 +19,8 @@ export default function createPlugin(host) {
 // the 1000 cap matches the SDK per-page item limit and keeps nextPage
 // semantics for larger libraries.
   const PAGE_SIZE = 1000;
-  const PLUGIN_VERSION = '0.3.9';
+  const PLUGIN_VERSION = '0.3.10';
+  const TOKEN_KEY = 'novel-library.githubToken';
   const MEMO_TTL_MS = 600_000; // 10 minutes, same as the host-cache TTL below
   // Hosts declared in manifest.json network origins; an explicit catalog
   // cover URL is only honoured when it points at one of these.
@@ -238,7 +239,7 @@ export default function createPlugin(host) {
     // Reject pure-dot segments ('.', '..', ...) in owner or repo name.
     return !slug.split('/').some((segment) => /^\.+$/.test(segment));
   }
-  function config(input) {
+  function config(input, storedToken = '') {
     const settings = settingsOf(input);
     const repo = scalarText(settings.repo);
     if (!validRepoSlug(repo)) {
@@ -253,13 +254,43 @@ export default function createPlugin(host) {
     }
     // Tokens pasted from a wrapped display may carry newlines/spaces inside;
     // a real token contains no whitespace, so strip it all.
-    const token = scalarText(settings.githubToken).replace(/\s+/g, '');
+    const token = scalarText(settings.githubToken).replace(/\s+/g, '')
+      || scalarText(storedToken).replace(/\s+/g, '');
     let coverRepo = scalarText(settings.coverRepo);
     if (coverRepo.toLowerCase() === 'none') coverRepo = 'none';
     if (coverRepo && coverRepo !== 'none' && !validRepoSlug(coverRepo)) {
       throw host.error('BAD_INPUT', '封面仓库无效（owner/repo 格式，留空用默认规则，填 none 关闭封面）');
     }
     return { repo, branch, token, coverRepo };
+  }
+
+  // Token entered on the login page (0.3.10 removed it from settings)
+  // is kept in host storage; a legacy settings token is still read and
+  // migrated here on sight so dropping the field cannot log anyone out.
+  let storedTokenMemo = null; // null = not loaded yet, '' = none stored
+  async function loadStoredToken() {
+    if (storedTokenMemo !== null) return storedTokenMemo;
+    try {
+      const raw = await host.storage?.get(TOKEN_KEY);
+      storedTokenMemo = typeof raw === 'string' ? raw
+        : scalarText(raw?.token);
+    } catch { storedTokenMemo = ''; }
+    return storedTokenMemo;
+  }
+  async function saveStoredToken(token) {
+    storedTokenMemo = token;
+    try { await host.storage?.set(TOKEN_KEY, token); } catch { /* memo only */ }
+  }
+  async function configAsync(input) {
+    const settingsToken = scalarText(settingsOf(input).githubToken)
+      .replace(/\s+/g, '');
+    if (settingsToken) {
+      // Migrate only into an empty store: an unvalidated legacy token
+      // must never overwrite a working login-page token.
+      if (!await loadStoredToken()) await saveStoredToken(settingsToken);
+      return config(input);
+    }
+    return config(input, await loadStoredToken());
   }
 
   function pageOf(input) {
@@ -312,8 +343,9 @@ export default function createPlugin(host) {
     try { return JSON.stringify(response.body); } catch { return String(response.body); }
   }
 
-  async function github(input, path, accept) {
-    const { token } = config(input);
+  async function github(input, path, accept, tokenOverride) {
+    const { token } = tokenOverride !== undefined
+      ? {token: tokenOverride} : await configAsync(input);
     const headers = { Accept: accept };
     if (token) headers.Authorization = 'Bearer ' + token;
     const response = await hostRequest({ url: API + path, method: 'GET', headers });
@@ -336,7 +368,7 @@ export default function createPlugin(host) {
   // rate-limit/server error, not "not logged in". Only a 2xx HTML body
   // (the login page served after a redirect) means the session is gone.
   async function githubWebRaw(input, path) {
-    const { repo, branch } = config(input);
+    const { repo, branch } = await configAsync(input);
     const response = await hostRequest({
       url: `https://github.com/${repo}/raw/${encodeURIComponent(branch)}/${encodePath(path)}`,
       method: 'GET',
@@ -347,7 +379,7 @@ export default function createPlugin(host) {
     }
     if (response.status === 401 || response.status === 403) {
       throw host.error('AUTH_REQUIRED',
-        '还没有登录 GitHub：请在插件里点登录完成网页登录，或在设置里填写只读令牌');
+        '还没有登录 GitHub：请在插件里点登录完成网页登录，或在登录页填只读令牌');
     }
     if (response.status === 404) {
       throw host.error('AUTH_REQUIRED',
@@ -359,7 +391,7 @@ export default function createPlugin(host) {
     const body = bodyText(response);
     if (/^\s*</.test(body)) {
       throw host.error('AUTH_REQUIRED',
-        '还没有登录 GitHub：请在插件里点登录完成网页登录，或在设置里填写只读令牌');
+        '还没有登录 GitHub：请在插件里点登录完成网页登录，或在登录页填只读令牌');
     }
     return body;
   }
@@ -606,7 +638,7 @@ export default function createPlugin(host) {
 
   let booksMemo = null;
   async function loadBooks(input) {
-    const cfg = config(input);
+    const cfg = await configAsync(input);
     const cacheKey = cacheKeyOf(cfg);
     if (booksMemo?.key === cacheKey && Date.now() < booksMemo.expiresAt) {
       return booksMemo.promise;
@@ -635,7 +667,7 @@ export default function createPlugin(host) {
       if (login?.state === 'in') return cachedBooks;
       if (login?.state === 'out') {
         throw host.error('AUTH_REQUIRED',
-          '还没有登录 GitHub：请在插件里点登录完成网页登录，或在设置里填写只读令牌');
+          '还没有登录 GitHub：请在插件里点登录完成网页登录，或在登录页填只读令牌');
       }
     }
 
@@ -812,15 +844,15 @@ export default function createPlugin(host) {
 
   const plugin = {
     async settings() {
+      // Repo first, preferences after; the token lives on the login
+      // page only (legacy settings tokens are still read + migrated).
       return { items: [
-        { key: 'githubToken', title: 'GitHub 只读令牌（可选）', type: 'secret', secret: true,
-          description: '留空则用插件内网页登录的 GitHub 会话。注意：网页登录模式下正文下载是否带 Cookie 未经真机验证，若打开正文失败或空白，请填令牌。填令牌时请用细粒度令牌，只授权私有书库仓库、Contents 只读，不要用高权限经典令牌。' },
-        { key: 'repo', title: '私有书库仓库', type: 'text',
-          description: 'owner/repo 格式，例如 your-name/novel-library。' },
+        { key: 'repo', title: '书库仓库', type: 'text',
+          description: 'owner/repo', placeholder: 'your-name/novel-library' },
         { key: 'branch', title: '分支', type: 'text', defaultValue: 'main',
-          description: '留空默认为 main。' },
-        { key: 'coverRepo', title: '封面镜像仓库（可选）', type: 'text',
-          description: '公开仓库 owner/repo，封面取其 main 分支 covers/<书ID>.jpg。留空时：书库 owner 为 zzh-ziyu 用默认公开镜像 zzh-ziyu/orbis-plugins，其他人的书库不显示封面（避免串图），请填自己的封面仓库；填 none 关闭封面。封面图是公开的，哈希文件名只是不直白列书名。' },
+          placeholder: 'main' },
+        { key: 'coverRepo', title: '封面仓库（可选）', type: 'text',
+          description: '留空用默认镜像，填 none 关闭封面' },
       ] };
     },
 
@@ -833,16 +865,67 @@ export default function createPlugin(host) {
         requiredCookies: ['user_session', '__Host-user_session_same_site'],
         requireAnyCookie: true,
         cookieProbeUrls: ['https://github.com/'],
+        fields: [
+          {key: 'githubToken', label: '只读令牌（可选）',
+            type: 'password', secret: true},
+        ],
         tips: (repoReady ? '' :
-          '请先在插件设置里填写私有书库仓库（owner/repo 格式），再登录 GitHub；没填仓库时登录了也读不到书库。') +
-          '在网页里登录 GitHub 后返回即可读取私有书库。网页模式正文下载是否带 Cookie 未经真机验证，打开正文失败时请改用设置里的只读令牌。',
+          '请先在设置里填书库仓库（owner/repo），再登录。') +
+          '网页登录 GitHub 即可；也可填只读令牌（细粒度、只授权书库仓库 Contents 只读）。' +
+          '网页模式正文下载是否带 Cookie 未经真机验证，打开正文失败时请填令牌。',
       };
+    },
+
+    async login(values) {
+      const root = isRecord(values) ? values : {};
+      const layers = [root, root.values, root.fields, root.data, root.input]
+        .filter(isRecord);
+      const pick = (key) => {
+        for (const layer of layers) {
+          if (scalarText(layer[key])) return scalarText(layer[key]);
+          if (scalarText(layer.settings?.[key])) {
+            return scalarText(layer.settings[key]);
+          }
+        }
+        return '';
+      };
+      const token = pick('githubToken').replace(/\s+/g, '');
+      if (!token) {
+        // Web-login path: cookies are captured by the host; confirm the
+        // session is really there instead of claiming success blindly.
+        const state = await webLoginState();
+        if (state.state === 'in') {
+          return {loggedIn: true, nickname: state.nickname,
+            message: `已网页登录 GitHub（${state.nickname}）`};
+        }
+        throw host.error('AUTH_REQUIRED',
+          '还没有登录 GitHub：请完成网页登录，或填只读令牌');
+      }
+      const settings = {};
+      for (const layer of [...layers].reverse()) {
+        if (isRecord(layer.settings)) Object.assign(settings, layer.settings);
+      }
+      if (!validRepoSlug(scalarText(settings.repo))) {
+        throw host.error('BAD_INPUT',
+          '请先在设置里填书库仓库（owner/repo），再填令牌登录');
+      }
+      const input = {...root, settings};
+      const {repo} = config(input);
+      // Validate before storing: a wrong token must not replace a
+      // working one (tokenOverride keeps configAsync from migrating
+      // the unvalidated token into storage first).
+      await github(input, `/repos/${repo}`,
+        'application/vnd.github+json', token);
+      await saveStoredToken(token);
+      booksMemo = null;
+      return {loggedIn: true, nickname: `只读令牌 · ${repo}`,
+        message: `已用只读令牌登录 GitHub（${repo}）`};
     },
 
     async profile(input) {
       let cfg;
       try {
-        cfg = config(input);
+        cfg = await configAsync(input);
       } catch (error) {
         // Not configured yet (e.g. repo not filled in) is "not logged in"
         // with a hint, not a thrown BAD_INPUT.
@@ -862,8 +945,7 @@ export default function createPlugin(host) {
         } catch (error) {
           if (error?.code === 'AUTH_REQUIRED') {
             return { loggedIn: false,
-              message: 'GitHub 令牌无效或已过期：请在插件设置里换新的只读令牌，'
-                + '或清空令牌后点「登录」网页登录 GitHub' };
+              message: 'GitHub 令牌无效或已过期：请点「登录」换新的只读令牌，或网页登录 GitHub' };
           }
           throw error;
         }
@@ -883,7 +965,7 @@ export default function createPlugin(host) {
             message: `已网页登录 GitHub（${login.nickname} · ${repo}）` }
         : { loggedIn: false,
             message: '还没登录 GitHub：点插件「登录」网页登录，'
-              + '或在设置里填只读令牌' };
+              + '或在登录页填只读令牌' };
     },
 
     async accountProfile(input) {
@@ -893,27 +975,33 @@ export default function createPlugin(host) {
         displayName: String(state.nickname || '').slice(0, 512) };
     },
 
-    // Clears the in-memory memo and the host-cached catalog for the current
-    // repo/identity. It cannot delete the token stored in plugin settings
-    // or the host's web-login cookies; the message says so plainly.
-    // manifest.features stays without a 'logout' entry: account already
-    // covers it (same as the alicesw/emby plugins, which implement logout
-    // without declaring it as a feature).
+    // Clears the stored token, the in-memory memo and the host-cached
+    // catalog. A legacy token still present in settings cannot be
+    // deleted from here; the message says so when one is seen.
     async logout(input) {
       booksMemo = null;
       try {
-        const cacheKey = cacheKeyOf(config(input));
+        const cacheKey = cacheKeyOf(await configAsync(input));
         if (typeof host.cache?.delete === 'function') await host.cache.delete(cacheKey);
         else if (typeof host.cache?.remove === 'function') await host.cache.remove(cacheKey);
       } catch { /* unconfigured or cache unavailable: memo already cleared */ }
-      const hasToken = Boolean(
+      storedTokenMemo = '';
+      try {
+        if (typeof host.storage?.remove === 'function') {
+          await host.storage.remove(TOKEN_KEY);
+        } else {
+          await host.storage?.set(TOKEN_KEY, '');
+        }
+      } catch { /* memo already cleared */ }
+      const hasSettingsToken = Boolean(
         scalarText(settingsOf(input).githubToken).replace(/\s+/g, ''));
       return {
         ok: true,
         loggedIn: false,
-        message: '已清除本地目录缓存。' + (hasToken
-          ? '设置里填的只读令牌不会自动删除，如需彻底退出请在插件设置里手动删掉令牌；'
-          : '如需彻底退出，') +
+        message: '已退出登录，本地保存的令牌与目录缓存已清除。' +
+          (hasSettingsToken
+            ? '旧版设置里填的令牌删不掉，下次打开仍会被读到；'
+            : '') +
           '网页登录的 Cookie 需在插件登录页或宿主里清除。',
       };
     },
@@ -975,7 +1063,7 @@ export default function createPlugin(host) {
 
     async read(input) {
       const src = asInput(input);
-      const { repo, branch, token } = config(src);
+      const { repo, branch, token } = await configAsync(src);
       const book = await findBook(src, src.itemId);
       const edition = book.editions.find((row) => row.id === src.chapterId);
       if (!edition) throw host.error('NOT_FOUND', '这个版本不存在，请重新打开目录');
@@ -991,7 +1079,7 @@ export default function createPlugin(host) {
         try { login = await webLoginState(); } catch { /* probe is advisory */ }
         if (login?.state === 'out') {
           throw host.error('AUTH_REQUIRED',
-            '网页登录已失效，且网页模式正文下载可能不带 Cookie：请重新网页登录，或在设置里填写只读令牌（令牌模式不依赖 Cookie）');
+            '网页登录已失效，且网页模式正文下载可能不带 Cookie：请重新网页登录，或在登录页填只读令牌（令牌模式不依赖 Cookie）');
         }
         return {
           kind: 'ebook',

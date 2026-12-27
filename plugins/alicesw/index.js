@@ -1,4 +1,4 @@
-// 爱丽丝书屋 (alicesw) Orbis plugin. Version 0.1.12.
+// 爱丽丝书屋 (alicesw) Orbis plugin. Version 0.1.13.
 //
 // Site API (verified 2026-12-25 against www.alicesw.homes):
 //   GET  /api/v1/books?page&page_size&sort&keyword&category_id&tag&status
@@ -18,8 +18,9 @@
 // answers 401 to it), so loginUi is guided paste instead: a site login-page
 // entry (webLoginUrl, captureWebCookies off, no requiredCookies) plus token
 // fields and step-by-step tips, including a bookmarklet that copies both
-// tokens at once. The plugin takes the tokens directly (login form or
-// settings, one shared session store) and refreshes them itself.
+// tokens at once. Tokens are entered on the login page only (0.1.13
+// removed the settings token fields; legacy settings tokens are still
+// read as a fallback and migrated into the session store on sight).
 //
 // Account detection surface (0.1.12): profile/accountProfile report the
 // real login state (loggedIn + nickname, expired tokens report logged
@@ -39,12 +40,13 @@
 // explicitly since the wildcard does not cover them.
 /** @param {import('../../../orbis-connector-starter/sdk/fanfan.d.ts').Host} host */
 export default function createPlugin(host) {
+  // Preset mirrors kept short (permanent + two); any other declared
+  // mirror still works via the custom-domain field or a previously
+  // saved site value, base() does not restrict to this list.
   const SITES = {
-    'https://www.alicesw.com': 'alicesw.com（永久地址）',
+    'https://www.alicesw.com': '永久地址',
     'https://www.alicesw.homes': 'alicesw.homes',
     'https://www.alicesw5.homes': 'alicesw5.homes',
-    'https://www.alicesw8.homes': 'alicesw8.homes',
-    'https://www.alicesw3.homes': 'alicesw3.homes',
   };
   const PAGE_SIZE = 24;
   const CHAPTER_PAGE = 200;
@@ -337,13 +339,16 @@ export default function createPlugin(host) {
       }
       // Different tokens since the persisted logout: tombstone is stale.
     } else if (stored?.access || stored?.refresh) {
-      const usable = !settingsPassed(input)
-        ? true // settings unknown: keep the stored session (see above)
+      // Since 0.1.13 tokens live on the login page, not in settings, so
+      // settings arriving without tokens is the normal case and must
+      // keep the stored session. Only legacy settings tokens that are
+      // actually present (and different) supersede it.
+      const usable = !currentHash
+        ? true
         : stored.origin === 'login'
           ? (stored.baseSettingsHash || '') === currentHash
-          : currentHash
-            ? stored.settingsHash === currentHash
-            : !stored.origin; // legacy login session; settings-derived ones die with their settings
+            || sessionHashOf(stored) === currentHash
+          : stored.settingsHash === currentHash;
       if (usable) {
         sessionMemo = stored;
         return sessionMemo;
@@ -355,6 +360,15 @@ export default function createPlugin(host) {
         access, refresh, origin: 'settings',
         settingsHash: currentHash, baseSettingsHash: currentHash,
       };
+      // Migrate legacy settings tokens into the session store so the
+      // login survives the host dropping the removed settings fields,
+      // but never overwrite an existing stored session with
+      // unvalidated settings tokens.
+      if (!stored?.access && !stored?.refresh) {
+        try {
+          await host.storage?.set(SESSION_KEY, JSON.stringify(sessionMemo));
+        } catch { /* non-fatal: settings tokens still work this run */ }
+      }
       return sessionMemo;
     }
     return null;
@@ -503,7 +517,7 @@ export default function createPlugin(host) {
       || isAuthFailure(result)) {
       throw makeError('AUTH_REQUIRED',
         message || authMessage
-          || '请先在插件设置里填入爱丽丝书屋的 access_token（登录后章节和书架需要）',
+          || '请先点「登录」粘贴爱丽丝书屋的 access_token（登录后章节和书架需要）',
         extra);
     }
     if (result.status === 404 || Number(result.envelopeCode) === 404) {
@@ -1377,37 +1391,28 @@ export default function createPlugin(host) {
 
   return {
     async settings() {
+      // Short titles, near-zero descriptions; tokens live on the login
+      // page only (legacy settings tokens are still read as fallback).
       return {
         items: [
           {
-            key: 'site', title: '站点地址', type: 'radio', role: 'mirror',
-            description: '默认永久地址 alicesw.com；打不开时换镜像域名，书架和阅读记录是同一账号。',
+            key: 'site', title: '站点', type: 'radio', role: 'mirror',
             options: SITES, defaultValue: 'https://www.alicesw.com',
           },
           {
             key: 'customSite', title: '自定义域名', type: 'text',
-            description: '可选，填了优先于上面的站点地址。例如 alicesw7.homes 或 www.alicesw9.homes，不用带 https://。只接受插件已声明的域名模式：alicesw.com、*.alicesw.com、alicesw.homes、*.alicesw.homes、alicesw1~20.homes（含 www）；填未声明域名会直接报错，令牌不会发往未声明域名，换了全新域名需要更新插件。',
+            description: '可选，填了优先。如 alicesw7.homes',
             placeholder: 'alicesw7.homes',
           },
           {
-            key: 'discover', title: '发现页', type: 'radio',
-            description: '发现页默认展示热度周榜（近 7 天），也可以切回最近更新。',
+            key: 'discover', title: '发现', type: 'radio',
             options: {weekly: '热度周榜', latest: '最近更新'},
             defaultValue: 'weekly',
           },
           {
-            key: 'splitParagraphs', title: '长段落拆分', type: 'radio',
-            description: '把过长的正文段落按句子拆短，方便手机阅读。',
-            options: {moderate: '适中（约150字一段）', fine: '拆细（约90字一段）', off: '不拆'},
+            key: 'splitParagraphs', title: '段落拆分', type: 'radio',
+            options: {moderate: '适中', fine: '拆细', off: '不拆'},
             defaultValue: 'moderate',
-          },
-          {
-            key: 'accessToken', title: 'access_token', type: 'secret', secret: true,
-            description: '可选，书架和登录后章节才需要。推荐点插件「登录」按引导粘贴（有站点入口和手机复制令牌的步骤）；也可以把两个令牌整段粘到这里，插件会自动拆分。登录表单和这里共用同一份登录状态，填一处即可。不填也能浏览、搜索和读免费章节。',
-          },
-          {
-            key: 'refreshToken', title: 'refresh_token', type: 'secret', secret: true,
-            description: '可选，和 access_token 一起复制（整段粘到上面时这里可空）。填了之后令牌过期插件会自动续期，不用反复粘贴。',
           },
         ],
       };
@@ -1431,8 +1436,8 @@ export default function createPlugin(host) {
         webLoginUrl: site + '/login',
         captureWebCookies: false,
         fields: [
-          {key: 'accessToken', label: 'access_token（两个令牌可整段粘这里）', type: 'password', secret: true},
-          {key: 'refreshToken', label: 'refresh_token（可选，整段粘时可空）', type: 'password', secret: true},
+          {key: 'accessToken', label: 'access_token', type: 'password', secret: true},
+          {key: 'refreshToken', label: 'refresh_token（可选）', type: 'password', secret: true},
         ],
         tips: [
           '书架和登录后章节需要账号令牌。站点令牌只存在浏览器里，插件没法替你登录，要复制一次；只浏览和读免费章节不用填。',
@@ -1631,7 +1636,7 @@ export default function createPlugin(host) {
       return {
         ok: true,
         loggedIn: false,
-        message: '已清除本地保存的令牌；设置里填的 access_token/refresh_token 仍在，需手动删掉，删掉或换新令牌前不会自动恢复登录',
+        message: '已退出登录，本地保存的令牌已清除',
       };
     },
 

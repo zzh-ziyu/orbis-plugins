@@ -219,7 +219,7 @@ const emptyBooksPage = () => jsonResp(
   {total: 0, page: 1, page_size: 24, total_pages: 0, books: []});
 
 test('alicesw 0.1.7: custom domain whitelist, tokens never leave declared hosts', async () => {
-  assert.equal(manifest.version, '0.1.12');
+  assert.equal(manifest.version, '0.1.13');
   const host = hostWith(() => emptyBooksPage());
   const plugin = createPlugin(host);
   for (const bad of [
@@ -630,7 +630,7 @@ test('alicesw 0.1.7: addToLibrary idempotent, logout tombstone, remove not decla
 
   assert.equal((await plugin.profile({settings})).loggedIn, true);
   const logout = await plugin.logout({settings});
-  assert.match(logout.message, /手动删/);
+  assert.match(logout.message, /已退出登录/);
   const meCalls = host.calls.filter((call) => call.url.includes('/users/me')).length;
   assert.equal((await plugin.profile({settings})).loggedIn, false,
     'unchanged settings tokens do not immediately restore login after logout');
@@ -797,7 +797,10 @@ test('alicesw rescan: empty /users/me is not logged in, id-only carries identifi
   assert.ok(!Object.values(profile).includes(undefined));
   await assert.rejects(() => plugin.login({accessToken: 'empty-token'}),
     (error) => error.code === 'AUTH_REQUIRED');
-  assert.equal(host.store.has('alicesw.session'), false);
+  // Failed login persisted no login session (only the migrated
+  // legacy settings session from the first profile call is stored).
+  assert.doesNotMatch(String(host.store.get('alicesw.session')),
+    /"origin":"login"/);
 });
 
 test('alicesw rescan: ticket single-flight and clock-skew retry', async () => {
@@ -1039,7 +1042,7 @@ test('alicesw rescan: logout during in-flight refresh does not resurrect', async
   await new Promise((resolve) => setTimeout(resolve, 10));
   const logout = await plugin.logout({settings});
   assert.equal(logout.loggedIn, false);
-  assert.match(logout.message, /手动删/);
+  assert.match(logout.message, /已退出登录/);
   await profilePromise; // in-flight caller may finish either way
   const stored = JSON.parse(host.store.get('alicesw.session'));
   assert.equal(stored.loggedOut, true, 'refresh did not overwrite tombstone');
@@ -1370,6 +1373,17 @@ test('alicesw 0.1.8: host.storage.get may return parsed objects', async () => {
 });
 
 // --- 0.1.9: settings not passed must not kill a stored login session ---
+test('alicesw 0.1.13: settings are short, no token fields, session survives tokenless settings', async () => {
+  const plugin = createPlugin(mockHost());
+  const {items} = await plugin.settings();
+  assert.deepEqual(items.map((i) => i.key),
+    ['site', 'customSite', 'discover', 'splitParagraphs']);
+  assert.deepEqual(Object.values(items[0].options),
+    ['永久地址', 'alicesw.homes', 'alicesw5.homes']);
+  assert.ok(items.every((i) => !i.description || i.description.length <= 30));
+  assert.deepEqual(Object.values(items[3].options), ['适中', '拆细', '不拆']);
+});
+
 test('alicesw 0.1.9: profile/library survive missing settings, cleared settings log out', async () => {
   const host = mockHost();
   const plugin = createPlugin(host);
@@ -1381,9 +1395,13 @@ test('alicesw 0.1.9: profile/library survive missing settings, cleared settings 
   assert.equal(profile.loggedIn, true);
   const library = await plugin.library({page: 1});
   assert.equal(library.items.length, 1);
-  // Settings present but tokens cleared: that IS a logout signal.
-  const cleared = await plugin.profile({settings: {accessToken: '', refreshToken: ''}});
-  assert.equal(cleared.loggedIn, false);
+  // 0.1.13: tokens moved to the login page, so settings arriving
+  // without token fields is normal and keeps the stored session;
+  // logout is the way out.
+  const cleared = await plugin.profile({settings: {site: 'https://www.alicesw.com'}});
+  assert.equal(cleared.loggedIn, true);
+  await plugin.logout({});
+  assert.equal((await plugin.profile({})).loggedIn, false);
 });
 // --- 0.1.11: guided paste login (web entry + bookmarklet tips, no fake
 // cookie login; combined two-token paste is split) ---
