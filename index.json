@@ -115,7 +115,7 @@
       "id": "cn.zhang.orbis.novel-library",
       "name": "我的小说库",
       "mediaType": "novel",
-      "version": "0.3.7",
+      "version": "0.3.8",
       "apiVersion": "0.1",
       "author": "Zhang",
       "description": "直连 GitHub 私有小说库仓库（catalog.json + 整本 TXT），插件内网页登录 GitHub 或填只读令牌，无需自建服务器。",
@@ -141,11 +141,11 @@
           "https://cdn.jsdelivr.net/gh/zzh-ziyu/orbis-plugins@main/dist/cn.zhang.orbis.novel-library.zip",
           "https://zzh-ziyu.github.io/orbis-plugins/dist/cn.zhang.orbis.novel-library.zip"
         ],
-        "sha256": "371733529fe1af1e7ff8ff03d5e23ac19f5f3551e9ad1817c2eda2f75923877e",
-        "size": 48260
+        "sha256": "a82c10323e9757d91961b4d5e617d1b7261e115eed4090f0c5e10b8d2713993d",
+        "size": 48582
       },
-      "updatedAt": "2026-12-27T12:37:32Z"
+      "updatedAt": "2026-12-27T13:46:06Z"
     }
   ],
-  "updatedAt": "2026-12-27T12:40:03Z"
+  "updatedAt": "2026-12-27T13:46:06Z"
 }

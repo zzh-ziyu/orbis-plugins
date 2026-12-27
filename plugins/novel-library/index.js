@@ -13,8 +13,13 @@
 // for a signed download_url and does not depend on cookies at all.
 export default function createPlugin(host) {
   const API = 'https://api.github.com';
-  const PAGE_SIZE = 30;
-  const PLUGIN_VERSION = '0.3.6';
+  // Host discover does not paginate latest/search (real-device report:
+// only the first 30 showed), so return the whole catalog in one page.
+// 354 books serialize to roughly 300 KB, far under host response caps;
+// the 1000 cap matches the SDK per-page item limit and keeps nextPage
+// semantics for larger libraries.
+  const PAGE_SIZE = 1000;
+  const PLUGIN_VERSION = '0.3.8';
   const MEMO_TTL_MS = 600_000; // 10 minutes, same as the host-cache TTL below
   // Hosts declared in manifest.json network origins; an explicit catalog
   // cover URL is only honoured when it points at one of these.
@@ -719,7 +724,7 @@ export default function createPlugin(host) {
       url: `https://github.com/${repo}/blob/${encodeURIComponent(branch)}/${encodePath(book.editions[0]?.path || '')}`,
       ...(cover ? { cover: { url: cover } } : {}),
       authors,
-      description: String(book.note || '').slice(0, 4000),
+      description: String(book.note || '').slice(0, 500),
       ...(subtitle ? { subtitle } : {}),
       ...(wordCount ? { wordCount } : {}),
       tags,

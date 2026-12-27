@@ -108,8 +108,8 @@ function defaultHandler(state = {}) {
 
 const tokenSettings = { repo: 'someone/novel-library', branch: 'main', githubToken: 'mock-token-1' };
 
-test('manifest is 0.3.7 and declares the LFS media origin', () => {
-  assert.equal(manifest.version, '0.3.7');
+test('manifest is 0.3.8 and declares the LFS media origin', () => {
+  assert.equal(manifest.version, '0.3.8');
   assert.ok(manifest.permissions.network.origins.includes('https://media.githubusercontent.com'));
 });
 
@@ -234,7 +234,7 @@ test('switching tokens does not serve the previous identity cache', async () => 
   assert.equal(keys.length, 2);
   assert.notEqual(keys[0], keys[1]);
   for (const key of keys) {
-    assert.match(key, /:v0\.3\.6:/);
+    assert.match(key, /:v0.3.8:/);
     assert.doesNotMatch(key, /mock-token/);
   }
   const catalogCalls = host.calls.filter((call) => call.url.includes('/contents/catalog.json'));
@@ -540,7 +540,9 @@ test('toItem: no explicit undefined, truncation, tag dedupe/cap', async () => {
   const { items } = await plugin.latest({ page: 1, settings: tokenSettings });
   const long = items.find((item) => item.title.startsWith('长'));
   assert.equal(long.title.length, 1024);
-  assert.equal(long.description.length, 4000);
+  assert.equal(long.description.length, 500); // list-lean; detail carries full note
+  const detail = await plugin.detail({ itemId: long.id, settings: tokenSettings });
+  assert.ok(detail.description.length > 4000);
   assert.equal(long.latestChapter.length, 512);
   assert.equal(long.tags.length, 16);
   assert.equal(new Set(long.tags).size, long.tags.length);
@@ -807,4 +809,41 @@ test('read works with no URL global; download_url null/host variants fall back',
     globalThis.URL = savedUrl;
     globalThis.URLSearchParams = savedParams;
   }
+});
+
+test('latest returns whole catalog in one page (host discover does not paginate)', async () => {
+  const big = Array.from({ length: 354 }, (_, i) => ({
+    title: '书' + i, author: '作者', status: i % 2 ? '连载中' : '已完结',
+    category: i % 3 ? '都市' : '仙侠', note: '简介'.repeat(400),
+    archived_on: '2026-12-01', files: [`已完结/《书${i}》/正文.txt`],
+  }));
+  const plugin = createPlugin(mockHost(defaultHandler({ catalog: big })));
+  const page1 = await plugin.latest({ page: 1, settings: tokenSettings });
+  assert.equal(page1.items.length, 354);
+  assert.equal(page1.nextPage, null);
+  // List descriptions stay lean so a full-catalog page stays small.
+  assert.ok(page1.items.every((item) => item.description.length <= 500));
+  assert.ok(JSON.stringify(page1).length < 1024 * 1024);
+  const filtered = await plugin.latest(
+    { page: 1, settings: tokenSettings, filter: { category: ['仙侠'] } });
+  assert.equal(filtered.items.length, 118);
+  assert.equal(filtered.nextPage, null);
+  const searched = await plugin.search(
+    { page: 1, query: '书', settings: tokenSettings });
+  assert.equal(searched.items.length, 354);
+  assert.equal(searched.nextPage, null);
+});
+
+test('catalog over one page still paginates with nextPage', async () => {
+  const big = Array.from({ length: 1001 }, (_, i) => ({
+    title: '书' + i, author: '作者', status: '已完结', category: '都市',
+    archived_on: '2026-12-01', files: [`已完结/《书${i}》/正文.txt`],
+  }));
+  const plugin = createPlugin(mockHost(defaultHandler({ catalog: big })));
+  const page1 = await plugin.latest({ page: 1, settings: tokenSettings });
+  assert.equal(page1.items.length, 1000);
+  assert.equal(page1.nextPage, 2);
+  const page2 = await plugin.latest({ page: 2, settings: tokenSettings });
+  assert.equal(page2.items.length, 1);
+  assert.equal(page2.nextPage, null);
 });
