@@ -108,8 +108,8 @@ function defaultHandler(state = {}) {
 
 const tokenSettings = { repo: 'someone/novel-library', branch: 'main', githubToken: 'mock-token-1' };
 
-test('manifest is 0.3.6 and declares the LFS media origin', () => {
-  assert.equal(manifest.version, '0.3.6');
+test('manifest is 0.3.7 and declares the LFS media origin', () => {
+  assert.equal(manifest.version, '0.3.7');
   assert.ok(manifest.permissions.network.origins.includes('https://media.githubusercontent.com'));
 });
 
@@ -134,6 +134,12 @@ test('IDs do not collide for same title/author or same filename stem', async () 
   assert.equal(sameTitle.length, 2);
   assert.notEqual(sameTitle[0].id, sameTitle[1].id);
   for (const item of items) assert.match(item.id, /^b_[0-9a-f]{16}$/);
+  // UI fields: subtitle/wordCount/tagIds populated from catalog data.
+  const finished = items.find((item) => item.subtitle?.includes('已完结'));
+  assert.ok(finished.subtitle.includes('都市'));
+  assert.equal(finished.wordCount, 181339);
+  assert.deepEqual(Object.keys(finished.tagIds).sort(),
+    [...finished.tags].sort());
   assert.equal(new Set(items.map((item) => item.id)).size, items.length);
 
   const editionIds = [];

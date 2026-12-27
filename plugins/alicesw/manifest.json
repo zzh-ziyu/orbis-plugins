@@ -9,7 +9,8 @@
     "filters",
     "account",
     "library",
-    "bookshelf"
+    "bookshelf",
+    "tags"
   ],
   "id": "cn.zhang.orbis.alicesw",
   "languages": [
@@ -93,5 +94,5 @@
       ]
     }
   },
-  "version": "0.1.9"
+  "version": "0.1.10"
 }

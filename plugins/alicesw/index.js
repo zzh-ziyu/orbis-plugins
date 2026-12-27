@@ -1073,6 +1073,8 @@ export default function createPlugin(host) {
       tagIds,
       isComplete: book.isComplete,
       ...(book.chapterCount ? {chapterCount: book.chapterCount} : {}),
+      ...(book.lastChapterTitle
+        ? {latestChapter: text(book.lastChapterTitle, 200)} : {}),
       ...(book.wordCount ? {wordCount: book.wordCount} : {}),
       ...(book.lastChapterAt ? {lastUpdate: book.lastChapterAt} : {}),
       ...(book.missingTitle ? {metadata: {missingTitle: true}} : {}),

@@ -676,7 +676,13 @@ export default function createPlugin(host) {
       ...(cover ? {cover: {url: cover}} : {}),
       ...(description ? {description} : {}),
       ...(subtitle ? {subtitle: text(subtitle, 160)} : {}),
-      ...(tags.length ? {tags} : {}),
+      ...(typeLabel ? {kind: typeLabel} : {}),
+      ...(Number.isFinite(rating) && rating > 0 ? {rating} : {}),
+      ...(tags.length ? {
+        tags,
+        tagIds: Object.fromEntries(tags.map((tag) => [tag, tag])),
+        metadata: {genre: tags[0], genres: tags},
+      } : {}),
       ...(chapterCount ? {chapterCount} : {}),
       ...(lastUpdate ? {lastUpdate} : {}),
     };

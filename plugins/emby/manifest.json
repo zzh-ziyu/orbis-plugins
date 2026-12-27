@@ -9,7 +9,8 @@
     "filters",
     "account",
     "library",
-    "bookshelf"
+    "bookshelf",
+    "tags"
   ],
   "id": "cn.zhang.orbis.emby",
   "languages": [
@@ -25,5 +26,5 @@
       ]
     }
   },
-  "version": "0.1.10"
+  "version": "0.1.11"
 }

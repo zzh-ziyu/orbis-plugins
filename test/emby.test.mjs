@@ -158,7 +158,7 @@ function mockHost({
 
 test('emby plugin manifest and methods validate', () => {
   validateManifest(manifest, {unrestricted: true});
-  assert.equal(manifest.version, '0.1.10');
+  assert.equal(manifest.version, '0.1.11');
   assert.deepEqual(manifest.permissions.network.origins, ['https://c2.zdz.plus']);
   assert.match(manifest.description, /信任模式/);
   assert.match(manifest.description, /仅登录时回退/);
@@ -474,6 +474,14 @@ test('item mapping filters bad rows and falls back for covers', async () => {
   assert.doesNotMatch(latest.items[0].subtitle || '', /NaN/);
   assert.match(latest.items[0].cover.url, /\/Images\/Thumb/);
   assert.match(latest.items[1].cover.url, /\/Images\/Backdrop/);
+  // UI fields: numeric rating omitted at 0, tags/tagIds/metadata aligned.
+  assert.equal(latest.items[1].rating, undefined);
+  for (const item of latest.items) {
+    if (item.tags) {
+      assert.deepEqual(Object.keys(item.tagIds).sort(), [...item.tags].sort());
+      assert.deepEqual(item.metadata.genres, item.tags);
+    }
+  }
 
   await assert.rejects(
     plugin.latest({page: 1, settings, filter: {type: 'Music'}}),

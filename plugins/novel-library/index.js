@@ -703,6 +703,15 @@ export default function createPlugin(host) {
         .map((tag) => scalarText(tag).slice(0, 64)).filter(Boolean))].slice(0, 16);
     const count = chapterCount(book);
     const archived = parseArchived(book.archived_on);
+    const chars = Number(String(book.chars ?? '').replace(/[,\s]/g, ''));
+    const wordCount = Number.isSafeInteger(chars) && chars > 0 ? chars : 0;
+    const subtitle = [
+      book.category,
+      book.status,
+      wordCount >= 10000
+        ? `${Math.round(wordCount / 10000)} 万字`
+        : wordCount ? `${wordCount} 字` : '',
+    ].map((part) => scalarText(part)).filter(Boolean).join(' · ');
     // Optional fields are omitted, never present-but-undefined (SDK shape).
     return {
       id: book.id,
@@ -711,7 +720,10 @@ export default function createPlugin(host) {
       ...(cover ? { cover: { url: cover } } : {}),
       authors,
       description: String(book.note || '').slice(0, 4000),
+      ...(subtitle ? { subtitle } : {}),
+      ...(wordCount ? { wordCount } : {}),
       tags,
+      tagIds: Object.fromEntries(tags.map((tag) => [tag, tag])),
       ...(book.last ? { latestChapter: String(book.last).slice(0, 512) } : {}),
       ...(count !== undefined ? { chapterCount: count } : {}),
       isComplete: isCompleteStatus(book.status),
