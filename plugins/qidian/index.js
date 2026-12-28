@@ -493,7 +493,8 @@ export default function createPlugin(host) {
           type: 'password', secret: true,
         }],
         tips: '网页登录起点账号后返回即可。登录后可读已订阅章节、看书架；'
-          + '网页登录不可用时，把 m.qidian.com 的 Cookie 粘贴到下方备选框。',
+          + '备选：电脑浏览器登录后 F12→应用→Cookie，复制含 ywkey 与 ywguid 的整段 Cookie 粘贴到下方备选框'
+          + '（ywkey 是 HttpOnly，手机书签脚本读不到）。',
       };
     },
 

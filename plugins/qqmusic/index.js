@@ -719,7 +719,7 @@ export default function createPlugin(host) {
         fields: [
           {key: 'cookie', label: 'Cookie', type: 'password', secret: true},
         ],
-        tips: '网页登录 QQ音乐后返回。免费歌不登录可播 128k；320k、无损、VIP 需绿钻。',
+        tips: '网页登录 QQ音乐后返回。备选：电脑浏览器登录后 F12→应用→Cookie，复制含 uin 与 qm_keyst 的整段 Cookie 粘贴（qm_keyst 是 HttpOnly，手机书签脚本读不到）。免费歌不登录可播 128k；320k、无损、VIP 需绿钻。',
       };
     },
     async login(values) {

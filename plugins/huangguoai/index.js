@@ -1,4 +1,4 @@
-// 黄果短剧 (huangguoai) Orbis plugin. Version 0.1.2.
+// 黄果短剧 (huangguoai) Orbis plugin. Version 0.1.3.
 //
 // Site surface (verified 2026-12-28 against huangguoai.com, logged out):
 //   GET  /api/home/latest?page=N        最新 (20/页, data.total)
@@ -335,7 +335,8 @@ export default function createPlugin(host) {
           {key: 'cookie', label: 'Cookie（备选）', type: 'password', secret: true},
         ],
         tips: '直接填黄果账号密码点登录即可，密码只发往 huangguoai.com。'
-          + '不登录也能看和播，登录后可看收藏与历史。',
+          + '备选：电脑浏览器登录黄果后 F12→应用→Cookie，复制 _USER_TOKEN_ 与 _LOGIN_ 两项粘贴到 Cookie 框'
+          + '（令牌是 HttpOnly，手机书签脚本读不到）。不登录也能看和播，登录后可看收藏与历史。',
       };
     },
 
