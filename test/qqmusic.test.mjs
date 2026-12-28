@@ -46,7 +46,11 @@ function mockHost({cookie = '', profileDown = false} = {}) {
           if (!headers.Cookie?.includes('qm_keyst=TESTKEY')) {
             return wrap({dirinfo: {id: 0, title: ''}, songlist: []}, 80120);
           }
-          return wrap({dirinfo: {id: 1, title: '每日30首'}, songlist: [song]});
+          return wrap({dirinfo: {id: 1, title: '每日30首'}, songlist: [{
+            songid: 1, songmid: song.mid, songname: song.name,
+            albummid: song.album.mid, albumname: song.album.name,
+            singer: song.singer, interval: song.interval,
+          }]});
         }
         if (module === 'playlist.PlayListPlazaServer') {
           return wrap({total: 1, v_playlist: [{
@@ -185,7 +189,22 @@ test('qqmusic: browse/search/detail/chapters/resolve/lyrics', async () => {
     plugin.resolve({itemId: 'song:' + vipSong.mid, chapterId: vipSong.mid}),
     (err) => err.code === 'VIP_REQUIRED');
 
-  const lyrics = await plugin.lyrics({itemId: 'song:' + song.mid, chapterId: song.mid});
+  // Song items from discovery/search/daily30 reach the player with
+  // chapterId echoing the item id (or absent), unlike playlist
+  // chapters whose chapterId is the bare mid. Both must resolve.
+  for (const input of [
+    {itemId: 'song:' + song.mid, chapterId: 'song:' + song.mid},
+    {itemId: 'song:' + song.mid, trackId: 'song:' + song.mid},
+    {itemId: 'song:' + song.mid},
+  ]) {
+    const r = await plugin.resolve(input);
+    assert.equal(r.kind, 'audio');
+    assert.match(r.sources[0].url, /^https:\/\/aqqmusic\.tc\.qq\.com\/M500/);
+  }
+  await assert.rejects(plugin.resolve({itemId: 'song:bad'}),
+    (err) => err.code === 'BAD_INPUT');
+
+  const lyrics = await plugin.lyrics({itemId: 'song:' + song.mid, chapterId: 'song:' + song.mid});
   validateResult('lyrics', lyrics, manifest, {itemId: 'song:' + song.mid, chapterId: song.mid});
   assert.match(lyrics.text, /第一行/);
 

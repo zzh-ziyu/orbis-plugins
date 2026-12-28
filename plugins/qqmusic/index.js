@@ -231,14 +231,30 @@ export default function createPlugin(host) {
       : {};
   }
   function singerNames(song) {
-    return rows(song?.singer).map((s) => text(s?.name || s?.title)).filter(Boolean);
+    return rows(song?.singer || song?.songInfo?.singer).map((s) => text(s?.name || s?.title)).filter(Boolean);
+  }
+  // Track rows arrive in two shapes: musicu songInfo (mid/name/album.mid)
+  // and the older DissInfo/aiDissInfo songlist rows (songmid/songname/
+  // albummid/albumname). Normalise both; a row whose mid lands in the
+  // wrong field becomes an unplayable item ("曲目标识无效" on device).
+  function trackMid(song) {
+    return text(song?.mid || song?.songmid || song?.songMid || song?.songInfo?.mid);
+  }
+  function trackTitle(song) {
+    return text(song?.name || song?.title || song?.songname || song?.songName || song?.songInfo?.name);
+  }
+  function trackAlbumMid(song) {
+    return text(song?.album?.mid || song?.albummid || song?.albumMid || song?.songInfo?.album?.mid);
+  }
+  function trackAlbumName(song) {
+    return text(song?.album?.name || song?.album?.title || song?.albumname || song?.albumName || song?.songInfo?.album?.name);
   }
   function songItem(song) {
-    const mid = text(song?.mid);
-    const title = text(song?.name || song?.title);
+    const mid = trackMid(song);
+    const title = trackTitle(song);
     if (!mid || !title) return null;
     const artists = singerNames(song);
-    const albumMid = text(song?.album?.mid);
+    const albumMid = trackAlbumMid(song);
     return {
       id: 'song:' + mid,
       kind: 'song',
@@ -246,14 +262,14 @@ export default function createPlugin(host) {
       url: 'https://y.qq.com/n/ryqq/songDetail/' + mid,
       authors: artists,
       ...(artists.length ? {artist: artists.join(' / ')} : {}),
-      subtitle: text(song?.album?.name || song?.album?.title),
+      subtitle: trackAlbumName(song),
       description: '',
       ...albumCover(albumMid),
     };
   }
   function songChapter(song) {
-    const mid = text(song?.mid);
-    const title = text(song?.name || song?.title);
+    const mid = trackMid(song);
+    const title = trackTitle(song);
     if (!mid || !title) return null;
     const artists = singerNames(song);
     const interval = Number(song?.interval);
@@ -263,12 +279,12 @@ export default function createPlugin(host) {
       id: mid,
       title,
       ...(artists.length ? {artist: artists.join(' / ')} : {}),
-      ...(text(song?.album?.name) ? {album: text(song.album.name)} : {}),
-      ...(text(song?.album?.mid) ? {albumId: 'album:' + text(song.album.mid)} : {}),
+      ...(trackAlbumName(song) ? {album: trackAlbumName(song)} : {}),
+      ...(trackAlbumMid(song) ? {albumId: 'album:' + trackAlbumMid(song)} : {}),
       ...(Number.isFinite(interval) && interval > 0 ? {durationMs: Math.round(interval * 1000)} : {}),
       ...(vip ? {vip: true} : {}),
       playable: true,
-      ...albumCover(text(song?.album?.mid)),
+      ...albumCover(trackAlbumMid(song)),
     };
   }
   function playlistItem(p) {
@@ -533,6 +549,21 @@ export default function createPlugin(host) {
     return {loggedIn: false};
   }
 
+  // Playback entry points differ by path: playlist chapters carry the
+  // bare song mid as chapterId (我喜欢 works), while song items from
+  // discovery/search/daily30 reach the player with chapterId/trackId
+  // echoing the item id ("song:<mid>") or absent. Accept every shape
+  // and fall back to the item's own mid; only a truly unknown id is
+  // 曲目标识无效.
+  function resolveTrackMid(input) {
+    const candidates = [input?.chapterId, input?.trackId, input?.itemId];
+    for (const raw of candidates) {
+      const value = text(raw).replace(/^(song|track):/, '');
+      if (/^[A-Za-z0-9]{10,20}$/.test(value)) return value;
+    }
+    throw host.error('BAD_INPUT', '曲目标识无效');
+  }
+
   return {
     async settings() {
       return {items: [
@@ -676,8 +707,7 @@ export default function createPlugin(host) {
       return {items: unique(songs.map(songChapter)), nextPage: null};
     },
     async resolve(input) {
-      const [, itemMid] = itemKey(input.itemId);
-      const mid = text(input.chapterId) || itemMid;
+      const mid = resolveTrackMid(input);
       if (!/^[A-Za-z0-9]{10,20}$/.test(mid)) throw host.error('BAD_INPUT', '曲目标识无效');
       const {track} = await songDetail(input, mid);
       const mediaMid = text(track.file?.media_mid) || mid;
@@ -729,8 +759,7 @@ export default function createPlugin(host) {
       };
     },
     async lyrics(input) {
-      const [, itemMid] = itemKey(input.itemId);
-      const mid = text(input.chapterId) || itemMid;
+      const mid = resolveTrackMid(input);
       const cookie = await sessionCookie(input);
       const data = await requestJson(
         'https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg?songmid=' + enc(mid) +
