@@ -1,4 +1,4 @@
-// 黄果短剧 (huangguoai) Orbis plugin. Version 0.1.4.
+// 黄果短剧 (huangguoai) Orbis plugin. Version 0.1.5.
 //
 // Site surface (verified 2026-12-28 against huangguoai.com, logged out):
 //   GET  /api/home/latest?page=N        最新 (20/页, data.total)
@@ -169,34 +169,40 @@ export default function createPlugin(host) {
     // Signed auth_key expires; the unsigned cover URL works (verified).
     // Bytes are AES-128-CBC encrypted (no plain-cover domain or field on
     // the site, verified 2026-12-28); decodeImage below returns the
-    // plain image. The identity imageTransform marks the cover for the
-    // host image pipeline (the manga unscrambling path decodeImage is
-    // documented under) — a bare cover Resource never reached the hook
-    // on device. mimeType/Referer help the host route it as an image.
+    // plain image if the host invokes it. Do NOT attach an identity
+    // imageTransform to route covers into the image pipeline: 0.1.4 did
+    // (grid 1x1) and the real host rejected the whole latest list with
+    // 「插件文字字段缺失或超过长度限制」 even though the starter
+    // validator accepts it. mimeType/Referer help route it as an image.
     return {
       url: url.split('?')[0],
       mimeType: 'image/jpeg',
       headers: {Referer: BASE + '/'},
-      imageTransform: {type: 'grid', cols: 1, rows: 1, order: [0]},
     };
   }
   function toItem(row) {
     const id = text(row?.id ?? row?.video_id);
-    const title = text(row?.title);
+    // Clamp every text field well inside the contract limits (title
+    // 1024, tags/tagIds 16 entries of 64 chars, latestChapter 512):
+    // one overlong upstream row must not fail the whole list on device.
+    const title = text(row?.title, 512);
     if (!/^\d+$/.test(id) || !title) return null;
-    const author = text(row?.author?.name);
+    const author = text(row?.author?.name, 128);
     const tags = [...new Set([
-      text(row?.cate_name),
-      ...(Array.isArray(row?.tags) ? row.tags.map((t) => text(t)) : []),
-    ].filter(Boolean))];
+      text(row?.cate_name, 64),
+      ...(Array.isArray(row?.tags) ? row.tags.map((t) => text(t, 64)) : []),
+    ].filter(Boolean))].slice(0, 16);
     const episodes = Number(row?.episode_count) || undefined;
+    const subtitle = text([author, text(row?.cate_name, 64),
+      episodes ? episodes + '集' : '',
+      row?.is_finished ? '已完结' : ''].filter(Boolean).join(' · '), 160);
     return {
       id,
       title,
       url: BASE + '/video/' + id + '/',
       cover: coverOf(row?.cover),
       authors: author ? [author] : [],
-      authorId: row?.author?.id ? String(row.author.id) : undefined,
+      authorId: row?.author?.id ? text(row.author.id, 128) : undefined,
       description: text(row?.description || row?.desc, 500),
       tags,
       tagIds: Object.fromEntries(tags.map((t) => [t, t])),
@@ -204,10 +210,8 @@ export default function createPlugin(host) {
       chapterCount: episodes,
       latestChapter: episodes ? '共' + episodes + '集' : undefined,
       isComplete: typeof row?.is_finished === 'boolean' ? row.is_finished : undefined,
-      lastUpdate: text(row?.play_at || row?.last_ep_at || row?.created_at) || undefined,
-      subtitle: [author, text(row?.cate_name),
-        episodes ? episodes + '集' : '',
-        row?.is_finished ? '已完结' : ''].filter(Boolean).join(' · '),
+      lastUpdate: text(row?.play_at || row?.last_ep_at || row?.created_at, 64) || undefined,
+      ...(subtitle ? {subtitle} : {}),
     };
   }
   function pageResult(data, page) {
@@ -515,7 +519,7 @@ export default function createPlugin(host) {
       const item = toItem(data);
       return {
         ...item,
-        description: text(data.description) || item.description,
+        description: text(data.description, 4000) || item.description,
         authors: item.authors,
       };
     },

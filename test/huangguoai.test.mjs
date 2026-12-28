@@ -100,7 +100,15 @@ function mockHost({loggedIn = false, networkDown = false} = {}) {
       }
       if (url.includes('/api/home/latest')) {
         return json(ok({
-          items: [{...LIST_ITEM, cover: '/upload_01/a.jpg', desc: '简介'}],
+          items: [
+            {...LIST_ITEM, cover: '/upload_01/a.jpg', desc: '简介'},
+            // Overlong upstream row: every text field must be clamped
+            // inside contract limits, never fail the whole list.
+            {...LIST_ITEM, id: 9999, title: '长'.repeat(2000),
+              desc: '介'.repeat(2000), cate_name: '类'.repeat(200),
+              tags: Array.from({length: 30}, (_, i) => '标签' + i + '签'.repeat(100)),
+              author: {id: '9'.repeat(500), name: '作'.repeat(500)}},
+          ],
           total: 2547, page: 1, size: 20,
         }));
       }
@@ -151,12 +159,27 @@ test('latest maps items, strips cover signature, paginates', async () => {
   validateResult('latest', result, manifest, {page: 1});
   assert.equal(result.items[0].id, '2833');
   assert.equal(result.items[0].cover.url, 'https://pic.bnghgs.cn/upload_01/a.jpg');
-  // Identity transform marks the encrypted cover for the host image
-  // pipeline so decodeImage gets invoked (bare cover never reached it).
-  assert.deepEqual(result.items[0].cover.imageTransform,
-    {type: 'grid', cols: 1, rows: 1, order: [0]});
+  // No identity imageTransform on covers: 0.1.4's grid 1x1 made the
+  // real host reject the whole list (文字字段缺失或超过长度限制).
+  assert.equal(result.items[0].cover.imageTransform, undefined);
   assert.equal(result.items[0].chapterCount, 19);
   assert.equal(result.nextPage, 2);
+});
+
+test('latest clamps overlong text fields inside contract limits', async () => {
+  const plugin = createPlugin(mockHost());
+  const result = await plugin.latest({page: 1});
+  validateResult('latest', result, manifest, {page: 1});
+  const row = result.items[1];
+  assert.ok(row.title.length <= 512);
+  assert.ok(row.description.length <= 500);
+  assert.ok(row.subtitle.length <= 160);
+  assert.ok(row.authors[0].length <= 128);
+  assert.ok(row.authorId.length <= 128);
+  assert.ok(row.tags.length <= 16);
+  assert.ok(row.tags.every((t) => t.length <= 64));
+  assert.ok(Object.keys(row.tagIds).length <= 16);
+  assert.equal(row.cover.imageTransform, undefined);
 });
 
 test('filters expose feeds, categories, hot tags', async () => {
