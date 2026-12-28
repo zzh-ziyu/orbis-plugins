@@ -1,4 +1,4 @@
-// 黄果短剧 (huangguoai) Orbis plugin. Version 0.1.6.
+// 黄果短剧 (huangguoai) Orbis plugin. Version 0.1.7.
 //
 // Site surface (verified 2026-12-28 against huangguoai.com, logged out):
 //   GET  /api/home/latest?page=N        最新 (20/页, data.total)
@@ -22,12 +22,16 @@
 // 插件统一去签名保持 URL 稳定。
 //
 // Login: 站点登录是首页弹窗 (无独立登录页, /login/ 跳回首页), token 在
-// HttpOnly cookie _USER_TOKEN_ 里, 可见标记 cookie 为 _LOGIN_。宿主只捕获
-// requiredCookies 声明过的 cookie, 两个都必须声明 (只声明标记会丢 token,
-// 真机实测个人中心已登录但插件确认不了)。loginUi 给首页网页登录, 另给账号密码字段直连
-// loginByPassword、Cookie 粘贴备选。登录成功与否以 /api/account/me
-// 实测为准, 不假阳性。logout 清存储+cookie 罐并墓碑屏蔽旧 cookie 指纹,
-// 参照 QQ音乐/起点修版口径。
+// HttpOnly cookie _USER_TOKEN_ 里, 可见标记 cookie 为 _LOGIN_。
+// 宿主沙箱语义 (starter host-helpers + 教程核对, 0.1.7 根因):
+// 默认沙箱不透传 Set-Cookie (response.setCookies 为空、响应头过滤),
+// 登录响应的 cookie 由宿主收进 per-plugin 隔离罐, 且只在插件请求
+// 没手动带 Cookie 头时自动附带。旧版 login 后拿 host.cookies.get
+// 的可见标记手动带 Cookie 验 /api/account/me, 把罐里真 token 挡在
+// 外面恒 401; 又以 return {success:false,message} 报失败, 宿主只
+// 显示笼统「来源未接受登录资料」。修法: 登录后不带 Cookie 头靠罐
+// 自动附带验 me; 失败一律 throw host.error 带具体原因 (同 Emby);
+// 手动 Cookie 只用于粘贴的完整 cookie。logout 清存储+罐并墓碑屏蔽。
 /** @param {import('../../../orbis-connector-starter/sdk/fanfan.d.ts').Host} host */
 export default function createPlugin(host) {
   const BASE = 'https://huangguoai.com';
@@ -109,17 +113,35 @@ export default function createPlugin(host) {
     try { return await usableCookie(await host.storage?.get(COOKIE_KEY)); }
     catch { return ''; }
   }
-  async function jarCookie() {
-    try { return await usableCookie((await host.cookies?.get(BASE + '/')) || ''); }
+  async function rawJarCookie() {
+    try { return text((await host.cookies?.get(BASE + '/')) || ''); }
     catch { return ''; }
   }
-  async function sessionCookie() {
-    return (await storedCookie()) || (await jarCookie());
+  async function jarCookie() {
+    return usableCookie(await rawJarCookie());
   }
-
   // ---------- HTTP ----------
-  async function api(path, {method = 'GET', body, cookie} = {}) {
-    const session = cookie !== undefined ? cookie : await sessionCookie();
+  // cookie option: undefined = default session (stored pasted cookie
+  // first, host jar on 401 retry); 'jar' or '' = send no manual Cookie
+  // header so the host attaches its isolated jar (which holds the
+  // HttpOnly token the plugin can neither read nor set itself);
+  // a string = manual Cookie header (pasted full cookie). A manual
+  // header suppresses jar attachment, so never hand-send the visible
+  // _LOGIN_ marker alone — that was the 0.1.6 login failure.
+  async function api(path, options = {}) {
+    if (options.cookie !== undefined) return apiOnce(path, options);
+    const stored = await storedCookie();
+    if (!stored) return apiOnce(path, {...options, cookie: 'jar'});
+    try {
+      return await apiOnce(path, {...options, cookie: stored});
+    } catch (error) {
+      if (error?.code !== 'AUTH_REQUIRED') throw error;
+      return apiOnce(path, {...options, cookie: 'jar'});
+    }
+  }
+  async function apiOnce(path, {method = 'GET', body, cookie} = {}) {
+    const session = (typeof cookie === 'string' && cookie !== 'jar')
+      ? cookie : '';
     let response;
     try {
       response = await host.request({
@@ -267,10 +289,11 @@ export default function createPlugin(host) {
     // /api/account/me is the evidence: 401/unauthorized = not logged in,
     // status 1 = logged in. Network failures throw as themselves so a
     // connection problem is never misreported as signed out.
+    // cookieOverride 'jar' = no manual header, host jar attaches.
     let data;
     try {
       ({data} = await api('/api/account/me',
-        cookieOverride !== undefined ? {cookie: cookieOverride} : {}));
+        {cookie: cookieOverride !== undefined ? cookieOverride : 'jar'}));
     } catch (error) {
       if (error?.code === 'AUTH_REQUIRED') return {loggedIn: false, reason: 'unauthorized'};
       throw error;
@@ -288,30 +311,38 @@ export default function createPlugin(host) {
     return {loggedIn: true, nickname: nickname || '黄果账号'};
   }
 
-  // Stored cookie first, but a stale stored value must not shadow a
-  // fresh web-login capture in the host jar: if the stored one fails
-  // auth and the jar differs, verify the jar and persist it.
+  // Jar first (password login and web capture both land there; the
+  // token is HttpOnly so the jar is the only carrier), then the
+  // stored pasted cookie, then the readable jar string manually
+  // (hosts that expose the full jar via cookies.get but do not
+  // auto-attach). A tombstoned jar string skips the jar checks so a
+  // failed jar clear cannot resurrect a logged-out session.
   async function checkProfileWithFallback() {
     const stored = await storedCookie();
     const jar = await jarCookie();
-    const first = stored || jar;
-    if (!first) return {loggedIn: false};
-    const profile = await checkProfile(first);
-    if (profile.loggedIn) {
-      if (first === jar && jar && jar !== stored) {
-        try { await host.storage?.set(COOKIE_KEY, jar); } catch { /* ignore */ }
-      }
-      return profile;
+    const rawJar = await rawJarCookie();
+    const prints = await loadLoggedOut();
+    // Compare the raw jar string: usableCookie already hid a
+    // tombstoned value, which must still block jar auto-attach.
+    const jarTombstoned = Boolean(rawJar)
+      && prints.includes(fingerprint(rawJar));
+    if (!jarTombstoned) {
+      const jarProfile = await checkProfile('jar');
+      if (jarProfile.loggedIn) return jarProfile;
     }
-    if (stored && jar && jar !== stored) {
-      const jarProfile = await checkProfile(jar);
-      if (jarProfile.loggedIn) {
+    if (stored) {
+      const storedProfile = await checkProfile(stored);
+      if (storedProfile.loggedIn) return storedProfile;
+    }
+    if (jar && !jarTombstoned && jar !== stored) {
+      const manualProfile = await checkProfile(jar);
+      if (manualProfile.loggedIn) {
         try { await host.storage?.set(COOKIE_KEY, jar); } catch { /* ignore */ }
         await saveLoggedOut([]);
-        return jarProfile;
+        return manualProfile;
       }
     }
-    return profile;
+    return {loggedIn: false};
   }
 
   async function loadCollection(kind, page) {
@@ -384,32 +415,49 @@ export default function createPlugin(host) {
       const cookie = text(pick('cookie', 'cookies'));
       const username = text(pick('username', 'account', 'user'));
       const password = pick('password');
+      // Failures throw host.error with the concrete reason (Emby
+      // precedent): returning {success:false, message} made the host
+      // show only the generic 来源未接受登录资料 on device.
       if (cookie && /[\r\n]/.test(cookie)) {
-        return {loggedIn: false, success: false, message: 'Cookie 格式不对：不要带换行，请重新复制'};
+        throw host.error('BAD_INPUT',
+          'Cookie 格式不对：不要带换行，请重新复制');
       }
       if ((username && !password) || (!username && password)) {
-        return {loggedIn: false, success: false, message: '账号和密码要一起填'};
+        throw host.error('BAD_INPUT', '账号和密码要一起填');
       }
       if (username && password) {
         let result;
         try {
           result = await api('/api/account/loginByPassword', {
-            method: 'POST', cookie: '',
+            method: 'POST', cookie: 'jar',
             body: {username, password},
           });
         } catch (error) {
           if (error?.code === 'SOURCE_ERROR' || error?.code === 'NOT_FOUND') {
-            return {loggedIn: false, success: false, message: '登录失败：' + error.message};
+            throw host.error('AUTH_REQUIRED', '登录失败：' + error.message);
           }
           if (error?.code === 'NETWORK_ERROR') {
-            return {loggedIn: false, success: false, message: '登录失败：网络错误，连不上黄果，请检查网络后重试'};
+            throw host.error('NETWORK_ERROR',
+              '登录失败：网络错误，连不上黄果，请检查网络后重试');
           }
           throw error;
         }
-        // 接口已通过。会话在 Set-Cookie 的 HttpOnly _USER_TOKEN_ 里;
-        // 宿主也可能把 Set-Cookie 收进 cookie 罐。逐个候选双验。
-        // Set-Cookie may surface as response.setCookies or a raw
-        // set-cookie header (string or array) depending on host build.
+        // 接口已通过。默认沙箱不透传 Set-Cookie, 会话已进宿主隔离罐:
+        // 不带 Cookie 头验 me, 宿主自动附带罐里的 HttpOnly token。
+        // (旧版手动带可见标记 cookie 验, 把罐挡掉恒 401。)
+        const jarProfile = await checkProfile('jar');
+        if (jarProfile.loggedIn) {
+          // Jar is the session now; drop any stale pasted cookie so
+          // it cannot shadow the fresh login.
+          try { await host.storage?.remove(COOKIE_KEY); } catch { /* ignore */ }
+          await saveLoggedOut([]);
+          return {
+            loggedIn: true, success: true, nickname: jarProfile.nickname,
+            message: '已登录黄果账号',
+          };
+        }
+        // Unrestricted hosts may expose Set-Cookie / a body token
+        // instead of jar attachment; try those manually.
         const rawSetCookies = [
           ...(Array.isArray(result.response?.setCookies)
             ? result.response.setCookies : []),
@@ -426,14 +474,7 @@ export default function createPlugin(host) {
         const candidates = [...new Set([
           fromHeaders,
           dataToken ? '_USER_TOKEN_=' + dataToken : '',
-          await jarCookie(),
         ].filter(Boolean))];
-        if (!candidates.length) {
-          return {
-            loggedIn: false, success: false,
-            message: '账号密码正确，但没拿到会话 Cookie（宿主未透传登录响应），请截图反馈',
-          };
-        }
         for (const session of candidates) {
           const profile = await checkProfile(session);
           if (profile.loggedIn) {
@@ -445,47 +486,36 @@ export default function createPlugin(host) {
             };
           }
         }
-        return {
-          loggedIn: false,
-          message: '已拿到会话 Cookie，但站点判定未登录（401），请截图反馈',
-        };
+        throw host.error('AUTH_REQUIRED',
+          '账号密码正确，但宿主会话罐里没确认到登录（站点判定未登录），请截图反馈');
       }
       if (cookie) {
         const profile = await checkProfile(cookie);
         if (!profile.loggedIn) {
-          return {
-            loggedIn: false, success: false,
-            message: profile.reason === 'unauthorized'
-              ? 'Cookie 已捕获但站点判定未登录（401），请重新复制新的 Cookie'
-              : 'Cookie 验证没确认到账号信息，请重新复制新的 Cookie',
-          };
+          throw host.error('AUTH_REQUIRED', profile.reason === 'unauthorized'
+            ? 'Cookie 站点判定未登录（401），请重新复制新的 Cookie'
+            : 'Cookie 验证没确认到账号信息，请重新复制新的 Cookie');
         }
         try { await host.storage?.set(COOKIE_KEY, cookie); } catch { /* ignore */ }
+        // Seed the jar too so jar-first checks see the same session.
+        try { await host.cookies?.set(BASE + '/', cookie); } catch { /* ignore */ }
         await saveLoggedOut([]);
         return {
           loggedIn: true, success: true, nickname: profile.nickname,
           message: '已登录黄果账号', session: {cookie},
         };
       }
-      const jar = await jarCookie();
-      if (!jar) {
-        return {
-          loggedIn: false,
-          message: '没捕获到登录 Cookie：请直接填黄果账号密码登录',
-        };
-      }
-      const profile = await checkProfile(jar);
+      // Empty form = 读取登录状态: verify whatever the jar holds
+      // (web-login capture) without a manual Cookie header.
+      const profile = await checkProfileWithFallback();
       if (!profile.loggedIn) {
-        return {
-          loggedIn: false,
-          message: '已捕获登录 Cookie，但站点判定未登录（401），请改填账号密码登录',
-        };
+        throw host.error('BAD_INPUT',
+          '还没登录：请填黄果账号密码点保存登录');
       }
-      try { await host.storage?.set(COOKIE_KEY, jar); } catch { /* ignore */ }
       await saveLoggedOut([]);
       return {
-        loggedIn: true, success: true, nickname: profile.nickname, message: '已登录黄果账号',
-        session: {cookie: jar},
+        loggedIn: true, success: true, nickname: profile.nickname,
+        message: '已登录黄果账号',
       };
     },
 

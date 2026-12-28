@@ -23,9 +23,10 @@ function mockHost({loggedIn = false, networkDown = false} = {}) {
   const calls = [];
   const cleared = [];
   let jar = '';
+  let jarAuthed = false;
   return {
     calls, store, cleared,
-    setJar(value) { jar = value; },
+    setJar(value) { jar = value; jarAuthed = /_LOGIN_=yes/.test(value); },
     error: (code, message, extra) => Object.assign(new Error(message), {code, ...extra}),
     storage: {
       get: async (key) => store.get(key) ?? null,
@@ -34,15 +35,20 @@ function mockHost({loggedIn = false, networkDown = false} = {}) {
     },
     cookies: {
       get: async () => jar,
-      clear: async (origin) => { cleared.push(origin); jar = ''; },
+      set: async (origin, value) => {
+        jar = value; jarAuthed = /_LOGIN_=yes/.test(value);
+      },
+      clear: async (origin) => { cleared.push(origin); jar = ''; jarAuthed = false; },
     },
     request: async ({url, method = 'GET', headers = {}, body}) => {
       calls.push({url, method, headers, body});
       if (networkDown) throw new Error('socket hang up');
       const json = (payload, status = 200, setCookies) =>
         ({status, headers: {}, body: payload, url, setCookies});
+      // Sandbox: manual Cookie header suppresses jar attachment.
       const authed = loggedIn
-        || /_LOGIN_=yes/.test(headers.Cookie || '');
+        || /_LOGIN_=yes/.test(headers.Cookie || '')
+        || (!headers.Cookie && jarAuthed);
       if (url.includes('/api/account/me')) {
         return authed
           ? json(ok({id: 42, nickname: '测试用户'}))
@@ -50,12 +56,18 @@ function mockHost({loggedIn = false, networkDown = false} = {}) {
       }
       if (url.includes('/api/account/loginByPassword')) {
         const creds = JSON.parse(body || '{}');
-        return creds.username === 'tester' && creds.password === 'secret123'
-          ? json(ok({id: 42, nickname: '测试用户'}), 200,
-            ['token=abc; HttpOnly; Path=/', '_LOGIN_=yes; Path=/'])
-          : json(JSON.stringify({data: [], status: 0, msg: '账号或密码错误'}));
+        if (creds.username === 'tester' && creds.password === 'secret123') {
+          // Host ingests Set-Cookie into the jar; plugin sees none
+          // of it (setCookies stripped in default sandbox).
+          jar = '_LOGIN_=yes'; jarAuthed = true;
+          return json(ok({id: 42, nickname: '测试用户'}), 200, []);
+        }
+        return json(JSON.stringify({data: [], status: 0, msg: '账号或密码错误'}));
       }
-      if (url.includes('/api/account/logout')) return json(ok({}));
+      if (url.includes('/api/account/logout')) {
+        jar = ''; jarAuthed = false;
+        return json(ok({}));
+      }
       if (url.includes('/api/users/me/collects')) {
         return authed
           ? json(ok({items: [LIST_ITEM], pagination: {page: 1, pages: 1, size: 20, total: 1}}))
@@ -140,17 +152,19 @@ test('settings empty; loginUi is account/password form first, no web entry', asy
   assert.equal(ui.fields[1].secret, true);
 });
 
-test('login diagnostics distinguish no-cookie / 401 / network', async () => {
+test('login failures throw concrete reasons (host swallows false+message)', async () => {
   const plugin = createPlugin(mockHost());
-  const none = await plugin.login({});
-  assert.match(none.message, /没捕获到登录 Cookie/);
-  const dead = await plugin.login({cookie: '_USER_TOKEN_=dead'});
-  assert.match(dead.message, /站点判定未登录（401）/);
-  const half = await plugin.login({username: 'tester'});
-  assert.match(half.message, /一起填/);
+  await assert.rejects(plugin.login({}),
+    (e) => e.code === 'BAD_INPUT' && /填黄果账号密码/.test(e.message));
+  await assert.rejects(plugin.login({cookie: '_USER_TOKEN_=dead'}),
+    (e) => e.code === 'AUTH_REQUIRED' && /站点判定未登录（401）/.test(e.message));
+  await assert.rejects(plugin.login({username: 'tester'}),
+    (e) => e.code === 'BAD_INPUT' && /一起填/.test(e.message));
+  await assert.rejects(plugin.login({username: 'tester', password: 'wrong'}),
+    (e) => e.code === 'AUTH_REQUIRED' && /账号或密码错误/.test(e.message));
   const down = createPlugin(mockHost({networkDown: true}));
-  const net = await down.login({username: 'tester', password: 'secret123'});
-  assert.match(net.message, /网络错误/);
+  await assert.rejects(down.login({username: 'tester', password: 'secret123'}),
+    (e) => e.code === 'NETWORK_ERROR' && /网络错误/.test(e.message));
 });
 
 test('latest maps items, strips cover signature, paginates', async () => {
@@ -240,20 +254,31 @@ test('profile reflects login state; network error is distinct', async () => {
     (error) => error.code === 'NETWORK_ERROR');
 });
 
-test('username/password login stores session cookie from Set-Cookie', async () => {
+test('username/password login verifies via host jar (sandbox regression)', async () => {
+  // 0.1.6: setCookies stripped by sandbox, plugin hand-sent the
+  // visible _LOGIN_ marker, suppressing jar attachment -> me 401 ->
+  // host showed 来源未接受登录资料. Now verify with no manual
+  // Cookie header so the jar's HttpOnly token attaches.
   const host = mockHost();
   const plugin = createPlugin(host);
-  const bad = await plugin.login({username: 'tester', password: 'wrong'});
-  assert.equal(bad.loggedIn, false);
+  await assert.rejects(plugin.login({username: 'tester', password: 'wrong'}),
+    (e) => e.code === 'AUTH_REQUIRED');
   assert.equal(host.store.has('huangguoai.cookie'), false);
 
   const good = await plugin.login({username: 'tester', password: 'secret123'});
   assert.equal(good.loggedIn, true);
+  assert.equal(good.success, true);
   assert.equal(good.nickname, '测试用户');
-  assert.match(host.store.get('huangguoai.cookie'), /_LOGIN_=yes/);
-  // Stored session is sent on later requests.
-  await plugin.library({page: 1});
-  assert.match(host.calls.at(-1).headers.Cookie, /_LOGIN_=yes/);
+  validateResult('login', good, manifest);
+  // Verification request carried no manual Cookie header.
+  const meCall = host.calls.filter((c) => c.url.includes('/api/account/me')).at(-1);
+  assert.equal(meCall.headers.Cookie, undefined);
+  // Later account calls ride the jar the same way.
+  const library = await plugin.library({page: 1});
+  assert.equal(library.items[0].id, '2833');
+  assert.equal(host.calls.at(-1).headers.Cookie, undefined);
+  assert.deepEqual(await plugin.profile({}),
+    {loggedIn: true, nickname: '测试用户'});
 });
 
 test('login accepts host nested form shapes (vault form regression)', async () => {
@@ -278,22 +303,21 @@ test('login accepts host nested form shapes (vault form regression)', async () =
   const byRecord = await plugin.login(
     {values: {cookie: {_LOGIN_: 'yes', _USER_TOKEN_: 'abc'}}});
   assert.equal(byRecord.loggedIn, true);
-  // Failure keeps a locatable message plus success:false.
-  const bad = await createPlugin(mockHost()).login(
-    {values: {username: 'tester', password: 'wrong'}});
-  assert.equal(bad.success, false);
-  assert.match(bad.message, /账号或密码错误/);
+  // Failure throws with a locatable reason.
+  await assert.rejects(createPlugin(mockHost()).login(
+    {values: {username: 'tester', password: 'wrong'}}),
+    (e) => e.code === 'AUTH_REQUIRED' && /账号或密码错误/.test(e.message));
 });
 
 test('pasted cookie validated before storing; CRLF rejected', async () => {
   const host = mockHost();
   const plugin = createPlugin(host);
-  const dead = await plugin.login({cookie: 'token=dead'});
-  assert.equal(dead.loggedIn, false);
+  await assert.rejects(plugin.login({cookie: 'token=dead'}),
+    (e) => e.code === 'AUTH_REQUIRED');
   assert.equal(host.store.has('huangguoai.cookie'), false);
 
-  const crlf = await plugin.login({cookie: '_LOGIN_=yes\r\nInjected: 1'});
-  assert.equal(crlf.loggedIn, false);
+  await assert.rejects(plugin.login({cookie: '_LOGIN_=yes\r\nInjected: 1'}),
+    (e) => e.code === 'BAD_INPUT');
 
   const good = await plugin.login({cookie: '_LOGIN_=yes; token=abc'});
   assert.equal(good.loggedIn, true);
@@ -369,9 +393,10 @@ test('profile falls back to fresh jar when stored cookie is stale', async () => 
   const plugin = createPlugin(host);
   assert.deepEqual(await plugin.profile({}),
     {loggedIn: true, nickname: '测试用户'});
-  // Fresh jar session persisted for later calls.
-  assert.equal(host.store.get('huangguoai.cookie'),
-    '_LOGIN_=yes; _USER_TOKEN_=fresh');
+  // Account calls ride the fresh jar despite the stale stored cookie
+  // (stored attempt 401s, jar retry succeeds).
+  const library = await plugin.library({page: 1});
+  assert.equal(library.items[0].id, '2833');
 });
 
 test('decodeImage fetches by url when host passes no bytes', async () => {
