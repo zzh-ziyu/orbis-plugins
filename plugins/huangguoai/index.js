@@ -1,4 +1,4 @@
-// 黄果短剧 (huangguoai) Orbis plugin. Version 0.1.1.
+// 黄果短剧 (huangguoai) Orbis plugin. Version 0.1.2.
 //
 // Site surface (verified 2026-12-28 against huangguoai.com, logged out):
 //   GET  /api/home/latest?page=N        最新 (20/页, data.total)
@@ -263,7 +263,7 @@ export default function createPlugin(host) {
       ({data} = await api('/api/account/me',
         cookieOverride !== undefined ? {cookie: cookieOverride} : {}));
     } catch (error) {
-      if (error?.code === 'AUTH_REQUIRED') return {loggedIn: false};
+      if (error?.code === 'AUTH_REQUIRED') return {loggedIn: false, reason: 'unauthorized'};
       throw error;
     }
     const user = (data && typeof data === 'object' && !Array.isArray(data))
@@ -275,7 +275,7 @@ export default function createPlugin(host) {
     const hasIdentity = Boolean(nickname || user.id || user.uid
       || user.user_id || user.account_id);
     // status 1 with an empty payload is not positive evidence.
-    if (!hasIdentity) return {loggedIn: false};
+    if (!hasIdentity) return {loggedIn: false, reason: 'empty-profile'};
     return {loggedIn: true, nickname: nickname || '黄果账号'};
   }
 
@@ -325,19 +325,16 @@ export default function createPlugin(host) {
     },
 
     async loginUi() {
+      // 主人定: 直接在插件里填账号密码登。官方教程: 表单登录用 fields
+      // 替代网页入口——带 webLoginUrl 时宿主先开网页、表单藏在「手动登录」
+      // 后面, 且网页捕获真机确认不了。只给表单, 登录页直接显示账号密码。
       return {
-        // Site login is a modal on the homepage; /login/ redirects home.
-        webLoginUrl: BASE + '/',
-        captureWebCookies: true,
-        requiredCookies: ['_USER_TOKEN_', '_LOGIN_'],
-        cookieProbeUrls: [BASE + '/'],
         fields: [
-          {key: 'username', label: '账号', type: 'text'},
-          {key: 'password', label: '密码', type: 'password', secret: true},
+          {key: 'username', label: '黄果账号', type: 'text'},
+          {key: 'password', label: '黄果密码', type: 'password', secret: true},
           {key: 'cookie', label: 'Cookie（备选）', type: 'password', secret: true},
         ],
-        tips: '点网页入口在黄果首页登录（右上角登录按钮），登录后返回即可；'
-          + '也可以直接填黄果账号密码，或粘贴 huangguoai.com 的 Cookie。'
+        tips: '直接填黄果账号密码点登录即可，密码只发往 huangguoai.com。'
           + '不登录也能看和播，登录后可看收藏与历史。',
       };
     },
@@ -349,6 +346,9 @@ export default function createPlugin(host) {
       if (cookie && /[\r\n]/.test(cookie)) {
         return {loggedIn: false, message: 'Cookie 格式不对：不要带换行，请重新复制'};
       }
+      if ((username && !password) || (!username && password)) {
+        return {loggedIn: false, message: '账号和密码要一起填'};
+      }
       if (username && password) {
         let result;
         try {
@@ -358,40 +358,56 @@ export default function createPlugin(host) {
           });
         } catch (error) {
           if (error?.code === 'SOURCE_ERROR' || error?.code === 'NOT_FOUND') {
-            return {loggedIn: false, message: error.message};
+            return {loggedIn: false, message: '登录失败：' + error.message};
+          }
+          if (error?.code === 'NETWORK_ERROR') {
+            return {loggedIn: false, message: '登录失败：网络错误，连不上黄果，请检查网络后重试'};
           }
           throw error;
         }
-        // Session cookie arrives via Set-Cookie (HttpOnly token +
-        // _LOGIN_ flag); fall back to whatever the host jar captured.
+        // 接口已通过。会话在 Set-Cookie 的 HttpOnly _USER_TOKEN_ 里;
+        // 宿主也可能把 Set-Cookie 收进 cookie 罐。逐个候选双验。
         const fromHeaders = (result.response?.setCookies || [])
           .map((line) => text(String(line).split(';')[0]))
           .filter((pair) => pair.includes('='))
           .join('; ');
-        const session = fromHeaders || (await jarCookie());
-        const profile = await checkProfile(session);
-        if (!profile.loggedIn) {
+        const dataToken = text(result.data?.token || result.data?.access_token);
+        const candidates = [...new Set([
+          fromHeaders,
+          dataToken ? '_USER_TOKEN_=' + dataToken : '',
+          await jarCookie(),
+        ].filter(Boolean))];
+        if (!candidates.length) {
           return {
             loggedIn: false,
-            message: '账号密码已提交但没确认到登录状态，请改用网页登录',
+            message: '账号密码正确，但没拿到会话 Cookie（宿主未透传登录响应），请截图反馈',
           };
         }
-        if (session) {
-          try { await host.storage?.set(COOKIE_KEY, session); } catch { /* ignore */ }
+        for (const session of candidates) {
+          const profile = await checkProfile(session);
+          if (profile.loggedIn) {
+            try { await host.storage?.set(COOKIE_KEY, session); } catch { /* ignore */ }
+            await saveLoggedOut([]);
+            return {
+              loggedIn: true, nickname: profile.nickname,
+              message: '已登录黄果账号', session: {cookie: session},
+            };
+          }
         }
-        await saveLoggedOut([]);
         return {
-          loggedIn: true, nickname: profile.nickname,
-          message: '已登录黄果账号',
-          ...(session ? {session: {cookie: session}} : {}),
+          loggedIn: false,
+          message: '已拿到会话 Cookie，但站点判定未登录（401），请截图反馈',
         };
       }
       if (cookie) {
-        // Validate before storing: a dead cookie must not replace a
-        // working session or be reported as a successful login.
         const profile = await checkProfile(cookie);
         if (!profile.loggedIn) {
-          return {loggedIn: false, message: 'Cookie 已失效，请重新网页登录或复制新的 Cookie'};
+          return {
+            loggedIn: false,
+            message: profile.reason === 'unauthorized'
+              ? 'Cookie 已捕获但站点判定未登录（401），请重新复制新的 Cookie'
+              : 'Cookie 验证没确认到账号信息，请重新复制新的 Cookie',
+          };
         }
         try { await host.storage?.set(COOKIE_KEY, cookie); } catch { /* ignore */ }
         await saveLoggedOut([]);
@@ -400,20 +416,20 @@ export default function createPlugin(host) {
           message: '已登录黄果账号', session: {cookie},
         };
       }
-      // Web-login path: host captured cookies into its jar.
       const jar = await jarCookie();
       if (!jar) {
         return {
           loggedIn: false,
-          message: '还没有登录黄果账号：请完成网页登录，或填账号密码/Cookie',
+          message: '没捕获到登录 Cookie：请直接填黄果账号密码登录',
         };
       }
       const profile = await checkProfile(jar);
       if (!profile.loggedIn) {
-        return {loggedIn: false, message: '网页登录状态已失效，请重新登录黄果账号'};
+        return {
+          loggedIn: false,
+          message: '已捕获登录 Cookie，但站点判定未登录（401），请改填账号密码登录',
+        };
       }
-      // Persist the captured session so profile/collections keep working
-      // even if the host jar is later cleared.
       try { await host.storage?.set(COOKIE_KEY, jar); } catch { /* ignore */ }
       await saveLoggedOut([]);
       return {

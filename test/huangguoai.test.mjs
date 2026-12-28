@@ -121,14 +121,28 @@ test('manifest and methods validate', () => {
   validateMethods(createPlugin(mockHost()), manifest);
 });
 
-test('settings empty; loginUi has web login, account fields, cookie fallback', async () => {
+test('settings empty; loginUi is account/password form first, no web entry', async () => {
   const plugin = createPlugin(mockHost());
   assert.deepEqual(await plugin.settings(), {items: []});
   const ui = await plugin.loginUi();
-  assert.equal(ui.webLoginUrl, 'https://huangguoai.com/');
-  assert.equal(ui.captureWebCookies, true);
-  assert.deepEqual(ui.requiredCookies, ['_USER_TOKEN_', '_LOGIN_']);
+  // 表单登录按官方教程用 fields 替代网页入口, 登录页直接显示账号密码。
+  assert.equal(ui.webLoginUrl, undefined);
+  assert.equal(ui.captureWebCookies, undefined);
   assert.deepEqual(ui.fields.map((f) => f.key), ['username', 'password', 'cookie']);
+  assert.equal(ui.fields[1].secret, true);
+});
+
+test('login diagnostics distinguish no-cookie / 401 / network', async () => {
+  const plugin = createPlugin(mockHost());
+  const none = await plugin.login({});
+  assert.match(none.message, /没捕获到登录 Cookie/);
+  const dead = await plugin.login({cookie: '_USER_TOKEN_=dead'});
+  assert.match(dead.message, /站点判定未登录（401）/);
+  const half = await plugin.login({username: 'tester'});
+  assert.match(half.message, /一起填/);
+  const down = createPlugin(mockHost({networkDown: true}));
+  const net = await down.login({username: 'tester', password: 'secret123'});
+  assert.match(net.message, /网络错误/);
 });
 
 test('latest maps items, strips cover signature, paginates', async () => {
