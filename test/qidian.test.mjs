@@ -46,20 +46,22 @@ const FREE_CHAPTER = `<main><div class="content mt-1.5em text-s-gray-900" data-v
 const VIP_CHAPTER = `<main><div class="content mt-1.5em lock-mask" data-v-f233f990>
 <p> 预览段落。</p></div></main><p class="_bottomText_1tze5_281">登录订阅本章: 10点</p>`;
 
-function mockHost({loggedIn = false} = {}) {
+function mockHost({loggedIn = false, profileBody = null, networkDown = false} = {}) {
   const store = new Map();
   const calls = [];
+  const cleared = [];
   return {
-    calls, store,
+    calls, store, cleared,
     error: (code, message, extra) => Object.assign(new Error(message), {code, ...extra}),
     storage: {
       get: async (key) => store.get(key) ?? null,
       set: async (key, value) => { store.set(key, value); },
       remove: async (key) => { store.delete(key); },
     },
-    cookies: {clear: async () => {}},
+    cookies: {clear: async (origin) => { cleared.push(origin); }},
     request: async ({url, headers = {}}) => {
       calls.push({url, headers});
+      if (networkDown) throw new Error('socket hang up');
       const page = (body, finalUrl = url) => ({status: 200, headers: {}, body, url: finalUrl});
       if (url.includes('/rank/')) return page(RANK_HTML);
       if (url.includes('/soushu/')) return page(SEARCH_HTML);
@@ -69,6 +71,7 @@ function mockHost({loggedIn = false} = {}) {
       if (url.includes('/chapter/1035420986/736958572/')) return page(VIP_CHAPTER);
       if (url.includes('/book/1035420986/')) return page(DETAIL_HTML);
       if (url.endsWith('/user/')) {
+        if (profileBody !== null) return page(profileBody);
         return loggedIn
           ? page('<script>{"nickName":"测试书友"}</script>')
           : page('<html>登录</html>', 'https://passport.qidian.com/mobile/login?appid=13');
@@ -176,4 +179,34 @@ test('pasted cookie is stored and sent, logout clears it', async () => {
   assert.equal(host.calls.at(-1).headers.Cookie, 'ywkey=test-value');
   await plugin.logout();
   assert.equal(host.store.has('qidian.cookie'), false);
+  // Passport sessions are cleared too, not just the mobile site.
+  assert.ok(host.cleared.includes('https://m.qidian.com/'));
+  assert.ok(host.cleared.includes('https://passport.qidian.com/'));
+  assert.ok(host.cleared.includes('https://passport.yuewen.com/'));
+});
+
+test('login validates before storing; CRLF cookie rejected', async () => {
+  const host = mockHost(); // logged out upstream
+  const plugin = createPlugin(host);
+  const dead = await plugin.login({cookie: 'ywkey=dead-value'});
+  assert.equal(dead.loggedIn, false);
+  assert.equal(host.store.has('qidian.cookie'), false);
+
+  const crlf = await plugin.login({cookie: 'ywkey=x\r\nInjected: 1'});
+  assert.equal(crlf.loggedIn, false);
+  assert.equal(host.store.has('qidian.cookie'), false);
+});
+
+test('profile: ambiguous page is not logged in; network error is distinct', async () => {
+  const ambiguous = createPlugin(mockHost({profileBody: '<html>hi</html>'}));
+  await assert.rejects(ambiguous.profile({}),
+    (error) => error.code === 'PARSE_ERROR');
+
+  const loginGuide = createPlugin(
+    mockHost({profileBody: '<p>请登录后查看</p>'}));
+  assert.deepEqual(await loginGuide.profile({}), {loggedIn: false});
+
+  const down = createPlugin(mockHost({networkDown: true}));
+  await assert.rejects(down.profile({}),
+    (error) => error.code === 'NETWORK_ERROR');
 });

@@ -73,12 +73,15 @@ export default function createPlugin(host) {
   async function pastedCookie() {
     try {
       const stored = await host.storage?.get(COOKIE_KEY);
-      return text(typeof stored === 'string' ? stored : '');
+      const cookie = text(typeof stored === 'string' ? stored : '');
+      // A cookie with CR/LF would break out of the Cookie header.
+      return /[\r\n]/.test(cookie) ? '' : cookie;
     } catch { return ''; }
   }
 
-  async function fetchPage(input, path) {
-    const cookie = await pastedCookie();
+  async function fetchPage(input, path, cookieOverride) {
+    const cookie = cookieOverride !== undefined
+      ? cookieOverride : await pastedCookie();
     let response;
     try {
       response = await host.request({
@@ -311,13 +314,10 @@ export default function createPlugin(host) {
   }
 
   // ---------- account ----------
-  async function fetchProfile(input) {
-    let result;
-    try {
-      result = await fetchPage(input, '/user/');
-    } catch {
-      return {loggedIn: false};
-    }
+  async function fetchProfile(input, cookieOverride) {
+    // Network/CAPTCHA/HTTP failures throw as themselves: a connection
+    // problem must not be misreported as "not logged in".
+    const result = await fetchPage(input, '/user/', cookieOverride);
     if (/passport\.(?:qidian|yuewen)\.com/.test(result.url)
       || /mobile\/login/.test(result.url)) {
       return {loggedIn: false};
@@ -326,13 +326,22 @@ export default function createPlugin(host) {
       || result.body.match(/"nickname"\s*:\s*"([^"]+)"/)?.[1]
       || result.body.match(/"userName"\s*:\s*"([^"]+)"/)?.[1]
       || '';
-    // /user/ only renders for a signed-in session; logged out it redirects
-    // to passport (verified). A 200 here without the login redirect means
-    // the session cookie works even if the nickname shape is unknown.
-    const looksLoggedOut = /请登录|立即登录|登录\/注册/.test(result.body)
-      && !nickname;
-    if (looksLoggedOut) return {loggedIn: false};
-    return {loggedIn: true, nickname: decodeEntities(nickname)};
+    // Logged-in needs positive evidence (nickname, account id, or a
+    // logout affordance). A bare 200 with neither login nor account
+    // markers used to count as logged in — a false positive on error
+    // or interstitial pages.
+    const hasAccountEvidence = Boolean(nickname)
+      || /退出登录|注销登录/.test(result.body)
+      || /"(?:uid|userId|guid)"\s*:\s*"?\d+/.test(result.body);
+    if (hasAccountEvidence) {
+      return {loggedIn: true, nickname: decodeEntities(nickname)};
+    }
+    if (/请登录|立即登录|登录\/注册|登录后|未登录/.test(result.body)) {
+      return {loggedIn: false};
+    }
+    throw host.error('PARSE_ERROR',
+      '没确认到起点登录状态：页面既没有账号信息也没有登录入口，'
+      + '起点页面可能改版或触发了验证，请稍后重试');
   }
 
   async function loadShelf(input) {
@@ -379,18 +388,44 @@ export default function createPlugin(host) {
     },
 
     async login(values) {
+      // Same result shape as the other plugins: {loggedIn, nickname?}.
       const cookie = text(values?.cookie);
+      if (cookie && /[\r\n]/.test(cookie)) {
+        return {loggedIn: false, message: 'Cookie 格式不对：不要带换行，请重新复制'};
+      }
       if (cookie) {
+        // Validate before storing: a dead cookie must not replace a
+        // working session or be reported as a successful login.
+        const profile = await fetchProfile({}, cookie);
+        if (!profile.loggedIn) {
+          return {loggedIn: false, message: 'Cookie 已失效，请重新网页登录或复制新的 Cookie'};
+        }
         try { await host.storage?.set(COOKIE_KEY, cookie); } catch { /* ignore */ }
+        return {
+          loggedIn: true,
+          nickname: profile.nickname || '起点账号',
+          message: '已登录起点账号',
+        };
       }
       const profile = await fetchProfile({});
-      return {loggedIn: profile.loggedIn, nickname: profile.nickname};
+      return profile.loggedIn
+        ? {loggedIn: true, nickname: profile.nickname || '起点账号', message: '已登录起点账号'}
+        : {loggedIn: false, message: '还没有登录起点账号：请完成网页登录，或粘贴 Cookie'};
     },
 
     async logout() {
       try { await host.storage?.remove(COOKIE_KEY); } catch { /* ignore */ }
-      try { await host.cookies?.clear(BASE + '/'); } catch { /* ignore */ }
-      return {ok: true, message: '已清除本插件保存的起点登录状态'};
+      // Clear the passport session too, not just the mobile site:
+      // leaving passport cookies behind silently re-authenticates.
+      for (const origin of [
+        BASE + '/',
+        'https://passport.qidian.com/',
+        'https://passport.yuewen.com/',
+        'https://www.qidian.com/',
+      ]) {
+        try { await host.cookies?.clear(origin); } catch { /* best effort */ }
+      }
+      return {ok: true, loggedIn: false, message: '已清除本插件保存的起点登录状态'};
     },
 
     async profile(input) {

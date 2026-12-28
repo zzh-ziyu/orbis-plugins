@@ -162,7 +162,7 @@ function mockHost({
 
 test('emby plugin manifest and methods validate', () => {
   validateManifest(manifest, {unrestricted: true});
-  assert.equal(manifest.version, '0.1.15');
+  assert.equal(manifest.version, '0.1.16');
   assert.deepEqual(manifest.permissions.network.origins, ['https://c2.zdz.plus']);
   assert.match(manifest.description, /信任模式/);
   assert.match(manifest.description, /仅登录时回退/);
@@ -190,7 +190,7 @@ test('emby login, browse, detail, chapters, resolve, favorites', async () => {
     'http://192.168.1.10:8096/emby/Users/AuthenticateByName'));
   // Per-install random DeviceId, Version matches the manifest.
   assert.match(host.calls[0].headers['X-Emby-Authorization'],
-    /DeviceId="orbis-[^"]+", Version="0\.1\.15"/);
+    /DeviceId="orbis-[^"]+", Version="0\.1\.16"/);
   assert.doesNotMatch(host.calls[0].headers['X-Emby-Authorization'],
     /orbis-emby-plugin/);
 
@@ -437,8 +437,18 @@ test('api key is bound to its server and the first user is cached', async () => 
 
   const logout = await plugin.logout({settings: settingsB});
   assert.equal(logout.loggedIn, false);
-  assert.match(logout.message, /旧版设置里填的 API 密钥删不掉/);
-  // After explicitly clearing the binding, B can be confirmed and used.
+  assert.match(logout.message, /已被屏蔽/);
+  // The legacy settings key must not resurrect the session after
+  // logout, on either server.
+  await assert.rejects(
+    plugin.latest({page: 1, settings: settingsB}),
+    (error) => error.code === 'AUTH_REQUIRED');
+  assert.equal((await plugin.profile({settings: settingsA})).loggedIn, false);
+  // Explicitly re-entering the key on the login page lifts the
+  // tombstone and binds it to B.
+  const relogin = await plugin.login(
+    {settings: settingsB, values: {apiKey: 'mock-api-key'}});
+  assert.equal(relogin.loggedIn, true);
   const latestB = await plugin.latest({page: 1, settings: settingsB});
   assert.equal(latestB.items.length, 2);
 });
@@ -575,14 +585,17 @@ test('discover defaults to recent-premiere movies; filters and search honor choi
     {page: 1, settings, query: '测试', filter: {type: ['Series']}}));
   assert.equal(searchTyped.get('IncludeItemTypes'), 'Series');
 
-  // Unknown sort key is a bad input, not a silent fallback.
+  // Unknown sort values fall back to the default ordering instead of
+  // failing the page (stale host filter state).
   const host = mockHost();
   const plugin = createPlugin(host);
   await plugin.login(
     {settings, values: {username: 'zhang', password: 'secret'}});
-  await assert.rejects(
-    plugin.latest({page: 1, settings, filter: {sort: 'bogus'}}),
-    (error) => error.code === 'BAD_INPUT');
+  const bogusSort = await plugin.latest(
+    {page: 1, settings, filter: {sort: 'bogus'}});
+  assert.ok(bogusSort.items.length > 0);
+  const bogusCall = host.calls.filter((call) => call.url.includes('/Items?')).at(-1);
+  assert.equal(new URL(bogusCall.url).searchParams.get('SortBy'), 'PremiereDate');
 });
 
 test('empty detail body and cross-origin transcoding URL handling', async () => {
@@ -637,6 +650,8 @@ test('detail validates Id and falls back when server ignores Ids', async () => {
     /\/Users\/user-1\/Items\/101(\?|$)/.test(call.url));
   assert.ok(singleCall, 'falls back to single-item endpoint');
   assert.match(new URL(singleCall.url).searchParams.get('Fields'), /Overview/);
+  assert.equal(
+    new URL(singleCall.url).searchParams.get('EnableImages'), 'false');
   assert.equal(singleCall.maxBytes, 8 * 1024 * 1024);
 
   // Ids ignored but the wanted row is present later in the returned
@@ -1058,4 +1073,31 @@ test('login/latest/resolve work with no URL global', async () => {
     globalThis.URL = savedUrl;
     globalThis.URLSearchParams = savedParams;
   }
+});
+test('favorite read-back mismatch fails; read-back error does not', async () => {
+  const settings = {server: 'https://a.example.org'};
+  // Server accepts the favorite write but read-back still says
+  // not-favorite: confirmed mismatch must fail the call.
+  const mismatchHost = mockHost({
+    idsResponse: () => ({
+      Items: [{...movie, UserData: {IsFavorite: false}}],
+      TotalRecordCount: 1,
+    }),
+  });
+  const mismatch = createPlugin(mismatchHost);
+  await mismatch.login({settings, values: {username: 'zhang', password: 'secret'}});
+  await assert.rejects(
+    mismatch.addToLibrary({itemId: '101', settings}),
+    (error) => error.code === 'HTTP_ERROR' && /收藏状态未同步/.test(error.message));
+
+  // Read-back fetch itself fails: the write already landed, so the
+  // call succeeds with a sync-confirmation warning.
+  const flakyHost = mockHost({
+    idsResponse: () => { throw new Error('read-back boom'); },
+  });
+  const flaky = createPlugin(flakyHost);
+  await flaky.login({settings, values: {username: 'zhang', password: 'secret'}});
+  const result = await flaky.addToLibrary({itemId: '101', settings});
+  assert.equal(result.ok, true);
+  assert.match(result.message, /同步确认失败/);
 });

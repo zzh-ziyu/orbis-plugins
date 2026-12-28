@@ -18,17 +18,22 @@ const song = {
 };
 const vipSong = {...song, mid: '0039MnYb0qxYhV', name: '晴天', file: {media_mid: '0039MnYb0qxYhV'}, pay: {pay_play: 1}};
 
-function mockHost({cookie = ''} = {}) {
+function mockHost({cookie = '', profileDown = false} = {}) {
   const calls = [];
+  const store = new Map();
   return {
-    calls,
+    calls, store,
     error: (code, message) => Object.assign(new Error(message), {code}),
     cookies: {
       get: async () => cookie,
       set: async () => {},
       clear: async () => {},
     },
-    storage: {get: async () => null, set: async () => {}, remove: async () => {}},
+    storage: {
+      get: async (key) => store.get(key) ?? null,
+      set: async (key, value) => { store.set(key, value); },
+      remove: async (key) => { store.delete(key); },
+    },
     request: async ({url, method = 'GET', headers = {}, body}) => {
       calls.push({url, method, headers, body});
       const json = (data) => ({status: 200, headers: {}, body: JSON.stringify(data)});
@@ -105,7 +110,11 @@ function mockHost({cookie = ''} = {}) {
         }});
       }
       if (url.includes('fcg_get_profile_homepage')) {
-        if (!headers.Cookie?.includes('qm_keyst=')) return json({code: 1000, data: {}});
+        if (profileDown) throw new Error('socket hang up');
+        if (!headers.Cookie?.includes('qm_keyst=')
+          || headers.Cookie.includes('qm_keyst=EXPIRED')) {
+          return json({code: 1000, data: {}});
+        }
         return json({code: 0, data: {
           creator: {nick: '测试用户', uin: 12345},
           mymusic: [{id: 7707261125, title: '我的歌单', songnum: 66, picurl: 'https://qpic.y.qq.com/x/300'}],
@@ -193,9 +202,52 @@ test('qqmusic: logged-in profile and library via cookie', async () => {
   assert.equal(library.items[0].id, 'playlist:7707261125');
 
   const login = await plugin.login({cookie});
-  assert.equal(login.success, true);
+  assert.equal(login.loggedIn, true);
+  assert.equal(login.nickname, '测试用户');
   assert.equal(login.session.cookie, cookie);
 
   const bad = await plugin.login({cookie: 'uin=o1'});
-  assert.equal(bad.success, false);
+  assert.equal(bad.loggedIn, false);
+});
+
+test('qqmusic: expired cookie is not logged in; network error is distinct', async () => {
+  const expired = createPlugin(mockHost(
+    {cookie: 'uin=o12345; qm_keyst=EXPIRED; p_skey=abc'}));
+  assert.deepEqual(await expired.profile({}), {loggedIn: false});
+  assert.deepEqual(await expired.accountProfile({}), {signedIn: false});
+  const badLogin = await expired.login(
+    {cookie: 'uin=o12345; qm_keyst=EXPIRED'});
+  assert.equal(badLogin.loggedIn, false);
+
+  const down = createPlugin(mockHost(
+    {cookie: 'uin=o12345; qm_keyst=TESTKEY', profileDown: true}));
+  await assert.rejects(down.profile({}),
+    (err) => err.code === 'NETWORK_ERROR');
+});
+
+test('qqmusic: logout suppresses the settings cookie until explicit login', async () => {
+  const cookie = 'uin=o12345; qm_keyst=TESTKEY; p_skey=abc';
+  const host = mockHost({cookie});
+  const plugin = createPlugin(host);
+  const settings = {cookie};
+  assert.equal((await plugin.profile({settings})).loggedIn, true);
+
+  const logout = await plugin.logout({settings});
+  assert.equal(logout.ok, true);
+  // Old settings cookie (and the jar copy) no longer read as a session,
+  // also for a fresh plugin instance sharing the same storage.
+  assert.deepEqual(await plugin.profile({settings}), {loggedIn: false});
+  await assert.rejects(plugin.library({page: 1, settings}),
+    (err) => err.code === 'AUTH_REQUIRED');
+  const fresh = createPlugin(host);
+  assert.deepEqual(await fresh.profile({settings}), {loggedIn: false});
+
+  // Explicit login with the cookie lifts the tombstone.
+  const relogin = await plugin.login({cookie});
+  assert.equal(relogin.loggedIn, true);
+  assert.equal((await plugin.profile({settings})).loggedIn, true);
+
+  // CRLF cookie is rejected, not sent.
+  const crlf = await plugin.login({cookie: 'uin=o1; qm_keyst=x\r\nInjected: 1'});
+  assert.equal(crlf.loggedIn, false);
 });

@@ -84,7 +84,7 @@
       "id": "cn.zhang.orbis.emby",
       "name": "Emby",
       "mediaType": "video",
-      "version": "0.1.15",
+      "version": "0.1.16",
       "apiVersion": "0.1",
       "author": "Zhang",
       "description": "连接 Emby 服务器（默认 c2.zdz.plus 仅登录时回退，登录时明示将连接的地址；登录后未在设置填写地址时浏览自动使用会话绑定的服务器，未登录不会自动连接默认服务器）：发现页默认显示最近上映的电影，分类按媒体库划分，可切换类型与排序；浏览/搜索电影与剧集，按季选集播放（直连优先，可转码 HLS），收藏同步到 Emby。非默认地址（自己的公网 HTTPS、局域网或 http）不在声明域名内，需在插件详情开启信任模式（宽松网络）；http 为明文传输。改地址后旧登录会话失效；API 密钥模式下密钥会出现在媒体 URL 中，建议账号登录。",
@@ -106,16 +106,16 @@
           "https://cdn.jsdelivr.net/gh/zzh-ziyu/orbis-plugins@main/dist/cn.zhang.orbis.emby.zip",
           "https://zzh-ziyu.github.io/orbis-plugins/dist/cn.zhang.orbis.emby.zip"
         ],
-        "sha256": "b843455c10fa883058a47b34e7b2005b79e373da0dc2a704c960924ae95f7b1e",
-        "size": 72581
+        "sha256": "4521478887a9ae2184a9ecff94dbbe2e7fc4cb2c7f54a85bfe6ab688a3a7d008",
+        "size": 74365
       },
-      "updatedAt": "2026-12-27T17:02:25Z"
+      "updatedAt": "2026-12-28T01:02:15Z"
     },
     {
       "id": "cn.zhang.orbis.novel-library",
       "name": "我的小说库",
       "mediaType": "novel",
-      "version": "0.3.10",
+      "version": "0.3.11",
       "apiVersion": "0.1",
       "author": "Zhang",
       "description": "直连 GitHub 私有小说库仓库（catalog.json + 整本 TXT），插件内网页登录 GitHub 或填只读令牌，无需自建服务器。",
@@ -141,16 +141,16 @@
           "https://cdn.jsdelivr.net/gh/zzh-ziyu/orbis-plugins@main/dist/cn.zhang.orbis.novel-library.zip",
           "https://zzh-ziyu.github.io/orbis-plugins/dist/cn.zhang.orbis.novel-library.zip"
         ],
-        "sha256": "c649405bc84d94795488405e3cfff14648c778841c7e1c2790083dd92219d25b",
-        "size": 52651
+        "sha256": "8cd75c8f5933c6abfdd2c3051558a6b2b39db0ee670d71cca3d4c269330650e8",
+        "size": 54785
       },
-      "updatedAt": "2026-12-27T17:02:25Z"
+      "updatedAt": "2026-12-28T01:02:15Z"
     },
     {
       "id": "cn.zhang.orbis.qidian",
       "name": "起点中文网",
       "mediaType": "novel",
-      "version": "0.1.0",
+      "version": "0.1.1",
       "apiVersion": "0.1",
       "author": "Zhang",
       "description": "起点中文网插件（移动站 m.qidian.com）：发现页为月票榜等榜单，支持搜索、分类筛选、书籍详情、全量目录与免费章节阅读；点「登录」在插件内网页登录起点账号（cookie 自动捕获）后可读已订阅章节、看书架与登录状态，cookie 粘贴为备选。VIP 章未订阅时明确提示去起点订阅，不绕过付费。www.qidian.com 反爬较强，本插件只走移动站。",
@@ -176,16 +176,16 @@
           "https://cdn.jsdelivr.net/gh/zzh-ziyu/orbis-plugins@main/dist/cn.zhang.orbis.qidian.zip",
           "https://zzh-ziyu.github.io/orbis-plugins/dist/cn.zhang.orbis.qidian.zip"
         ],
-        "sha256": "e7082d0f08de6943b4142039ccf6b570269df3414e6aeeb412ae1d34c242bf0e",
-        "size": 21596
+        "sha256": "d06dce05ce627a7f454d33976d0316f48f1629fba3e4738f0a58ffa3d0e2e661",
+        "size": 23518
       },
-      "updatedAt": "2026-12-27T17:02:40Z"
+      "updatedAt": "2026-12-28T01:02:15Z"
     },
     {
       "id": "cn.zhang.orbis.qqmusic",
       "name": "QQ音乐",
       "mediaType": "audio",
-      "version": "0.1.0",
+      "version": "0.1.1",
       "apiVersion": "0.1",
       "author": "Zhang",
       "description": "QQ音乐插件：发现页推荐歌单与排行榜（飙升/热歌/新歌等），搜索歌曲/专辑/歌单/歌手，歌单/专辑/榜单曲目，歌词。免费歌曲未登录可播 128k/AAC 完整版；320k、无损与 VIP 歌曲需在插件内网页登录自己的 QQ音乐账号（VIP 需绿钻），拿不到播放地址会明确报错、不做假播放。登录 cookie 只存本机插件会话，不进仓库。",
@@ -218,11 +218,11 @@
           "https://cdn.jsdelivr.net/gh/zzh-ziyu/orbis-plugins@main/dist/cn.zhang.orbis.qqmusic.zip",
           "https://zzh-ziyu.github.io/orbis-plugins/dist/cn.zhang.orbis.qqmusic.zip"
         ],
-        "sha256": "9a98720a80c3da94a430dcc40440e50c0f3b3bc08360af0f840837f94361bd5b",
-        "size": 28850
+        "sha256": "48483fef7a2934df0d5f2d26ffd1766eea0a2d3be8043a64c780ce4858f58c86",
+        "size": 32826
       },
-      "updatedAt": "2026-12-27T16:59:25Z"
+      "updatedAt": "2026-12-28T01:02:15Z"
     }
   ],
-  "updatedAt": "2026-12-27T17:02:40Z"
+  "updatedAt": "2026-12-28T01:02:15Z"
 }

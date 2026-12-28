@@ -48,7 +48,7 @@
 //   POST|DELETE /emby/Users/{userId}/FavoriteItems/{itemId}
 /** @param {import('../../../orbis-connector-starter/sdk/fanfan.d.ts').Host} host */
 export default function createPlugin(host) {
-  const VERSION = '0.1.15';
+  const VERSION = '0.1.16';
   const DEFAULT_SERVER = 'https://c2.zdz.plus';
   const PAGE_SIZE = 24;
   const CHAPTER_PAGE = 200;
@@ -57,6 +57,7 @@ export default function createPlugin(host) {
   const API_BINDING_KEY = 'emby.apiKeyBinding';
   const API_USER_KEY = 'emby.apiKeyUser';
   const API_KEY_KEY = 'emby.apiKeyLogin'; // login-page API key, bound to its server
+  const LOGGED_OUT_KEY = 'emby.loggedOutApiKey'; // fingerprints suppressed at logout
   // Finite stream-URL lifetime: the token itself may live longer, but the
   // host should re-resolve after this instead of caching a token URL.
   const STREAM_TTL_MS = 6 * 60 * 60 * 1000;
@@ -397,6 +398,29 @@ export default function createPlugin(host) {
     return apiKeyMemo || null;
   }
 
+  // Logout tombstone for a legacy settings API key: the settings value
+  // cannot be deleted from here, so without this the old key was read
+  // straight back after logout. Suppress that exact key until it is
+  // explicitly re-entered on the login page (or changed in settings).
+  let loggedOutPrints = null; // null = not loaded yet
+  async function loadLoggedOut() {
+    if (loggedOutPrints !== null) return loggedOutPrints;
+    const raw = await storageGetJson(LOGGED_OUT_KEY);
+    loggedOutPrints = Array.isArray(raw?.prints)
+      ? raw.prints.filter((value) => typeof value === 'string') : [];
+    return loggedOutPrints;
+  }
+  async function saveLoggedOut(prints) {
+    loggedOutPrints = prints;
+    if (prints.length) await storageSetJson(LOGGED_OUT_KEY, {prints});
+    else await storageRemove(LOGGED_OUT_KEY);
+  }
+  async function usableSettingsKey(settings) {
+    const key = text(settings?.apiKey);
+    if (!key) return '';
+    return (await loadLoggedOut()).includes(fingerprint(key)) ? '' : key;
+  }
+
   // Resolve the current session, enforcing server binding:
   // - account session for the current server wins over a configured API
   //   key (media URLs then carry the revocable AccessToken);
@@ -424,15 +448,16 @@ export default function createPlugin(host) {
         }
       }
       const keyRecord = await storedApiKey();
-      const apiKey = text(settings?.apiKey) || text(keyRecord?.apiKey);
+      const settingsKey = await usableSettingsKey(settings);
+      const apiKey = settingsKey || text(keyRecord?.apiKey);
       if (apiKey) {
         // Login-page key carries its bound server; a legacy settings
         // key must match the recorded binding fingerprint.
-        const boundServer = text(settings?.apiKey)
+        const boundServer = settingsKey
           ? (await storageGetJson(API_BINDING_KEY))?.server
           : keyRecord?.server;
         const binding = await storageGetJson(API_BINDING_KEY);
-        if (boundServer && (text(settings?.apiKey)
+        if (boundServer && (settingsKey
           ? binding?.fingerprint === fingerprint(apiKey) : true)) {
           const parsed = parseServer(boundServer);
           assertTrust(parsed);
@@ -458,10 +483,11 @@ export default function createPlugin(host) {
       stale = {stale: true, previousServer: stored.server, server: parsed.base};
     }
     const keyRecord = await storedApiKey();
-    const apiKey = text(settings?.apiKey) || text(keyRecord?.apiKey);
+    const settingsKey = await usableSettingsKey(settings);
+    const apiKey = settingsKey || text(keyRecord?.apiKey);
     if (apiKey) {
       const fp = fingerprint(apiKey);
-      if (!text(settings?.apiKey) && keyRecord?.server
+      if (!settingsKey && keyRecord?.server
         && keyRecord.server !== parsed.base) {
         throw host.error('AUTH_REQUIRED',
           `服务器地址已变更：API 密钥绑定的是 ${keyRecord.server}，`
@@ -1030,9 +1056,9 @@ export default function createPlugin(host) {
   function sortFilter(input) {
     const raw = firstFilter(input, 'sort');
     if (!raw) return '';
-    const field = SORT_WHITELIST[raw.toLowerCase()];
-    if (!field) throw badInput(`不支持的排序筛选：${text(raw, 40)}`);
-    return field;
+    // Unknown sort values (stale host state, older plugin versions)
+    // fall back to the default ordering instead of failing the page.
+    return SORT_WHITELIST[raw.toLowerCase()] || '';
   }
 
   // Discover (latest) defaults mirror the filters() group defaults:
@@ -1126,7 +1152,7 @@ export default function createPlugin(host) {
     const single = await request(input, current,
       `/emby/Users/${encodeURIComponent(current.userId)}`
       + `/Items/${encodeURIComponent(itemId)}`
-      + queryString({Fields: fields, EnableUserData: 'true'}));
+      + queryString({Fields: fields, EnableUserData: 'true', EnableImages: 'false'}));
     const singleRows = Array.isArray(single?.Items) ? single.Items
       : (single?.Id !== undefined && single?.Id !== null ? [single] : []);
     const item = singleRows.find(matches) || singleRows[0];
@@ -1219,6 +1245,7 @@ export default function createPlugin(host) {
         }
         pageCache.clear();
         await clearAccountSession(); // explicit key login takes over
+        await saveLoggedOut([]); // explicit re-entry lifts the tombstone
         apiKeyMemo = {
           server: base, apiKey, userId: user.Id,
           userName: text(user.Name, 100),
@@ -1358,15 +1385,22 @@ export default function createPlugin(host) {
       await storageRemove(API_BINDING_KEY);
       await storageRemove(API_USER_KEY);
       pageCache.clear();
-      const hasApiKey = Boolean(text(settingsOf(input)?.apiKey));
+      const settingsKey = text(settingsOf(input)?.apiKey);
+      if (settingsKey) {
+        // Suppress the legacy settings key itself: it cannot be
+        // deleted from here and must not resurrect the session.
+        const prints = new Set(await loadLoggedOut());
+        prints.add(fingerprint(settingsKey));
+        await saveLoggedOut([...prints]);
+      }
       let base = '';
       try { base = parseServer(settingsOf(input)?.server).base; } catch { /* unconfigured */ }
       return {
         loggedIn: false,
         ok: true,
         ...(base ? {server: base} : {}),
-        message: hasApiKey
-          ? '已退出登录；旧版设置里填的 API 密钥删不掉，下次打开仍会被读到'
+        message: settingsKey
+          ? '已退出登录；旧版设置里的 API 密钥已被屏蔽，不会再被读到，重新登录时在登录页填密钥即可'
           : '已退出登录',
       };
     },
@@ -1687,21 +1721,23 @@ export default function createPlugin(host) {
     // Favorite state changed: drop cached list pages so library/latest
     // re-request instead of showing the stale favorite state.
     pageCache.clear();
-    // Read back to confirm the sync actually landed.
+    // Read back to confirm the sync actually landed. The mismatch flag
+    // is a local variable, not a property hung on the host error object
+    // (host errors may be frozen or stripped crossing the sandbox).
+    let syncMismatch = false;
     try {
       const item = await fetchItem(input, current, itemId, 'RunTimeTicks');
       const actual = item?.UserData?.IsFavorite;
       if (typeof actual === 'boolean' && actual !== expected) {
-        const mismatch = host.error('HTTP_ERROR',
+        syncMismatch = true;
+        throw host.error('HTTP_ERROR',
           `Emby 收藏状态未同步（服务器 ${current.server}），请稍后重试`);
-        mismatch.syncMismatch = true;
-        throw mismatch;
       }
     } catch (error) {
       // Only a confirmed state mismatch fails the call; a read-back
       // fetch error (oversize, wrong-item guard, ...) must not report
       // failure for a favorite write that already landed.
-      if (error?.syncMismatch) throw error;
+      if (syncMismatch) throw error;
       return {
         ok: true,
         message: `${expected ? '已收藏到 Emby' : '已取消 Emby 收藏'}（同步确认失败，可稍后刷新查看）`,

@@ -19,8 +19,9 @@ export default function createPlugin(host) {
 // the 1000 cap matches the SDK per-page item limit and keeps nextPage
 // semantics for larger libraries.
   const PAGE_SIZE = 1000;
-  const PLUGIN_VERSION = '0.3.10';
+  const PLUGIN_VERSION = '0.3.11';
   const TOKEN_KEY = 'novel-library.githubToken';
+  const LOGGED_OUT_KEY = 'novel-library.loggedOutToken';
   const MEMO_TTL_MS = 600_000; // 10 minutes, same as the host-cache TTL below
   // Hosts declared in manifest.json network origins; an explicit catalog
   // cover URL is only honoured when it points at one of these.
@@ -281,16 +282,54 @@ export default function createPlugin(host) {
     storedTokenMemo = token;
     try { await host.storage?.set(TOKEN_KEY, token); } catch { /* memo only */ }
   }
+  // Logout tombstone for a legacy settings token: it cannot be deleted
+  // from here, so without this the old token was read (and migrated)
+  // straight back after logout. Suppress that exact token until a new
+  // one is explicitly entered on the login page.
+  let loggedOutPrints = null; // null = not loaded yet
+  async function loadLoggedOut() {
+    if (loggedOutPrints !== null) return loggedOutPrints;
+    loggedOutPrints = [];
+    try {
+      const raw = await host.storage?.get(LOGGED_OUT_KEY);
+      const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
+      if (Array.isArray(parsed?.prints)) {
+        loggedOutPrints = parsed.prints.filter((v) => typeof v === 'string');
+      }
+    } catch { /* in-memory tombstone still applies */ }
+    return loggedOutPrints;
+  }
+  async function saveLoggedOut(prints) {
+    loggedOutPrints = prints;
+    try {
+      if (prints.length) {
+        await host.storage?.set(LOGGED_OUT_KEY, JSON.stringify({prints}));
+      } else if (typeof host.storage?.remove === 'function') {
+        await host.storage.remove(LOGGED_OUT_KEY);
+      } else {
+        await host.storage?.set(LOGGED_OUT_KEY, '');
+      }
+    } catch { /* in-memory tombstone still applies */ }
+  }
   async function configAsync(input) {
     const settingsToken = scalarText(settingsOf(input).githubToken)
       .replace(/\s+/g, '');
-    if (settingsToken) {
+    const suppressed = settingsToken
+      && (await loadLoggedOut()).includes(stableHex(settingsToken));
+    const usableSettingsToken = suppressed ? '' : settingsToken;
+    // config() reads the settings token itself, so hand it a sanitized
+    // copy when the tombstone suppresses the legacy value.
+    const effectiveInput = suppressed
+      ? {...asInput(input),
+          settings: {...settingsOf(input), githubToken: ''}}
+      : input;
+    if (usableSettingsToken) {
       // Migrate only into an empty store: an unvalidated legacy token
       // must never overwrite a working login-page token.
-      if (!await loadStoredToken()) await saveStoredToken(settingsToken);
-      return config(input);
+      if (!await loadStoredToken()) await saveStoredToken(usableSettingsToken);
+      return config(effectiveInput);
     }
-    return config(input, await loadStoredToken());
+    return config(effectiveInput, await loadStoredToken());
   }
 
   function pageOf(input) {
@@ -916,6 +955,7 @@ export default function createPlugin(host) {
       // the unvalidated token into storage first).
       await github(input, `/repos/${repo}`,
         'application/vnd.github+json', token);
+      await saveLoggedOut([]); // explicit re-entry lifts the tombstone
       await saveStoredToken(token);
       booksMemo = null;
       return {loggedIn: true, nickname: `只读令牌 · ${repo}`,
@@ -977,8 +1017,16 @@ export default function createPlugin(host) {
 
     // Clears the stored token, the in-memory memo and the host-cached
     // catalog. A legacy token still present in settings cannot be
-    // deleted from here; the message says so when one is seen.
+    // deleted from here, so it is tombstone-suppressed instead of
+    // being read back as a live session.
     async logout(input) {
+      const settingsToken = scalarText(settingsOf(input).githubToken)
+        .replace(/\s+/g, '');
+      const storedToken = await loadStoredToken();
+      const prints = new Set(await loadLoggedOut());
+      if (settingsToken) prints.add(stableHex(settingsToken));
+      if (storedToken) prints.add(stableHex(storedToken));
+      if (prints.size) await saveLoggedOut([...prints]);
       booksMemo = null;
       try {
         const cacheKey = cacheKeyOf(await configAsync(input));
@@ -993,14 +1041,12 @@ export default function createPlugin(host) {
           await host.storage?.set(TOKEN_KEY, '');
         }
       } catch { /* memo already cleared */ }
-      const hasSettingsToken = Boolean(
-        scalarText(settingsOf(input).githubToken).replace(/\s+/g, ''));
       return {
         ok: true,
         loggedIn: false,
         message: '已退出登录，本地保存的令牌与目录缓存已清除。' +
-          (hasSettingsToken
-            ? '旧版设置里填的令牌删不掉，下次打开仍会被读到；'
+          (settingsToken
+            ? '旧版设置里的令牌已被屏蔽，不会再被读到；'
             : '') +
           '网页登录的 Cookie 需在插件登录页或宿主里清除。',
       };

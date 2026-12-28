@@ -108,8 +108,8 @@ function defaultHandler(state = {}) {
 
 const tokenSettings = { repo: 'someone/novel-library', branch: 'main', githubToken: 'mock-token-1' };
 
-test('manifest is 0.3.10 and declares the LFS media origin', () => {
-  assert.equal(manifest.version, '0.3.10');
+test('manifest is 0.3.11 and declares the LFS media origin', () => {
+  assert.equal(manifest.version, '0.3.11');
   assert.ok(manifest.permissions.network.origins.includes('https://media.githubusercontent.com'));
 });
 
@@ -253,7 +253,7 @@ test('switching tokens does not serve the previous identity cache', async () => 
   assert.equal(keys.length, 2);
   assert.notEqual(keys[0], keys[1]);
   for (const key of keys) {
-    assert.match(key, /:v0.3.10:/);
+    assert.match(key, /:v0.3.11:/);
     assert.doesNotMatch(key, /mock-token/);
   }
   const catalogCalls = host.calls.filter((call) => call.url.includes('/contents/catalog.json'));
@@ -713,7 +713,7 @@ test('memo does not leak across repos', async () => {
   assert.ok(again.items.some((item) => item.title === '同名书'));
 });
 
-test('logout clears memo and host cache, says token needs manual deletion', async () => {
+test('logout clears memo/cache and suppresses the legacy settings token', async () => {
   const host = mockHost(defaultHandler());
   const plugin = createPlugin(host);
   await plugin.latest({ page: 1, settings: tokenSettings });
@@ -725,11 +725,28 @@ test('logout clears memo and host cache, says token needs manual deletion', asyn
   const result = await plugin.logout({ settings: tokenSettings });
   assert.equal(result.ok, true);
   assert.equal(result.loggedIn, false);
-  assert.match(result.message, /旧版设置里填的令牌删不掉/);
+  assert.match(result.message, /已被屏蔽/);
   assert.equal(host.sharedCache.size, 0);
 
+  const callsBefore = host.calls.length;
   await plugin.latest({ page: 1, settings: tokenSettings });
-  assert.equal(catalogCalls(), 2); // memo + cache really cleared
+  // Memo + cache really cleared: the catalog is refetched, now in
+  // web mode (raw URL) because the settings token is suppressed.
+  assert.ok(host.calls.length > callsBefore);
+  assert.equal(catalogCalls(), 1);
+  const refetch = host.calls.slice(callsBefore)
+    .find((call) => call.url.includes('catalog.json'));
+  assert.ok(refetch, 'catalog refetched after logout');
+  assert.notEqual(refetch.headers.Authorization, 'Bearer mock-token-1');
+  const profile = await plugin.profile({settings: tokenSettings});
+  assert.doesNotMatch(profile.nickname || '', /只读令牌/);
+  // Explicitly re-entering the token on the login page lifts the
+  // tombstone.
+  const relogin = await plugin.login(
+    {settings: tokenSettings, values: {githubToken: 'mock-token-1'}});
+  assert.equal(relogin.loggedIn, true);
+  const after = await plugin.profile({settings: tokenSettings});
+  assert.match(after.nickname, /只读令牌/);
 
   // account feature covers logout; no separate (illegal) feature entry.
   assert.ok(manifest.features.includes('account'));

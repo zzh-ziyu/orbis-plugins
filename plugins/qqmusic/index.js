@@ -61,6 +61,51 @@ export default function createPlugin(host) {
     const fromSettings = text(input?.settings?.cookie);
     return fromSettings && !/[\r\n]/.test(fromSettings) ? fromSettings : '';
   }
+  // Logout tombstone: the host settings cookie (legacy paste) cannot be
+  // deleted from here, and clearing the cookie jar alone left the old
+  // settings cookie readable, so logout looked like it never happened.
+  // Remember fingerprints of the cookie(s) present at logout and ignore
+  // those exact values afterwards; a different cookie (fresh web login
+  // or a new paste via login()) is honoured again.
+  const LOGGED_OUT_KEY = 'qqmusic.loggedOut';
+  let loggedOutPrints = null; // null = not loaded yet
+  function fingerprint(value) {
+    let hash = 0x811c9dc5;
+    for (let i = 0; i < value.length; i++) {
+      hash ^= value.charCodeAt(i);
+      hash = Math.imul(hash, 0x01000193);
+    }
+    return `${(hash >>> 0).toString(16)}.${value.length}`;
+  }
+  async function loadLoggedOut() {
+    if (loggedOutPrints !== null) return loggedOutPrints;
+    loggedOutPrints = [];
+    try {
+      const raw = await host.storage?.get(LOGGED_OUT_KEY);
+      const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
+      if (Array.isArray(parsed?.prints)) {
+        loggedOutPrints = parsed.prints.filter((p) => typeof p === 'string');
+      }
+    } catch { /* in-memory tombstone still applies */ }
+    return loggedOutPrints;
+  }
+  async function saveLoggedOut(prints) {
+    loggedOutPrints = prints;
+    try {
+      if (prints.length) {
+        await host.storage?.set(LOGGED_OUT_KEY, JSON.stringify({prints}));
+      } else if (typeof host.storage?.remove === 'function') {
+        await host.storage.remove(LOGGED_OUT_KEY);
+      } else {
+        await host.storage?.set(LOGGED_OUT_KEY, '');
+      }
+    } catch { /* in-memory tombstone still applies */ }
+  }
+  async function usableCookie(cookie) {
+    if (!cookie) return '';
+    const prints = await loadLoggedOut();
+    return prints.includes(fingerprint(cookie)) ? '' : cookie;
+  }
   function parseCookie(cookie) {
     const out = {};
     for (const part of String(cookie || '').split(';')) {
@@ -70,10 +115,10 @@ export default function createPlugin(host) {
     return out;
   }
   async function sessionCookie(input) {
-    const pasted = cookieOf(input);
+    const pasted = await usableCookie(cookieOf(input));
     if (pasted) return pasted;
     try {
-      return (await host.cookies.get('https://y.qq.com/')) || '';
+      return await usableCookie((await host.cookies.get('https://y.qq.com/')) || '');
     } catch {
       return '';
     }
@@ -357,22 +402,30 @@ export default function createPlugin(host) {
     if (!uin || !(map.qm_keyst || map.qqmusic_key || map.p_skey || map.skey)) {
       return {loggedIn: false};
     }
+    // Actually validate the cookie: an expired qm_keyst returns code
+    // 1000 with empty data (verified live), and merely having a cookie
+    // present must not report logged-in. Transport/HTTP failures throw
+    // as themselves so a network problem is not misread as logged out.
+    let data;
     try {
-      const data = await requestJson(
+      data = await requestJson(
         'https://c.y.qq.com/rsc/fcgi-bin/fcg_get_profile_homepage.fcg?cid=205360838&reqfrom=1&reqtype=0' +
           '&hostUin=' + enc(uin) + '&sin=0&size=1&g_tk=' + gtkOf(cookie) +
           '&format=json&inCharset=utf8&outCharset=utf-8&platform=yqq.json&needNewCode=0',
         {cookie});
-      const creator = data?.data?.creator || {};
-      const nick = text(creator.nick || creator.nickname);
-      if (data?.code === 0 && (nick || creator.uin || data?.data?.mymusic)) {
-        return {loggedIn: true, nickname: nick || 'QQ音乐用户', uin};
-      }
-    } catch {
-      // Fall through: a present login cookie still counts as signed in for
-      // playback purposes; profile validation is best-effort.
+    } catch (error) {
+      if (error?.code) throw error;
+      throw host.error('NETWORK_ERROR',
+        '连不上 QQ音乐，无法确认登录状态：' + text(error?.message || error));
     }
-    return {loggedIn: true, nickname: 'QQ音乐用户', uin};
+    const creator = data?.data?.creator || {};
+    const nick = text(creator.nick || creator.nickname);
+    const creatorUin = String(creator.uin ?? '').replace(/^o0*/, '');
+    if (data?.code === 0 && (nick || creatorUin || data?.data?.mymusic)
+      && (!creatorUin || creatorUin === uin)) {
+      return {loggedIn: true, nickname: nick || 'QQ音乐用户', uin};
+    }
+    return {loggedIn: false};
   }
 
   return {
@@ -598,10 +651,31 @@ export default function createPlugin(host) {
       };
     },
     async login(values) {
+      // Same result shape as the other plugins: {loggedIn, nickname?}.
       const cookie = text(values?.cookie);
-      if (!cookie || /[\r\n]/.test(cookie)) return {success: false};
+      if (cookie && /[\r\n]/.test(cookie)) {
+        return {loggedIn: false, message: 'Cookie 格式不对：不要带换行，请重新复制'};
+      }
+      if (!cookie) {
+        // Web-login path: the host captured cookies into its jar.
+        // Validate them for real; an explicit login also lifts the
+        // logout tombstone for the session the user just created.
+        let jar = '';
+        try { jar = (await host.cookies.get('https://y.qq.com/')) || ''; } catch { /* no jar */ }
+        if (!jar) return {loggedIn: false, message: '还没有登录 QQ音乐：请完成网页登录，或粘贴 Cookie'};
+        const profile = await checkProfile(values, jar);
+        if (!profile.loggedIn) {
+          return {loggedIn: false, message: '网页登录状态已失效，请重新登录 QQ音乐'};
+        }
+        await saveLoggedOut([]);
+        return {loggedIn: true, nickname: profile.nickname};
+      }
       const profile = await checkProfile(values, cookie);
-      return profile.loggedIn ? {success: true, session: {cookie}} : {success: false};
+      if (!profile.loggedIn) {
+        return {loggedIn: false, message: 'Cookie 已失效或不完整，请重新网页登录或复制新的 Cookie'};
+      }
+      await saveLoggedOut([]);
+      return {loggedIn: true, nickname: profile.nickname, session: {cookie}};
     },
     async profile(input) {
       const p = await checkProfile(input);
@@ -636,9 +710,19 @@ export default function createPlugin(host) {
       }
       return {items, nextPage: mine.length >= PAGE_SIZE ? page + 1 : null};
     },
-    async logout() {
+    async logout(input) {
+      // Suppress the exact cookie(s) being logged out (settings paste
+      // and/or host jar) so neither is read back as a live session.
+      const prints = new Set(await loadLoggedOut());
+      const fromSettings = cookieOf(input);
+      if (fromSettings) prints.add(fingerprint(fromSettings));
+      try {
+        const jar = (await host.cookies.get('https://y.qq.com/')) || '';
+        if (jar) prints.add(fingerprint(jar));
+      } catch { /* jar unavailable */ }
+      await saveLoggedOut([...prints]);
       try { await host.cookies.clear('https://y.qq.com/'); } catch { /* best effort */ }
-      return {ok: true};
+      return {ok: true, loggedIn: false, message: '已退出 QQ音乐登录'};
     },
   };
 }
