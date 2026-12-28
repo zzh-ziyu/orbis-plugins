@@ -151,6 +151,10 @@ test('latest maps items, strips cover signature, paginates', async () => {
   validateResult('latest', result, manifest, {page: 1});
   assert.equal(result.items[0].id, '2833');
   assert.equal(result.items[0].cover.url, 'https://pic.bnghgs.cn/upload_01/a.jpg');
+  // Identity transform marks the encrypted cover for the host image
+  // pipeline so decodeImage gets invoked (bare cover never reached it).
+  assert.deepEqual(result.items[0].cover.imageTransform,
+    {type: 'grid', cols: 1, rows: 1, order: [0]});
   assert.equal(result.items[0].chapterCount, 19);
   assert.equal(result.nextPage, 2);
 });

@@ -1,4 +1,4 @@
-// 黄果短剧 (huangguoai) Orbis plugin. Version 0.1.3.
+// 黄果短剧 (huangguoai) Orbis plugin. Version 0.1.4.
 //
 // Site surface (verified 2026-12-28 against huangguoai.com, logged out):
 //   GET  /api/home/latest?page=N        最新 (20/页, data.total)
@@ -167,12 +167,17 @@ export default function createPlugin(host) {
     const url = cover.startsWith('http') ? cover
       : PIC + (cover.startsWith('/') ? cover : '/' + cover);
     // Signed auth_key expires; the unsigned cover URL works (verified).
-    // Bytes are AES-128-CBC encrypted; decodeImage below returns the
-    // plain image. mimeType/Referer help the host route it as an image.
+    // Bytes are AES-128-CBC encrypted (no plain-cover domain or field on
+    // the site, verified 2026-12-28); decodeImage below returns the
+    // plain image. The identity imageTransform marks the cover for the
+    // host image pipeline (the manga unscrambling path decodeImage is
+    // documented under) — a bare cover Resource never reached the hook
+    // on device. mimeType/Referer help the host route it as an image.
     return {
       url: url.split('?')[0],
       mimeType: 'image/jpeg',
       headers: {Referer: BASE + '/'},
+      imageTransform: {type: 'grid', cols: 1, rows: 1, order: [0]},
     };
   }
   function toItem(row) {
