@@ -1,0 +1,291 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {readFile} from 'node:fs/promises';
+import createPlugin from '../plugins/huangguoai/index.js';
+import {
+  validateManifest, validateMethods, validateResult,
+} from '../../orbis-connector-starter/sdk/validate.mjs';
+
+const manifest = JSON.parse(await readFile(
+  new URL('../plugins/huangguoai/manifest.json', import.meta.url), 'utf8'));
+
+const LIST_ITEM = {
+  id: 2833, title: '测试短剧', duration: '315', episode_count: 19,
+  is_finished: false, score: 9.5, tags: ['现代', '都市'],
+  cover: 'https://pic.bnghgs.cn/upload_01/a.jpg?auth_key=1-0-0-abc',
+  description: '简介文字', author: {id: 156291, name: '黄果官方'},
+  created_at: '2026-08-26 15:27:39',
+};
+const ok = (data) => JSON.stringify({data, status: 1, msg: '', req_time: 1});
+
+function mockHost({loggedIn = false, networkDown = false} = {}) {
+  const store = new Map();
+  const calls = [];
+  const cleared = [];
+  let jar = '';
+  return {
+    calls, store, cleared,
+    setJar(value) { jar = value; },
+    error: (code, message, extra) => Object.assign(new Error(message), {code, ...extra}),
+    storage: {
+      get: async (key) => store.get(key) ?? null,
+      set: async (key, value) => { store.set(key, value); },
+      remove: async (key) => { store.delete(key); },
+    },
+    cookies: {
+      get: async () => jar,
+      clear: async (origin) => { cleared.push(origin); jar = ''; },
+    },
+    request: async ({url, method = 'GET', headers = {}, body}) => {
+      calls.push({url, method, headers, body});
+      if (networkDown) throw new Error('socket hang up');
+      const json = (payload, status = 200, setCookies) =>
+        ({status, headers: {}, body: payload, url, setCookies});
+      const authed = loggedIn
+        || /_LOGIN_=yes/.test(headers.Cookie || '');
+      if (url.includes('/api/account/me')) {
+        return authed
+          ? json(ok({id: 42, nickname: '测试用户'}))
+          : json(JSON.stringify({data: [], status: 0, msg: 'unauthorized'}), 401);
+      }
+      if (url.includes('/api/account/loginByPassword')) {
+        const creds = JSON.parse(body || '{}');
+        return creds.username === 'tester' && creds.password === 'secret123'
+          ? json(ok({id: 42, nickname: '测试用户'}), 200,
+            ['token=abc; HttpOnly; Path=/', '_LOGIN_=yes; Path=/'])
+          : json(JSON.stringify({data: [], status: 0, msg: '账号或密码错误'}));
+      }
+      if (url.includes('/api/account/logout')) return json(ok({}));
+      if (url.includes('/api/users/me/collects')) {
+        return authed
+          ? json(ok({items: [LIST_ITEM], pagination: {page: 1, pages: 1, size: 20, total: 1}}))
+          : json(JSON.stringify({data: [], status: 0, msg: 'unauthorized'}), 401);
+      }
+      if (url.includes('/api/users/me/history')) {
+        return authed
+          ? json(ok({items: [], pagination: {page: 1, pages: 1, size: 20, total: 0}}))
+          : json(JSON.stringify({data: [], status: 0, msg: 'unauthorized'}), 401);
+      }
+      if (url.includes('/playback')) {
+        const ep = Number(url.match(/episodes\/(\d+)\/playback/)?.[1]);
+        return json(ok({
+          mode: 1, timestamp: Math.floor(Date.now() / 1000) + 7200,
+          manifest_method: 'GET',
+          streams: ep <= 19
+            ? {main: 'https://yd-lphu-hls.bustvg.cn/v/x.m3u8?auth_key=1', hevc: ''}
+            : {main: '', hevc: ''},
+          episodes_meta: {playable_ranges: [[1, 19]], total_episodes: 19},
+        }));
+      }
+      if (url.includes('/api/videos/2833')) {
+        return json(ok({
+          ...LIST_ITEM,
+          episodes: [
+            {ep_num: 1, duration: 315, status: 1, title: '测试短剧1'},
+            {ep_num: 2, duration: 300, status: 1, title: '测试短剧2'},
+          ],
+        }));
+      }
+      if (url.includes('/api/search/tags/hot')) {
+        return json(ok({items: [{name: '都市', heat: 10}]}));
+      }
+      if (url.includes('/api/search')) {
+        return json(ok({
+          items: [LIST_ITEM],
+          pagination: {page: 1, pages: 2, size: 20, total: 21},
+        }));
+      }
+      if (url.includes('/api/ranks/hot')) {
+        return json(ok({items: [{...LIST_ITEM, id: undefined, video_id: 2833, cate_name: '短剧'}]}));
+      }
+      if (url.includes('/api/home/latest')) {
+        return json(ok({
+          items: [{...LIST_ITEM, cover: '/upload_01/a.jpg', desc: '简介'}],
+          total: 2547, page: 1, size: 20,
+        }));
+      }
+      if (url.includes('/api/videos/category/') || url.includes('/api/videos/tag/')
+        || url.includes('/api/home/recommends') || url.includes('/api/videos/sort/')) {
+        return json(ok({
+          items: [LIST_ITEM],
+          pagination: {page: 1, pages: 3, size: 20, total: 41},
+        }));
+      }
+      return {status: 404, headers: {}, body: '', url};
+    },
+  };
+}
+
+test('manifest and methods validate', () => {
+  validateManifest(manifest);
+  validateMethods(createPlugin(mockHost()), manifest);
+});
+
+test('settings empty; loginUi has web login, account fields, cookie fallback', async () => {
+  const plugin = createPlugin(mockHost());
+  assert.deepEqual(await plugin.settings(), {items: []});
+  const ui = await plugin.loginUi();
+  assert.equal(ui.webLoginUrl, 'https://huangguoai.com/');
+  assert.equal(ui.captureWebCookies, true);
+  assert.deepEqual(ui.requiredCookies, ['_LOGIN_']);
+  assert.deepEqual(ui.fields.map((f) => f.key), ['username', 'password', 'cookie']);
+});
+
+test('latest maps items, strips cover signature, paginates', async () => {
+  const plugin = createPlugin(mockHost());
+  const result = await plugin.latest({page: 1});
+  validateResult('latest', result, manifest, {page: 1});
+  assert.equal(result.items[0].id, '2833');
+  assert.equal(result.items[0].cover.url, 'https://pic.bnghgs.cn/upload_01/a.jpg');
+  assert.equal(result.items[0].chapterCount, 19);
+  assert.equal(result.nextPage, 2);
+});
+
+test('filters expose feeds, categories, hot tags', async () => {
+  const plugin = createPlugin(mockHost());
+  const {items} = await plugin.filters({});
+  assert.equal(items.feed.options.hot, '热播榜');
+  assert.equal(items.category.options['ai-duanju'], '短剧');
+  assert.equal(items.tag.options['都市'], '都市');
+});
+
+test('category and search listings paginate', async () => {
+  const plugin = createPlugin(mockHost());
+  const byCategory = await plugin.latest(
+    {page: 1, filter: {category: ['ai-duanju']}});
+  assert.equal(byCategory.nextPage, 2);
+  const search = await plugin.search({query: '测试', page: 1});
+  validateResult('search', search, manifest, {query: '测试', page: 1});
+  assert.equal(search.items[0].title, '测试短剧');
+  assert.equal(search.nextPage, 2);
+});
+
+test('detail and chapters', async () => {
+  const plugin = createPlugin(mockHost());
+  const detail = await plugin.detail({itemId: '2833'});
+  validateResult('detail', detail, manifest, {itemId: '2833'});
+  assert.equal(detail.title, '测试短剧');
+  const chapters = await plugin.chapters({itemId: '2833', page: 1});
+  validateResult('chapters', chapters, manifest, {itemId: '2833', page: 1});
+  assert.equal(chapters.items.length, 2);
+  assert.equal(chapters.items[0].title, '第1集');
+  assert.equal(chapters.items[0].durationMs, 315000);
+});
+
+test('resolve returns signed m3u8; locked episode throws VIP_REQUIRED', async () => {
+  const plugin = createPlugin(mockHost());
+  const result = await plugin.resolve({itemId: '2833', chapterId: '1'});
+  validateResult('resolve', result, manifest, {itemId: '2833', chapterId: '1'});
+  assert.equal(result.kind, 'video');
+  assert.match(result.sources[0].url, /\.m3u8/);
+  assert.ok(result.sources[0].expiresAt > Date.now());
+  await assert.rejects(
+    plugin.resolve({itemId: '2833', chapterId: '99'}),
+    (error) => error.code === 'VIP_REQUIRED');
+});
+
+test('profile reflects login state; network error is distinct', async () => {
+  assert.deepEqual(await createPlugin(mockHost()).profile({}), {loggedIn: false});
+  const host = mockHost();
+  host.setJar('_LOGIN_=yes; token=abc');
+  const plugin = createPlugin(host);
+  assert.deepEqual(await plugin.profile({}),
+    {loggedIn: true, nickname: '测试用户'});
+  assert.deepEqual(await plugin.accountProfile({}),
+    {signedIn: true, displayName: '测试用户'});
+  await assert.rejects(createPlugin(mockHost({networkDown: true})).profile({}),
+    (error) => error.code === 'NETWORK_ERROR');
+});
+
+test('username/password login stores session cookie from Set-Cookie', async () => {
+  const host = mockHost();
+  const plugin = createPlugin(host);
+  const bad = await plugin.login({username: 'tester', password: 'wrong'});
+  assert.equal(bad.loggedIn, false);
+  assert.equal(host.store.has('huangguoai.cookie'), false);
+
+  const good = await plugin.login({username: 'tester', password: 'secret123'});
+  assert.equal(good.loggedIn, true);
+  assert.equal(good.nickname, '测试用户');
+  assert.match(host.store.get('huangguoai.cookie'), /_LOGIN_=yes/);
+  // Stored session is sent on later requests.
+  await plugin.library({page: 1});
+  assert.match(host.calls.at(-1).headers.Cookie, /_LOGIN_=yes/);
+});
+
+test('pasted cookie validated before storing; CRLF rejected', async () => {
+  const host = mockHost();
+  const plugin = createPlugin(host);
+  const dead = await plugin.login({cookie: 'token=dead'});
+  assert.equal(dead.loggedIn, false);
+  assert.equal(host.store.has('huangguoai.cookie'), false);
+
+  const crlf = await plugin.login({cookie: '_LOGIN_=yes\r\nInjected: 1'});
+  assert.equal(crlf.loggedIn, false);
+
+  const good = await plugin.login({cookie: '_LOGIN_=yes; token=abc'});
+  assert.equal(good.loggedIn, true);
+  assert.equal(host.store.get('huangguoai.cookie'), '_LOGIN_=yes; token=abc');
+});
+
+test('logout clears storage and jar, tombstones old cookie', async () => {
+  const host = mockHost();
+  const plugin = createPlugin(host);
+  await plugin.login({cookie: '_LOGIN_=yes; token=abc'});
+  host.setJar('_LOGIN_=yes; token=abc');
+  const result = await plugin.logout();
+  assert.equal(result.ok, true);
+  assert.equal(host.store.has('huangguoai.cookie'), false);
+  assert.ok(host.cleared.includes('https://huangguoai.com/'));
+  // Even if the host jar still returns the old cookie, it is ignored.
+  host.setJar('_LOGIN_=yes; token=abc');
+  assert.deepEqual(await plugin.profile({}), {loggedIn: false});
+  // Explicit re-login lifts the tombstone.
+  const again = await plugin.login({cookie: '_LOGIN_=yes; token=abc'});
+  assert.equal(again.loggedIn, true);
+});
+
+test('decodeImage decrypts AES-CBC cover bytes', async () => {
+  const {createCipheriv} = await import('node:crypto');
+  const jpeg = Buffer.concat([
+    Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(64, 7),
+    Buffer.from([0xff, 0xd9]),
+  ]);
+  const cipher = createCipheriv('aes-128-cbc',
+    Buffer.from('f5d965df75336270'), Buffer.from('97b60394abc2fbe1'));
+  const encrypted = Buffer.concat([cipher.update(jpeg), cipher.final()]);
+  const host = mockHost();
+  host.crypto = {
+    aesDecrypt: async ({key, iv, data}) => {
+      const {createDecipheriv} = await import('node:crypto');
+      const decipher = createDecipheriv('aes-128-cbc',
+        Buffer.from(key), Buffer.from(iv));
+      return Buffer.concat([
+        decipher.update(Buffer.from(data, 'base64')), decipher.final(),
+      ]).toString('base64');
+    },
+  };
+  const plugin = createPlugin(host);
+  const result = await plugin.decodeImage(
+    {url: 'https://pic.bnghgs.cn/a.jpg', dataBase64: encrypted.toString('base64')});
+  assert.equal(result.mimeType, 'image/jpeg');
+  assert.equal(Buffer.from(result.dataBase64, 'base64').equals(jpeg), true);
+});
+
+test('library and collections require login, then report counts', async () => {
+  const out = createPlugin(mockHost());
+  await assert.rejects(out.library({page: 1}),
+    (error) => error.code === 'AUTH_REQUIRED');
+
+  const host = mockHost();
+  host.setJar('_LOGIN_=yes; token=abc');
+  const plugin = createPlugin(host);
+  const library = await plugin.library({page: 1});
+  assert.equal(library.items[0].id, '2833');
+  const collections = await plugin.accountCollections(
+    {media: 'video', itemId: '2833'});
+  assert.equal(collections.collections[0].title, '我的收藏');
+  assert.equal(collections.collections[0].count, 1);
+  assert.equal(collections.collections[0].containsItem, true);
+  assert.equal(collections.collections[1].title, '观看历史');
+});

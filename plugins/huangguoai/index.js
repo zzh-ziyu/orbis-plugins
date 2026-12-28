@@ -1,0 +1,579 @@
+// 黄果短剧 (huangguoai) Orbis plugin. Version 0.1.0.
+//
+// Site surface (verified 2026-12-28 against huangguoai.com, logged out):
+//   GET  /api/home/latest?page=N        最新 (20/页, data.total)
+//   GET  /api/home/recommends?page=N    推荐
+//   GET  /api/ranks/hot                 热播榜 (20条, 无分页)
+//   GET  /api/videos/sort/{popular,new}?page=N
+//   GET  /api/videos/category/{route}?page=N   route: ai-duanju/ai-manju/
+//                                              ai-mogai/ai-huanlian
+//   GET  /api/videos/tag/{标签名}?page=N       按标签名, slug 不行
+//   GET  /api/search?q=&page=N          搜索 (data.pagination)
+//   GET  /api/videos/{id}               详情+全量选集 episodes[]
+//   POST /api/videos/{id}/episodes/{ep}/playback {}
+//        未登录即返回 streams.main 的 m3u8 (auth_key 签名, *.bustvg.cn;
+//        分片/密钥在 *.bnghgs.cn 同样签名), episodes_meta.playable_ranges
+//        标可播集数。明文 POST 可用, 不必走站点加密通道。
+//   GET  /api/account/me                未登录 401 {status:0,msg:unauthorized}
+//   POST /api/account/loginByPassword   {username,password} JSON
+//   POST /api/account/logout
+//   GET  /api/users/me/collects|history 未登录 401
+// 封面 pic.bnghgs.cn 带 auth_key 签名, 去掉签名参数也能取 (实测 200),
+// 插件统一去签名保持 URL 稳定。
+//
+// Login: 站点登录是首页弹窗 (无独立登录页, /login/ 跳回首页), token 在
+// HttpOnly cookie 里, 可见标记 cookie 为 _LOGIN_。loginUi 给首页网页登录
+// + captureWebCookies (requiredCookies: _LOGIN_), 另给账号密码字段直连
+// loginByPassword、Cookie 粘贴备选。登录成功与否以 /api/account/me
+// 实测为准, 不假阳性。logout 清存储+cookie 罐并墓碑屏蔽旧 cookie 指纹,
+// 参照 QQ音乐/起点修版口径。
+/** @param {import('../../../orbis-connector-starter/sdk/fanfan.d.ts').Host} host */
+export default function createPlugin(host) {
+  const BASE = 'https://huangguoai.com';
+  const PIC = 'https://pic.bnghgs.cn';
+  const COOKIE_KEY = 'huangguoai.cookie';
+  const LOGGED_OUT_KEY = 'huangguoai.loggedOut';
+  const FEEDS = {
+    latest: '最新', recommend: '推荐', hot: '热播榜',
+    popular: '当前最热', new: '最近更新',
+  };
+  const CATEGORIES = {
+    'ai-duanju': '短剧', 'ai-manju': '漫剧',
+    'ai-mogai': 'AI魔改', 'ai-huanlian': 'AI换脸',
+  };
+
+  function text(value, max) {
+    const s = String(value ?? '').trim();
+    return !max || s.length <= max ? s : s.slice(0, max);
+  }
+  function pageOf(input) {
+    const page = Number(input?.page ?? 1);
+    return Number.isSafeInteger(page) && page >= 1 ? page : 1;
+  }
+  function filterValue(input, key) {
+    const value = input?.filter?.[key];
+    return Array.isArray(value) ? text(value[0]) : text(value);
+  }
+  function videoIdOf(input) {
+    const id = text(input?.itemId ?? input?.id);
+    if (!/^\d+$/.test(id)) throw host.error('BAD_INPUT', '短剧 ID 不正确');
+    return id;
+  }
+
+  // ---------- session ----------
+  // Logout tombstone: clearing the jar/storage alone can leave the host
+  // cookie jar readable, so logout looked like it never happened (QQ
+  // 音乐 audit). Remember fingerprints of the cookie(s) present at
+  // logout and ignore those exact values; a fresh explicit login lifts it.
+  let loggedOutPrints = null;
+  function fingerprint(value) {
+    let hash = 0x811c9dc5;
+    for (let i = 0; i < value.length; i++) {
+      hash ^= value.charCodeAt(i);
+      hash = Math.imul(hash, 0x01000193);
+    }
+    return (hash >>> 0).toString(16) + '.' + value.length;
+  }
+  async function loadLoggedOut() {
+    if (loggedOutPrints !== null) return loggedOutPrints;
+    loggedOutPrints = [];
+    try {
+      const raw = await host.storage?.get(LOGGED_OUT_KEY);
+      const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
+      if (Array.isArray(parsed?.prints)) {
+        loggedOutPrints = parsed.prints.filter((p) => typeof p === 'string');
+      }
+    } catch { /* in-memory tombstone still applies */ }
+    return loggedOutPrints;
+  }
+  async function saveLoggedOut(prints) {
+    loggedOutPrints = prints;
+    try {
+      if (prints.length) {
+        await host.storage?.set(LOGGED_OUT_KEY, JSON.stringify({prints}));
+      } else if (typeof host.storage?.remove === 'function') {
+        await host.storage.remove(LOGGED_OUT_KEY);
+      } else {
+        await host.storage?.set(LOGGED_OUT_KEY, '');
+      }
+    } catch { /* in-memory tombstone still applies */ }
+  }
+  async function usableCookie(cookie) {
+    const clean = text(cookie);
+    if (!clean || /[\r\n]/.test(clean)) return '';
+    const prints = await loadLoggedOut();
+    return prints.includes(fingerprint(clean)) ? '' : clean;
+  }
+  async function storedCookie() {
+    try { return await usableCookie(await host.storage?.get(COOKIE_KEY)); }
+    catch { return ''; }
+  }
+  async function jarCookie() {
+    try { return await usableCookie((await host.cookies?.get(BASE + '/')) || ''); }
+    catch { return ''; }
+  }
+  async function sessionCookie() {
+    return (await storedCookie()) || (await jarCookie());
+  }
+
+  // ---------- HTTP ----------
+  async function api(path, {method = 'GET', body, cookie} = {}) {
+    const session = cookie !== undefined ? cookie : await sessionCookie();
+    let response;
+    try {
+      response = await host.request({
+        url: BASE + path,
+        method,
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (Linux; Android 14; Pixel 8) '
+            + 'AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Mobile Safari/537.36',
+          Referer: BASE + '/',
+          Accept: 'application/json',
+          'Accept-Language': 'zh-CN,zh;q=0.9',
+          ...(body !== undefined ? {'Content-Type': 'application/json'} : {}),
+          ...(session ? {Cookie: session} : {}),
+        },
+        ...(body !== undefined ? {body: JSON.stringify(body)} : {}),
+        maxBytes: 8 * 1024 * 1024,
+      });
+    } catch (error) {
+      throw host.error('NETWORK_ERROR',
+        '连不上黄果短剧：' + text(error?.message || error, 200));
+    }
+    let payload = null;
+    try { payload = JSON.parse(String(response?.body ?? '')); } catch { /* below */ }
+    if (response?.status === 401 || payload?.msg === 'unauthorized') {
+      throw host.error('AUTH_REQUIRED',
+        '未登录黄果账号，点插件「登录」网页登录后可看收藏与历史');
+    }
+    if (!payload || typeof payload !== 'object') {
+      throw host.error('PARSE_ERROR',
+        '黄果短剧接口返回异常（HTTP ' + (response?.status ?? '?')
+        + '），站点可能改版或触发了验证');
+    }
+    if (payload.status !== 1) {
+      const msg = text(payload.msg) || '接口返回失败';
+      if (/不存在|无效/.test(msg)) throw host.error('NOT_FOUND', msg);
+      throw host.error('SOURCE_ERROR', msg);
+    }
+    return {data: payload.data, response};
+  }
+
+  // ---------- items ----------
+  function coverOf(raw) {
+    const cover = text(raw);
+    if (!cover) return undefined;
+    const url = cover.startsWith('http') ? cover
+      : PIC + (cover.startsWith('/') ? cover : '/' + cover);
+    // Signed auth_key expires; the unsigned cover URL works (verified).
+    return {url: url.split('?')[0]};
+  }
+  function toItem(row) {
+    const id = text(row?.id ?? row?.video_id);
+    const title = text(row?.title);
+    if (!/^\d+$/.test(id) || !title) return null;
+    const author = text(row?.author?.name);
+    const tags = [...new Set([
+      text(row?.cate_name),
+      ...(Array.isArray(row?.tags) ? row.tags.map((t) => text(t)) : []),
+    ].filter(Boolean))];
+    const episodes = Number(row?.episode_count) || undefined;
+    return {
+      id,
+      title,
+      url: BASE + '/video/' + id + '/',
+      cover: coverOf(row?.cover),
+      authors: author ? [author] : [],
+      authorId: row?.author?.id ? String(row.author.id) : undefined,
+      description: text(row?.description || row?.desc, 500),
+      tags,
+      tagIds: Object.fromEntries(tags.map((t) => [t, t])),
+      rating: Number(row?.score) || undefined,
+      chapterCount: episodes,
+      latestChapter: episodes ? '共' + episodes + '集' : undefined,
+      isComplete: typeof row?.is_finished === 'boolean' ? row.is_finished : undefined,
+      lastUpdate: text(row?.play_at || row?.last_ep_at || row?.created_at) || undefined,
+      subtitle: [author, text(row?.cate_name),
+        episodes ? episodes + '集' : '',
+        row?.is_finished ? '已完结' : ''].filter(Boolean).join(' · '),
+    };
+  }
+  function pageResult(data, page) {
+    const rows = Array.isArray(data?.items) ? data.items : [];
+    const items = rows.map(toItem).filter(Boolean);
+    const pagination = data?.pagination;
+    let nextPage = null;
+    if (pagination && Number(pagination.pages) > page) nextPage = page + 1;
+    else if (Number(data?.total) > page * (Number(data?.size) || 20)) {
+      nextPage = page + 1;
+    }
+    return {items, nextPage};
+  }
+
+  async function listing(input) {
+    const page = pageOf(input);
+    const category = filterValue(input, 'category');
+    const tag = filterValue(input, 'tag');
+    if (category && CATEGORIES[category]) {
+      const {data} = await api(
+        '/api/videos/category/' + category + '?page=' + page);
+      return pageResult(data, page);
+    }
+    if (tag) {
+      const {data} = await api(
+        '/api/videos/tag/' + encodeURIComponent(tag) + '?page=' + page);
+      return pageResult(data, page);
+    }
+    const feed = FEEDS[filterValue(input, 'feed')]
+      ? filterValue(input, 'feed') : 'latest';
+    if (feed === 'hot') {
+      if (page > 1) return {items: [], nextPage: null};
+      const {data} = await api('/api/ranks/hot');
+      return pageResult(data, page);
+    }
+    const path = feed === 'latest' ? '/api/home/latest?page=' + page
+      : feed === 'recommend' ? '/api/home/recommends?page=' + page
+      : '/api/videos/sort/' + feed + '?page=' + page;
+    const {data} = await api(path);
+    return pageResult(data, page);
+  }
+
+  async function loadDetail(id) {
+    const {data} = await api('/api/videos/' + id);
+    if (!data || !text(data.title)) {
+      throw host.error('PARSE_ERROR', '没解析到短剧详情，站点可能改版了');
+    }
+    return data;
+  }
+
+  // ---------- account ----------
+  async function checkProfile(cookieOverride) {
+    // /api/account/me is the evidence: 401/unauthorized = not logged in,
+    // status 1 = logged in. Network failures throw as themselves so a
+    // connection problem is never misreported as signed out.
+    let data;
+    try {
+      ({data} = await api('/api/account/me',
+        cookieOverride !== undefined ? {cookie: cookieOverride} : {}));
+    } catch (error) {
+      if (error?.code === 'AUTH_REQUIRED') return {loggedIn: false};
+      throw error;
+    }
+    const user = (data && typeof data === 'object' && !Array.isArray(data))
+      ? (data.user && typeof data.user === 'object' ? data.user : data) : {};
+    const nickname = text(user.nickname || user.name || user.username
+      || user.user_name || user.nick);
+    return {loggedIn: true, nickname: nickname || '黄果账号'};
+  }
+
+  async function loadCollection(kind, page) {
+    const {data} = await api('/api/users/me/' + kind + '?page=' + page);
+    const rows = Array.isArray(data?.items) ? data.items
+      : Array.isArray(data) ? data : [];
+    // Collect/history rows may nest the video object.
+    const items = rows.map((row) => toItem(row?.video || row)).filter(Boolean);
+    const pagination = data?.pagination;
+    const total = Number(pagination?.total ?? data?.total) || items.length;
+    return {
+      items, total,
+      nextPage: pagination && Number(pagination.pages) > page ? page + 1 : null,
+    };
+  }
+
+  return {
+    async settings() {
+      return {items: []};
+    },
+
+    async loginUi() {
+      return {
+        // Site login is a modal on the homepage; /login/ redirects home.
+        webLoginUrl: BASE + '/',
+        captureWebCookies: true,
+        requiredCookies: ['_LOGIN_'],
+        cookieProbeUrls: [BASE + '/'],
+        fields: [
+          {key: 'username', label: '账号', type: 'text'},
+          {key: 'password', label: '密码', type: 'password', secret: true},
+          {key: 'cookie', label: 'Cookie（备选）', type: 'password', secret: true},
+        ],
+        tips: '点网页入口在黄果首页登录（右上角登录按钮），登录后返回即可；'
+          + '也可以直接填黄果账号密码，或粘贴 huangguoai.com 的 Cookie。'
+          + '不登录也能看和播，登录后可看收藏与历史。',
+      };
+    },
+
+    async login(values) {
+      const cookie = text(values?.cookie);
+      const username = text(values?.username);
+      const password = String(values?.password ?? '');
+      if (cookie && /[\r\n]/.test(cookie)) {
+        return {loggedIn: false, message: 'Cookie 格式不对：不要带换行，请重新复制'};
+      }
+      if (username && password) {
+        let result;
+        try {
+          result = await api('/api/account/loginByPassword', {
+            method: 'POST', cookie: '',
+            body: {username, password},
+          });
+        } catch (error) {
+          if (error?.code === 'SOURCE_ERROR' || error?.code === 'NOT_FOUND') {
+            return {loggedIn: false, message: error.message};
+          }
+          throw error;
+        }
+        // Session cookie arrives via Set-Cookie (HttpOnly token +
+        // _LOGIN_ flag); fall back to whatever the host jar captured.
+        const fromHeaders = (result.response?.setCookies || [])
+          .map((line) => text(String(line).split(';')[0]))
+          .filter((pair) => pair.includes('='))
+          .join('; ');
+        const session = fromHeaders || (await jarCookie());
+        const profile = await checkProfile(session);
+        if (!profile.loggedIn) {
+          return {
+            loggedIn: false,
+            message: '账号密码已提交但没确认到登录状态，请改用网页登录',
+          };
+        }
+        if (session) {
+          try { await host.storage?.set(COOKIE_KEY, session); } catch { /* ignore */ }
+        }
+        await saveLoggedOut([]);
+        return {
+          loggedIn: true, nickname: profile.nickname,
+          message: '已登录黄果账号',
+          ...(session ? {session: {cookie: session}} : {}),
+        };
+      }
+      if (cookie) {
+        // Validate before storing: a dead cookie must not replace a
+        // working session or be reported as a successful login.
+        const profile = await checkProfile(cookie);
+        if (!profile.loggedIn) {
+          return {loggedIn: false, message: 'Cookie 已失效，请重新网页登录或复制新的 Cookie'};
+        }
+        try { await host.storage?.set(COOKIE_KEY, cookie); } catch { /* ignore */ }
+        await saveLoggedOut([]);
+        return {
+          loggedIn: true, nickname: profile.nickname,
+          message: '已登录黄果账号', session: {cookie},
+        };
+      }
+      // Web-login path: host captured cookies into its jar.
+      const jar = await jarCookie();
+      if (!jar) {
+        return {
+          loggedIn: false,
+          message: '还没有登录黄果账号：请完成网页登录，或填账号密码/Cookie',
+        };
+      }
+      const profile = await checkProfile(jar);
+      if (!profile.loggedIn) {
+        return {loggedIn: false, message: '网页登录状态已失效，请重新登录黄果账号'};
+      }
+      await saveLoggedOut([]);
+      return {
+        loggedIn: true, nickname: profile.nickname, message: '已登录黄果账号',
+      };
+    },
+
+    async logout() {
+      const prints = new Set(await loadLoggedOut());
+      const stored = await storedCookie();
+      if (stored) prints.add(fingerprint(stored));
+      const jar = await jarCookie();
+      if (jar) prints.add(fingerprint(jar));
+      // Revoke server-side too, best effort, before dropping locally.
+      try {
+        await api('/api/account/logout', {method: 'POST', body: {}});
+      } catch { /* local logout still applies */ }
+      try { await host.storage?.remove(COOKIE_KEY); } catch { /* ignore */ }
+      await saveLoggedOut([...prints]);
+      try { await host.cookies?.clear(BASE + '/'); } catch { /* best effort */ }
+      return {ok: true, loggedIn: false, message: '已退出黄果账号登录'};
+    },
+
+    async profile() {
+      const profile = await checkProfile();
+      return profile.loggedIn
+        ? {loggedIn: true, nickname: profile.nickname}
+        : {loggedIn: false};
+    },
+
+    async accountProfile() {
+      const profile = await checkProfile();
+      return profile.loggedIn
+        ? {signedIn: true, displayName: profile.nickname}
+        : {signedIn: false};
+    },
+
+    async filters() {
+      let tags = {};
+      try {
+        const {data} = await api('/api/search/tags/hot');
+        for (const row of Array.isArray(data?.items) ? data.items : []) {
+          const name = text(row?.name);
+          if (name) tags[name] = name;
+        }
+      } catch { tags = {}; }
+      return {
+        items: {
+          feed: {title: '发现', default: 'latest', options: FEEDS},
+          category: {title: '分类', options: CATEGORIES},
+          ...(Object.keys(tags).length
+            ? {tag: {title: '标签', options: tags}} : {}),
+        },
+      };
+    },
+
+    latest: listing,
+
+    async search(input) {
+      const query = text(input?.query);
+      const page = pageOf(input);
+      const tagId = text(input?.tagId);
+      if (!query) {
+        return listing(tagId
+          ? {...input, filter: {...input?.filter, tag: [tagId]}}
+          : input);
+      }
+      const {data} = await api(
+        '/api/search?q=' + encodeURIComponent(query) + '&page=' + page);
+      return pageResult(data, page);
+    },
+
+    async detail(input) {
+      const id = videoIdOf(input);
+      const data = await loadDetail(id);
+      const item = toItem(data);
+      return {
+        ...item,
+        description: text(data.description) || item.description,
+        authors: item.authors,
+      };
+    },
+
+    async chapters(input) {
+      const id = videoIdOf(input);
+      const data = await loadDetail(id);
+      const episodes = Array.isArray(data.episodes) ? data.episodes : [];
+      const items = episodes.map((ep) => {
+        const num = Number(ep?.ep_num);
+        if (!Number.isSafeInteger(num) || num < 1) return null;
+        return {
+          id: String(num),
+          title: '第' + num + '集',
+          episodeNumber: num,
+          durationMs: Number(ep?.duration) ? Number(ep.duration) * 1000 : undefined,
+          playable: ep?.status === 1,
+        };
+      }).filter(Boolean);
+      if (!items.length) {
+        throw host.error('PARSE_ERROR', '没解析到选集，站点可能改版了');
+      }
+      const page = pageOf(input);
+      const start = (page - 1) * 1000;
+      return {
+        items: items.slice(start, start + 1000),
+        nextPage: start + 1000 < items.length ? page + 1 : null,
+      };
+    },
+
+    async resolve(input) {
+      const id = videoIdOf(input);
+      const ep = text(input?.chapterId) || '1';
+      if (!/^\d+$/.test(ep)) throw host.error('BAD_INPUT', '集数不正确');
+      const {data} = await api(
+        '/api/videos/' + id + '/episodes/' + ep + '/playback',
+        {method: 'POST', body: {}});
+      const ranges = data?.episodes_meta?.playable_ranges;
+      const playable = !Array.isArray(ranges) || ranges.some(
+        (range) => Array.isArray(range)
+          && Number(ep) >= Number(range[0]) && Number(ep) <= Number(range[1]));
+      const main = text(data?.streams?.main);
+      const hevc = text(data?.streams?.hevc);
+      if (!playable || (!main && !hevc)) {
+        throw host.error('VIP_REQUIRED',
+          '这一集暂时不能播放，可能需要登录黄果账号或付费解锁；'
+          + '点插件「登录」登录后重试，插件不会绕过付费。');
+      }
+      const expiresAt = Number(data?.timestamp) * 1000 > Date.now()
+        ? Number(data.timestamp) * 1000
+        : Date.now() + 30 * 60 * 1000;
+      const sources = [];
+      if (main) {
+        sources.push({
+          id: 'main', label: '默认', url: main,
+          mimeType: 'application/vnd.apple.mpegurl',
+          headers: {Referer: BASE + '/'},
+          expiresAt,
+        });
+      }
+      if (hevc && hevc !== main) {
+        sources.push({
+          id: 'hevc', label: 'HEVC', url: hevc,
+          mimeType: 'application/vnd.apple.mpegurl',
+          headers: {Referer: BASE + '/'},
+          expiresAt,
+        });
+      }
+      return {kind: 'video', sources, subtitles: []};
+    },
+
+    async library(input) {
+      const {items, nextPage} = await loadCollection('collects', pageOf(input));
+      return {items, nextPage};
+    },
+
+    async accountCollections(input) {
+      const collections = [];
+      for (const [kind, id, title] of [
+        ['collects', 'huangguoai-collects', '我的收藏'],
+        ['history', 'huangguoai-history', '观看历史'],
+      ]) {
+        let total = 0;
+        let containsItem;
+        try {
+          const result = await loadCollection(kind, 1);
+          total = result.total;
+          if (input?.itemId) {
+            containsItem = result.items.some(
+              (item) => item.id === text(input.itemId));
+          }
+        } catch { /* not logged in: count stays 0 */ }
+        collections.push({
+          id, title, kind: 'favorite', count: total,
+          writable: false, canCreate: false, containsItem,
+          subtitle: total ? '共 ' + total + ' 部' : '登录后显示',
+        });
+      }
+      return {collections, canCreate: false};
+    },
+
+    async decodeImage(input) {
+      // Covers on pic.bnghgs.cn are AES-128-CBC encrypted (site's public
+      // frontend protocol, key/IV published in crypto-image-protocol.js);
+      // the host hands us the fetched bytes and we return the plain image.
+      const data = text(input?.dataBase64);
+      if (!data || !host.crypto?.aesDecrypt) return null;
+      const plain = await host.crypto.aesDecrypt({
+        mode: 'cbc',
+        key: 'f5d965df75336270', keyEncoding: 'utf8',
+        iv: '97b60394abc2fbe1', ivEncoding: 'utf8',
+        data, dataEncoding: 'base64', outputEncoding: 'base64',
+      });
+      const mimeType = plain.startsWith('/9j/') ? 'image/jpeg'
+        : plain.startsWith('iVBOR') ? 'image/png'
+        : plain.startsWith('UklGR') ? 'image/webp'
+        : 'image/jpeg';
+      return {dataBase64: plain, mimeType};
+    },
+
+    async mutateCollection() {
+      throw host.error('UNSUPPORTED_METHOD',
+        '插件内暂不能增删黄果收藏，请在黄果网站操作');
+    },
+  };
+}
