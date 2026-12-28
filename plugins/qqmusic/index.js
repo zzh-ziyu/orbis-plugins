@@ -188,8 +188,9 @@ export default function createPlugin(host) {
     }
   }
 
-  async function musicu(input, module, method, param) {
-    const cookie = await sessionCookie(input);
+  async function musicu(input, module, method, param, cookieOverride) {
+    const cookie = cookieOverride !== undefined
+      ? cookieOverride : await sessionCookie(input);
     const uin = uinOf(cookie);
     const data = await requestJson('https://u.y.qq.com/cgi-bin/musicu.fcg', {
       method: 'POST',
@@ -355,6 +356,45 @@ export default function createPlugin(host) {
     return {items, nextPage: page * PAGE_SIZE < total ? page + 1 : null};
   }
 
+  // 每日30首: the account's daily AI playlist is dirid 202 via
+  // aiDissInfo/uniform_get_Dissinfo (verified 2026-12-29: logged out
+  // returns code 80120 with an empty dirinfo/songlist; the logged-in
+  // shape mirrors CgiGetDiss dirinfo+songlist). Try the manual session
+  // cookie first, then no manual Cookie header so the host jar can
+  // attach HttpOnly cookies itself (a manual header blocks the jar —
+  // the Huangguo lesson). Logged out / empty falls back to the 飙升榜
+  // top 30 so discovery still shows 30 playable songs, labelled as
+  // such; logging in switches it to the account's own daily 30.
+  async function daily30(input) {
+    const param = {dirid: 202, tid: 0, song_begin: 0, song_num: 30,
+      userinfo: 1, tag: 1};
+    for (const override of [undefined, '']) {
+      try {
+        const req = await musicu(input, 'music.srfDissInfo.aiDissInfo',
+          'uniform_get_Dissinfo', param, override);
+        const songs = unique(rows(req?.data?.songlist).map(songItem));
+        if (songs.length) {
+          return {
+            items: songs.slice(0, 30).map((i) => ({
+              ...i, subtitle: '每日30首' + (i.subtitle ? ' · ' + i.subtitle : ''),
+            })),
+            nextPage: null,
+          };
+        }
+      } catch { /* fall through to jar attempt / fallback */ }
+    }
+    const data = await toplistDetail(input, 62, 0, 30);
+    const songs = unique(rows(data.songInfoList).map(songItem));
+    return {
+      items: songs.slice(0, 30).map((i) => ({
+        ...i,
+        subtitle: '每日30首（未登录为飙升榜，登录后是你的日推）'
+          + (i.subtitle ? ' · ' + i.subtitle : ''),
+      })),
+      nextPage: null,
+    };
+  }
+
   async function searchSongs(input, query, page) {
     const req = await musicu(input, 'music.search.SearchCgiService', 'DoSearchForQQMusicDesktop', {
       num_per_page: PAGE_SIZE,
@@ -501,13 +541,18 @@ export default function createPlugin(host) {
     },
     async filters() {
       return {items: {
-        channel: {title: '发现', default: 'playlist', options: {playlist: '推荐歌单', toplist: '排行榜'}},
+        channel: {title: '发现', default: 'daily', options: {daily: '每日30首', playlist: '推荐歌单', toplist: '排行榜'}},
         category: {title: '歌单分类', default: '10000000', options: CATEGORIES},
       }};
     },
     async latest(input) {
       const page = pageOf(input);
-      if (filterValue(input, 'channel') === 'toplist') {
+      const channel = filterValue(input, 'channel') || 'daily';
+      if (channel === 'daily') {
+        if (page > 1) return {items: [], nextPage: null};
+        return daily30(input);
+      }
+      if (channel === 'toplist') {
         const all = await toplists(input);
         const start = (page - 1) * PAGE_SIZE;
         return {

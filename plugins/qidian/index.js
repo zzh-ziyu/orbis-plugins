@@ -180,6 +180,7 @@ export default function createPlugin(host) {
     // WAF 拦截页是几百字节的纯脚本页; 正常页也含 x-waf-captcha-referer
     // 脚本片段, 不能只看字符串。
     if (response?.status === 202
+      || (response?.status === 403 && /WAF|拦截/.test(body.slice(0, 4000)))
       || (body.length < 4000 && body.includes('x-waf-captcha'))
       || /访问过于频繁/.test(body.slice(0, 4000))) {
       throw host.error('CAPTCHA_REQUIRED',
@@ -197,12 +198,12 @@ export default function createPlugin(host) {
   function parseBookList(html) {
     const items = [];
     const seen = new Set();
-    const anchor = /<a\b[^>]*href="\/\/m\.qidian\.com\/(?:book|chapter)\/(\d+)(?:\/\d+)?\/"[^>]*>([\s\S]*?)<\/a>/g;
+    const anchor = /<a\b[^>]*href="(?:https?:)?\/\/(?:m|www)\.qidian\.com\/(?:book|chapter)\/(\d+)(?:\/\d+)?\/?"[^>]*>([\s\S]*?)<\/a>|<a\b[^>]*href="\/(?:book|chapter)\/(\d+)(?:\/\d+)?\/?"[^>]*>([\s\S]*?)<\/a>/g;
     let match;
     while ((match = anchor.exec(html)) !== null) {
-      const bid = match[1];
+      const bid = match[1] || match[3];
       if (seen.has(bid)) continue;
-      const inner = match[2];
+      const inner = match[2] ?? match[4] ?? '';
       const h2 = inner.match(/<h2[^>]*>([\s\S]*?)<\/h2>/);
       const titleAttr = match[0].match(/\btitle="([^"]*)"/);
       const title = cleanTitle(h2 ? h2[1] : (titleAttr ? titleAttr[1] : ''));
@@ -423,15 +424,17 @@ export default function createPlugin(host) {
   // the host jar: if the stored one is definitively logged out and the
   // jar differs, verify the jar and persist it.
   async function fetchProfileWithFallback(input) {
-    const candidates = await cookieCandidates();
-    if (!candidates.length) return fetchProfile(input, '');
+    // '' first = no manual Cookie header, host jar attaches itself.
+    const candidates = ['', ...(await cookieCandidates())];
     let lastError = null;
     let sawDefinitiveOut = false;
     for (const cookie of candidates) {
       try {
         const profile = await fetchProfile(input, cookie);
         if (profile.loggedIn) {
-          try { await host.storage?.set(COOKIE_KEY, cookie); } catch { /* ignore */ }
+          if (cookie) {
+            try { await host.storage?.set(COOKIE_KEY, cookie); } catch { /* ignore */ }
+          }
           return profile;
         }
         sawDefinitiveOut = true;
@@ -443,16 +446,44 @@ export default function createPlugin(host) {
     return {loggedIn: false};
   }
 
+  // 书架页是 /bookshelf/my/（我的书架）；/bookshelf/history/ 是最近阅读，
+  // 旧版只读 history 且手动带 Cookie 头挡住宿主罐附带 HttpOnly ywkey，
+  // 真机读不到书架。现两页都试、每页先不带手动 Cookie 头靠罐附带，
+  // 再试手动候选；失败文案分清未登录/验证/解析。
   async function loadShelf(input) {
-    const {body, url} = await fetchPage(input, '/bookshelf/history/');
-    if (/passport\.(?:qidian|yuewen)\.com/.test(url)) {
-      throw host.error('AUTH_REQUIRED', '未登录起点账号，点插件「登录」网页登录后可看书架');
+    const candidates = ['', ...(await cookieCandidates())];
+    let sawLoginGuide = false;
+    let lastError = null;
+    for (const path of ['/bookshelf/my/', '/bookshelf/history/']) {
+      for (const cookie of candidates) {
+        let result;
+        try {
+          result = await fetchPage(input, path, cookie);
+        } catch (error) {
+          lastError = error;
+          continue;
+        }
+        if (/passport\.(?:qidian|yuewen)\.com/.test(result.url)
+          || /mobile\/login/.test(result.url)) {
+          sawLoginGuide = true;
+          continue;
+        }
+        const items = parseBookList(result.body);
+        if (items.length) return items;
+        if (/请登录|立即登录|登录后|未登录/.test(result.body)) {
+          sawLoginGuide = true;
+        }
+      }
     }
-    const items = parseBookList(body);
-    if (!items.length && /请登录|立即登录|登录后/.test(body)) {
-      throw host.error('AUTH_REQUIRED', '未登录起点账号，点插件「登录」网页登录后可看书架');
+    if (sawLoginGuide) {
+      throw host.error('AUTH_REQUIRED',
+        '没读到起点书架：站点判定未登录。点插件「登录」重新网页登录起点账号后，'
+        + '再点「读取登录状态」确认已登录，然后看书架；若登录状态已确认仍读不到，'
+        + '是宿主会话罐没把登录 cookie 附带上（已向 Orbis 提 issue #2），截图反馈。');
     }
-    return items;
+    if (lastError) throw lastError;
+    throw host.error('PARSE_ERROR',
+      '没解析到起点书架：页面打开了但没有书籍列表，起点页面可能改版，截图反馈。');
   }
 
   async function latestImpl(input) {
@@ -620,7 +651,9 @@ export default function createPlugin(host) {
 
     async accountCollections(input) {
       let items = [];
-      try { items = await loadShelf(input); } catch { items = []; }
+      let shelfError = '';
+      try { items = await loadShelf(input); }
+      catch (error) { shelfError = text(error?.message || error, 120); }
       return {
         collections: [{
           id: 'qidian-shelf', title: '起点书架', kind: 'shelf',
@@ -628,7 +661,8 @@ export default function createPlugin(host) {
           containsItem: input?.itemId
             ? items.some((item) => item.id === text(input.itemId))
             : undefined,
-          subtitle: items.length ? '书架共 ' + items.length + ' 本' : '登录后显示书架本数',
+          subtitle: items.length ? '书架共 ' + items.length + ' 本'
+            : (shelfError || '登录后显示书架本数'),
         }],
         canCreate: false,
       };

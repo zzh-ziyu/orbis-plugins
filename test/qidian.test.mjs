@@ -87,7 +87,11 @@ function mockHost({loggedIn = false, profileBody = null, networkDown = false, ja
           : page('<html>登录</html>', 'https://passport.qidian.com/mobile/login?appid=13');
       }
       if (url.includes('/bookshelf/')) {
-        return loggedIn ? page(RANK_HTML) : page('<p>请登录后查看书架</p>');
+        // Shelf cards may use relative links; jar-attached requests
+        // arrive with no manual Cookie header.
+        const shelfHtml = RANK_HTML.replace('//m.qidian.com/book/', '/book/');
+        const authed = loggedIn || headers.Cookie?.includes('ywkey=good');
+        return authed ? page(shelfHtml) : page('<p>请登录后查看书架</p>');
       }
       return {status: 404, headers: {}, body: '', url};
     },
@@ -178,6 +182,8 @@ test('profile and library reflect login state', async () => {
     {loggedIn: true, nickname: '测试书友'});
   const shelf = await plugin.library({page: 1});
   assert.equal(shelf.items[0].id, '1035420986');
+  // 我的书架 page is tried before 最近阅读.
+  assert.ok(host.calls.some((c) => c.url.includes('/bookshelf/my/')));
   const collections = await plugin.accountCollections(
     {media: 'novel', itemId: '1035420986'});
   assert.equal(collections.collections[0].count, 1);

@@ -41,6 +41,13 @@ function mockHost({cookie = '', profileDown = false} = {}) {
         const payload = JSON.parse(body);
         const {module, method: m, param} = payload.req;
         const wrap = (data, code = 0) => json({code: 0, req: {code, data}});
+        if (module === 'music.srfDissInfo.aiDissInfo') {
+          // Logged-out shape verified live: code 80120, empty songlist.
+          if (!headers.Cookie?.includes('qm_keyst=TESTKEY')) {
+            return wrap({dirinfo: {id: 0, title: ''}, songlist: []}, 80120);
+          }
+          return wrap({dirinfo: {id: 1, title: '每日30首'}, songlist: [song]});
+        }
         if (module === 'playlist.PlayListPlazaServer') {
           return wrap({total: 1, v_playlist: [{
             tid: 7707261125, title: '甜度爆表', song_cnt: 66, desc: '甜系说唱',
@@ -131,10 +138,16 @@ test('qqmusic: browse/search/detail/chapters/resolve/lyrics', async () => {
   const plugin = createPlugin(host);
   validateMethods(plugin, manifest);
 
+  // Discovery defaults to 每日30首; logged out falls back to 飙升榜 songs.
   const latest = await plugin.latest({page: 1});
   validateResult('latest', latest, manifest, {page: 1});
-  assert.equal(latest.items[0].id, 'playlist:7707261125');
+  assert.equal(latest.items[0].id, 'song:' + song.mid);
+  assert.match(latest.items[0].subtitle, /每日30首/);
   assert.match(latest.items[0].cover.url, /^https:/);
+  assert.deepEqual(await plugin.latest({page: 2}), {items: [], nextPage: null});
+
+  const plaza = await plugin.latest({page: 1, filter: {channel: ['playlist']}});
+  assert.equal(plaza.items[0].id, 'playlist:7707261125');
 
   const tops = await plugin.latest({page: 1, filter: {channel: ['toplist']}});
   assert.equal(tops.items[0].id, 'toplist:62');
@@ -201,6 +214,12 @@ test('qqmusic: logged-in profile and library via cookie', async () => {
 
   const account = await plugin.accountProfile({});
   assert.equal(account.signedIn, true);
+
+  // Logged in: discovery is the account's own daily 30.
+  const daily = await plugin.latest({page: 1});
+  assert.equal(daily.items[0].id, 'song:' + song.mid);
+  assert.match(daily.items[0].subtitle, /^每日30首/);
+  assert.doesNotMatch(daily.items[0].subtitle, /飙升榜/);
 
   const library = await plugin.library({page: 1});
   validateResult('library', library, manifest, {page: 1});
