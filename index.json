@@ -115,7 +115,7 @@
       "id": "cn.zhang.orbis.huangguoai",
       "name": "黄果短剧",
       "mediaType": "video",
-      "version": "0.1.7",
+      "version": "0.1.8",
       "apiVersion": "0.1",
       "author": "Zhang",
       "description": "黄果短剧插件：最新、推荐、热播榜与分类/标签筛选，搜索、详情、选集，未登录即可播放（HLS）；点「登录」直接填黄果账号密码登录（Cookie 粘贴备选），登录后可看收藏与历史、检测登录状态。",
@@ -140,10 +140,10 @@
           "https://cdn.jsdelivr.net/gh/zzh-ziyu/orbis-plugins@main/dist/cn.zhang.orbis.huangguoai.zip",
           "https://zzh-ziyu.github.io/orbis-plugins/dist/cn.zhang.orbis.huangguoai.zip"
         ],
-        "sha256": "d71c2dbb45cf8d77dc0ed746dc368850ecdd7e967e6c470f22588b9043663f15",
-        "size": 32634
+        "sha256": "9b4d74389a763b4d3af225a989f0c1f91d97eb43111ac7a90dd05e5d9f45c3cd",
+        "size": 35584
       },
-      "updatedAt": "2026-12-28T16:04:04Z"
+      "updatedAt": "2026-12-28T16:09:29Z"
     },
     {
       "id": "cn.zhang.orbis.novel-library",
@@ -259,5 +259,5 @@
       "updatedAt": "2026-12-28T15:40:07Z"
     }
   ],
-  "updatedAt": "2026-12-28T16:04:04Z"
+  "updatedAt": "2026-12-28T16:09:29Z"
 }

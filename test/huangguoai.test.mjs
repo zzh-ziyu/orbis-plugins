@@ -18,7 +18,8 @@ const LIST_ITEM = {
 };
 const ok = (data) => JSON.stringify({data, status: 1, msg: '', req_time: 1});
 
-function mockHost({loggedIn = false, networkDown = false} = {}) {
+function mockHost({loggedIn = false, networkDown = false,
+  manualCapture = false, manualDenied = false, jarNoAttach = false} = {}) {
   const store = new Map();
   const calls = [];
   const cleared = [];
@@ -40,14 +41,19 @@ function mockHost({loggedIn = false, networkDown = false} = {}) {
       },
       clear: async (origin) => { cleared.push(origin); jar = ''; jarAuthed = false; },
     },
-    request: async ({url, method = 'GET', headers = {}, body}) => {
-      calls.push({url, method, headers, body});
+    request: async ({url, method = 'GET', headers = {}, body, cookieMode}) => {
+      calls.push({url, method, headers, body, cookieMode});
       if (networkDown) throw new Error('socket hang up');
+      if (cookieMode === 'manual' && manualDenied) {
+        // Default sandbox: only isolated cookie mode is allowed.
+        throw Object.assign(new Error('默认沙箱模式仅支持 isolated Cookie 模式'),
+          {code: 'PERMISSION_DENIED'});
+      }
       const json = (payload, status = 200, setCookies) =>
         ({status, headers: {}, body: payload, url, setCookies});
       // Sandbox: manual Cookie header suppresses jar attachment.
       const authed = loggedIn
-        || /_LOGIN_=yes/.test(headers.Cookie || '')
+        || /_LOGIN_=yes|_USER_TOKEN_=tok123/.test(headers.Cookie || '')
         || (!headers.Cookie && jarAuthed);
       if (url.includes('/api/account/me')) {
         return authed
@@ -57,6 +63,19 @@ function mockHost({loggedIn = false, networkDown = false} = {}) {
       if (url.includes('/api/account/loginByPassword')) {
         const creds = JSON.parse(body || '{}');
         if (creds.username === 'tester' && creds.password === 'secret123') {
+          if (cookieMode === 'manual' && manualCapture) {
+            // Manual mode exposes Set-Cookie; jar is not seeded.
+            return json(ok({id: 42, nickname: '测试用户'}), 200, [
+              '_USER_TOKEN_=tok123; Path=/; HttpOnly; Max-Age=604800',
+              '_LOGIN_=yes; Path=/; Max-Age=604800',
+            ]);
+          }
+          if (jarNoAttach) {
+            // Host ingested into the jar but never auto-attaches
+            // (0.1.7 device symptom); cookies.get exposes the string.
+            jar = '_LOGIN_=yes; _USER_TOKEN_=tok123'; jarAuthed = false;
+            return json(ok({id: 42, nickname: '测试用户'}), 200, []);
+          }
           // Host ingests Set-Cookie into the jar; plugin sees none
           // of it (setCookies stripped in default sandbox).
           jar = '_LOGIN_=yes'; jarAuthed = true;
@@ -279,6 +298,55 @@ test('username/password login verifies via host jar (sandbox regression)', async
   assert.equal(host.calls.at(-1).headers.Cookie, undefined);
   assert.deepEqual(await plugin.profile({}),
     {loggedIn: true, nickname: '测试用户'});
+});
+
+test('password login captures Set-Cookie via manual mode (0.1.7 jar regression)', async () => {
+  // 0.1.7 device: credentials correct but the isolated jar never
+  // confirmed the login; body carries no token. Manual cookie mode
+  // exposes Set-Cookie so the HttpOnly token is captured directly,
+  // stored, and seeded back into the jar.
+  const host = mockHost({manualCapture: true});
+  const plugin = createPlugin(host);
+  const good = await plugin.login({username: 'tester', password: 'secret123'});
+  assert.equal(good.loggedIn, true);
+  assert.equal(good.nickname, '测试用户');
+  validateResult('login', good, manifest);
+  assert.equal(host.store.get('huangguoai.cookie'),
+    '_USER_TOKEN_=tok123; _LOGIN_=yes');
+  const loginCalls = host.calls
+    .filter((c) => c.url.includes('/api/account/loginByPassword'));
+  assert.equal(loginCalls.length, 1);
+  assert.equal(loginCalls[0].cookieMode, 'manual');
+  // Later account calls send the stored session and succeed.
+  assert.deepEqual(await plugin.profile({}),
+    {loggedIn: true, nickname: '测试用户'});
+  // Wrong password in manual mode fails once, no isolated retry.
+  const host2 = mockHost({manualCapture: true});
+  await assert.rejects(
+    createPlugin(host2).login({username: 'tester', password: 'wrong'}),
+    (e) => e.code === 'AUTH_REQUIRED' && /账号或密码错误/.test(e.message));
+  assert.equal(host2.calls
+    .filter((c) => c.url.includes('/api/account/loginByPassword')).length, 1);
+});
+
+test('password login falls back to jar when sandbox rejects manual mode', async () => {
+  const host = mockHost({manualDenied: true});
+  const plugin = createPlugin(host);
+  const good = await plugin.login({username: 'tester', password: 'secret123'});
+  assert.equal(good.loggedIn, true);
+  const modes = host.calls
+    .filter((c) => c.url.includes('/api/account/loginByPassword'))
+    .map((c) => c.cookieMode);
+  assert.deepEqual(modes, ['manual', undefined]);
+});
+
+test('password login uses full jar string when jar never auto-attaches', async () => {
+  const host = mockHost({manualDenied: true, jarNoAttach: true});
+  const plugin = createPlugin(host);
+  const good = await plugin.login({username: 'tester', password: 'secret123'});
+  assert.equal(good.loggedIn, true);
+  assert.equal(host.store.get('huangguoai.cookie'),
+    '_LOGIN_=yes; _USER_TOKEN_=tok123');
 });
 
 test('login accepts host nested form shapes (vault form regression)', async () => {

@@ -1,4 +1,4 @@
-// 黄果短剧 (huangguoai) Orbis plugin. Version 0.1.7.
+// 黄果短剧 (huangguoai) Orbis plugin. Version 0.1.8.
 //
 // Site surface (verified 2026-12-28 against huangguoai.com, logged out):
 //   GET  /api/home/latest?page=N        最新 (20/页, data.total)
@@ -32,6 +32,13 @@
 // 显示笼统「来源未接受登录资料」。修法: 登录后不带 Cookie 头靠罐
 // 自动附带验 me; 失败一律 throw host.error 带具体原因 (同 Emby);
 // 手动 Cookie 只用于粘贴的完整 cookie。logout 清存储+罐并墓碑屏蔽。
+// 0.1.7 真机: 账号密码正确但罐里没确认到登录——真机宿主没有把
+// loginByPassword 响应的 Set-Cookie 收进罐 (或收了不附带), 响应体
+// 也不带 token (前端代码确认: 会话只靠 HttpOnly cookie)。0.1.8
+// 登录先试 cookieMode:'manual' 直接拿 response.setCookies, 把
+// _USER_TOKEN_/_LOGIN_ 种回罐并存为手动会话; 沙箱拒绝 manual
+// (PERMISSION_DENIED) 或 setCookies 被剥时, 再走隔离罐老路, 罐
+// 验证失败再读 cookies.get 的完整串手动验。
 /** @param {import('../../../orbis-connector-starter/sdk/fanfan.d.ts').Host} host */
 export default function createPlugin(host) {
   const BASE = 'https://huangguoai.com';
@@ -139,7 +146,7 @@ export default function createPlugin(host) {
       return apiOnce(path, {...options, cookie: 'jar'});
     }
   }
-  async function apiOnce(path, {method = 'GET', body, cookie} = {}) {
+  async function apiOnce(path, {method = 'GET', body, cookie, cookieMode} = {}) {
     const session = (typeof cookie === 'string' && cookie !== 'jar')
       ? cookie : '';
     let response;
@@ -157,9 +164,14 @@ export default function createPlugin(host) {
           ...(session ? {Cookie: session} : {}),
         },
         ...(body !== undefined ? {body: JSON.stringify(body)} : {}),
+        ...(cookieMode ? {cookieMode} : {}),
         maxBytes: 8 * 1024 * 1024,
       });
     } catch (error) {
+      // Host-coded errors (e.g. PERMISSION_DENIED when the sandbox
+      // rejects cookieMode:'manual') must keep their code so callers
+      // can fall back; only uncoded failures are network errors.
+      if (error?.code) throw error;
       throw host.error('NETWORK_ERROR',
         '连不上黄果短剧：' + text(error?.message || error, 200));
     }
@@ -426,25 +438,78 @@ export default function createPlugin(host) {
         throw host.error('BAD_INPUT', '账号和密码要一起填');
       }
       if (username && password) {
-        let result;
+        const loginOnce = async (options) => {
+          try {
+            return await api('/api/account/loginByPassword', {
+              method: 'POST', cookie: 'jar',
+              body: {username, password}, ...options,
+            });
+          } catch (error) {
+            if (error?.code === 'SOURCE_ERROR' || error?.code === 'NOT_FOUND') {
+              throw host.error('AUTH_REQUIRED', '登录失败：' + error.message);
+            }
+            if (error?.code === 'NETWORK_ERROR') {
+              throw host.error('NETWORK_ERROR',
+                '登录失败：网络错误，连不上黄果，请检查网络后重试');
+            }
+            throw error;
+          }
+        };
+        const setCookieLines = (result) => [
+          ...(Array.isArray(result?.response?.setCookies)
+            ? result.response.setCookies : []),
+          ...[].concat(result?.response?.headers?.['set-cookie']
+            || result?.response?.headers?.['Set-Cookie'] || []),
+        ].map((line) => String(line)).filter((line) => line.includes('='));
+        const pairsOf = (lines) => lines
+          .map((line) => text(line.split(';')[0]))
+          .filter((pair) => pair.includes('='))
+          .join('; ');
+        // A captured session cookie is the durable carrier: store it
+        // for manual sends and seed the jar so jar-first checks agree.
+        const acceptSession = async (session, lines) => {
+          const profile = await checkProfile(session);
+          if (!profile.loggedIn) return null;
+          try { await host.storage?.set(COOKIE_KEY, session); } catch { /* ignore */ }
+          for (const line of lines || [session]) {
+            try { await host.cookies?.set(BASE + '/', line); } catch { /* ignore */ }
+          }
+          await saveLoggedOut([]);
+          return {
+            loggedIn: true, success: true, nickname: profile.nickname,
+            message: '已登录黄果账号', session: {cookie: session},
+          };
+        };
+
+        // Route 1 (0.1.8): cookieMode:'manual' exposes the login
+        // response's Set-Cookie lines, so the HttpOnly token can be
+        // captured directly. On device (0.1.7) the isolated jar never
+        // confirmed the login, and the body carries no token (site
+        // frontend: session is the HttpOnly cookie only). Sandbox
+        // hosts reject manual mode with PERMISSION_DENIED — that, or
+        // stripped setCookies, falls through to the jar route. Wrong
+        // credentials throw before any retry, so no double login.
+        let manualResult = null;
         try {
-          result = await api('/api/account/loginByPassword', {
-            method: 'POST', cookie: 'jar',
-            body: {username, password},
-          });
+          manualResult = await loginOnce({cookieMode: 'manual'});
         } catch (error) {
-          if (error?.code === 'SOURCE_ERROR' || error?.code === 'NOT_FOUND') {
-            throw host.error('AUTH_REQUIRED', '登录失败：' + error.message);
-          }
-          if (error?.code === 'NETWORK_ERROR') {
-            throw host.error('NETWORK_ERROR',
-              '登录失败：网络错误，连不上黄果，请检查网络后重试');
-          }
-          throw error;
+          if (error?.code !== 'PERMISSION_DENIED'
+            && error?.code !== 'UNSUPPORTED_METHOD') throw error;
         }
-        // 接口已通过。默认沙箱不透传 Set-Cookie, 会话已进宿主隔离罐:
-        // 不带 Cookie 头验 me, 宿主自动附带罐里的 HttpOnly token。
-        // (旧版手动带可见标记 cookie 验, 把罐挡掉恒 401。)
+        if (manualResult) {
+          const lines = setCookieLines(manualResult);
+          const session = pairsOf(lines);
+          if (session.includes('_USER_TOKEN_=')) {
+            const accepted = await acceptSession(session, lines);
+            if (accepted) return accepted;
+          }
+        }
+
+        // Route 2: isolated jar. Login again (the manual attempt did
+        // not seed the jar), then verify me with no manual Cookie
+        // header so the jar's token attaches. (Hand-sending the
+        // visible _LOGIN_ marker suppresses attachment — 0.1.6 bug.)
+        const result = await loginOnce({});
         const jarProfile = await checkProfile('jar');
         if (jarProfile.loggedIn) {
           // Jar is the session now; drop any stale pasted cookie so
@@ -456,38 +521,25 @@ export default function createPlugin(host) {
             message: '已登录黄果账号',
           };
         }
-        // Unrestricted hosts may expose Set-Cookie / a body token
-        // instead of jar attachment; try those manually.
-        const rawSetCookies = [
-          ...(Array.isArray(result.response?.setCookies)
-            ? result.response.setCookies : []),
-          ...[].concat(result.response?.headers?.['set-cookie']
-            || result.response?.headers?.['Set-Cookie'] || []),
-        ];
-        const fromHeaders = rawSetCookies
-          .map((line) => text(String(line).split(';')[0]))
-          .filter((pair) => pair.includes('='))
-          .join('; ');
+        // Route 3: whatever cookie material is reachable — response
+        // headers/body token on unrestricted hosts, or the full jar
+        // string via cookies.get if the host ingested but does not
+        // auto-attach. Only a string carrying _USER_TOKEN_ can work;
+        // the _LOGIN_ marker alone never authenticates.
         const dataToken = text(result.data?.token
           || result.data?.access_token || result.data?.accessToken
           || result.data?.session || result.data?._USER_TOKEN_);
         const candidates = [...new Set([
-          fromHeaders,
+          pairsOf(setCookieLines(result)),
           dataToken ? '_USER_TOKEN_=' + dataToken : '',
-        ].filter(Boolean))];
+          await rawJarCookie(),
+        ].filter((session) => session.includes('_USER_TOKEN_=')))];
         for (const session of candidates) {
-          const profile = await checkProfile(session);
-          if (profile.loggedIn) {
-            try { await host.storage?.set(COOKIE_KEY, session); } catch { /* ignore */ }
-            await saveLoggedOut([]);
-            return {
-              loggedIn: true, success: true, nickname: profile.nickname,
-              message: '已登录黄果账号', session: {cookie: session},
-            };
-          }
+          const accepted = await acceptSession(session);
+          if (accepted) return accepted;
         }
         throw host.error('AUTH_REQUIRED',
-          '账号密码正确，但宿主会话罐里没确认到登录（站点判定未登录），请截图反馈');
+          '账号密码正确，但没拿到登录会话（手动抓取与宿主会话罐都没确认到，站点判定未登录），请截图反馈');
       }
       if (cookie) {
         const profile = await checkProfile(cookie);
