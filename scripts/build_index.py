@@ -25,7 +25,7 @@ MIRROR_BASES = [
     "https://cdn.jsdelivr.net/gh/zzh-ziyu/orbis-plugins@main/",
     "https://zzh-ziyu.github.io/orbis-plugins/",
 ]
-INDEX_NAME = "Zhang 的 Orbis 插件"
+INDEX_NAME = "Ziyu 的插件"
 INDEX_DESCRIPTION = "个人 Orbis 连接器订阅目录。插件只提供连接逻辑，不含书籍与令牌；私有书库仍保持私有。"
 
 

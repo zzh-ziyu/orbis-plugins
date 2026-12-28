@@ -1,6 +1,6 @@
 {
   "apiVersion": "0.1",
-  "author": "Zhang",
+  "author": "Ziyu",
   "baseUrl": "https://www.alicesw.com",
   "description": "爱丽丝书屋全站插件：热度周榜发现、浏览、搜索、分类与标签、章节阅读。点「登录」按引导粘贴令牌后可看书架、读登录后章节。默认永久地址 alicesw.com，可切镜像或填自定义域名（仅已声明模式）。",
   "entry": "index.js",
