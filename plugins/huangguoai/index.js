@@ -1,4 +1,4 @@
-// 黄果短剧 (huangguoai) Orbis plugin. Version 0.1.0.
+// 黄果短剧 (huangguoai) Orbis plugin. Version 0.1.1.
 //
 // Site surface (verified 2026-12-28 against huangguoai.com, logged out):
 //   GET  /api/home/latest?page=N        最新 (20/页, data.total)
@@ -22,8 +22,9 @@
 // 插件统一去签名保持 URL 稳定。
 //
 // Login: 站点登录是首页弹窗 (无独立登录页, /login/ 跳回首页), token 在
-// HttpOnly cookie 里, 可见标记 cookie 为 _LOGIN_。loginUi 给首页网页登录
-// + captureWebCookies (requiredCookies: _LOGIN_), 另给账号密码字段直连
+// HttpOnly cookie _USER_TOKEN_ 里, 可见标记 cookie 为 _LOGIN_。宿主只捕获
+// requiredCookies 声明过的 cookie, 两个都必须声明 (只声明标记会丢 token,
+// 真机实测个人中心已登录但插件确认不了)。loginUi 给首页网页登录, 另给账号密码字段直连
 // loginByPassword、Cookie 粘贴备选。登录成功与否以 /api/account/me
 // 实测为准, 不假阳性。logout 清存储+cookie 罐并墓碑屏蔽旧 cookie 指纹,
 // 参照 QQ音乐/起点修版口径。
@@ -166,7 +167,13 @@ export default function createPlugin(host) {
     const url = cover.startsWith('http') ? cover
       : PIC + (cover.startsWith('/') ? cover : '/' + cover);
     // Signed auth_key expires; the unsigned cover URL works (verified).
-    return {url: url.split('?')[0]};
+    // Bytes are AES-128-CBC encrypted; decodeImage below returns the
+    // plain image. mimeType/Referer help the host route it as an image.
+    return {
+      url: url.split('?')[0],
+      mimeType: 'image/jpeg',
+      headers: {Referer: BASE + '/'},
+    };
   }
   function toItem(row) {
     const id = text(row?.id ?? row?.video_id);
@@ -260,10 +267,42 @@ export default function createPlugin(host) {
       throw error;
     }
     const user = (data && typeof data === 'object' && !Array.isArray(data))
-      ? (data.user && typeof data.user === 'object' ? data.user : data) : {};
+      ? (data.user && typeof data.user === 'object' ? data.user
+        : data.account && typeof data.account === 'object' ? data.account
+        : data) : {};
     const nickname = text(user.nickname || user.name || user.username
-      || user.user_name || user.nick);
+      || user.user_name || user.nick || user.display_name);
+    const hasIdentity = Boolean(nickname || user.id || user.uid
+      || user.user_id || user.account_id);
+    // status 1 with an empty payload is not positive evidence.
+    if (!hasIdentity) return {loggedIn: false};
     return {loggedIn: true, nickname: nickname || '黄果账号'};
+  }
+
+  // Stored cookie first, but a stale stored value must not shadow a
+  // fresh web-login capture in the host jar: if the stored one fails
+  // auth and the jar differs, verify the jar and persist it.
+  async function checkProfileWithFallback() {
+    const stored = await storedCookie();
+    const jar = await jarCookie();
+    const first = stored || jar;
+    if (!first) return {loggedIn: false};
+    const profile = await checkProfile(first);
+    if (profile.loggedIn) {
+      if (first === jar && jar && jar !== stored) {
+        try { await host.storage?.set(COOKIE_KEY, jar); } catch { /* ignore */ }
+      }
+      return profile;
+    }
+    if (stored && jar && jar !== stored) {
+      const jarProfile = await checkProfile(jar);
+      if (jarProfile.loggedIn) {
+        try { await host.storage?.set(COOKIE_KEY, jar); } catch { /* ignore */ }
+        await saveLoggedOut([]);
+        return jarProfile;
+      }
+    }
+    return profile;
   }
 
   async function loadCollection(kind, page) {
@@ -290,7 +329,7 @@ export default function createPlugin(host) {
         // Site login is a modal on the homepage; /login/ redirects home.
         webLoginUrl: BASE + '/',
         captureWebCookies: true,
-        requiredCookies: ['_LOGIN_'],
+        requiredCookies: ['_USER_TOKEN_', '_LOGIN_'],
         cookieProbeUrls: [BASE + '/'],
         fields: [
           {key: 'username', label: '账号', type: 'text'},
@@ -373,9 +412,13 @@ export default function createPlugin(host) {
       if (!profile.loggedIn) {
         return {loggedIn: false, message: '网页登录状态已失效，请重新登录黄果账号'};
       }
+      // Persist the captured session so profile/collections keep working
+      // even if the host jar is later cleared.
+      try { await host.storage?.set(COOKIE_KEY, jar); } catch { /* ignore */ }
       await saveLoggedOut([]);
       return {
         loggedIn: true, nickname: profile.nickname, message: '已登录黄果账号',
+        session: {cookie: jar},
       };
     },
 
@@ -396,14 +439,14 @@ export default function createPlugin(host) {
     },
 
     async profile() {
-      const profile = await checkProfile();
+      const profile = await checkProfileWithFallback();
       return profile.loggedIn
         ? {loggedIn: true, nickname: profile.nickname}
         : {loggedIn: false};
     },
 
     async accountProfile() {
-      const profile = await checkProfile();
+      const profile = await checkProfileWithFallback();
       return profile.loggedIn
         ? {signedIn: true, displayName: profile.nickname}
         : {signedIn: false};
@@ -554,21 +597,47 @@ export default function createPlugin(host) {
 
     async decodeImage(input) {
       // Covers on pic.bnghgs.cn are AES-128-CBC encrypted (site's public
-      // frontend protocol, key/IV published in crypto-image-protocol.js);
-      // the host hands us the fetched bytes and we return the plain image.
-      const data = text(input?.dataBase64);
-      if (!data || !host.crypto?.aesDecrypt) return null;
-      const plain = await host.crypto.aesDecrypt({
-        mode: 'cbc',
-        key: 'f5d965df75336270', keyEncoding: 'utf8',
-        iv: '97b60394abc2fbe1', ivEncoding: 'utf8',
-        data, dataEncoding: 'base64', outputEncoding: 'base64',
-      });
+      // frontend protocol, key/IV published in crypto-image-protocol.js).
+      // The host may hand us the fetched bytes, or only the URL (cover
+      // path) — fetch the bytes ourselves in that case.
+      if (!host.crypto?.aesDecrypt) return null;
+      let data = text(input?.dataBase64).replace(/\s+/g, '');
+      if (!data && text(input?.url)) {
+        try {
+          const response = await host.request({
+            url: text(input.url),
+            headers: {Referer: BASE + '/'},
+            responseEncoding: 'base64',
+            maxBytes: 8 * 1024 * 1024,
+          });
+          if (response?.status === 200) {
+            data = text(response.body).replace(/\s+/g, '');
+          }
+        } catch { /* fall through to null */ }
+      }
+      if (!data) return null;
+      // Already a plain image: hand it back untouched.
+      const plainMime = data.startsWith('/9j/') ? 'image/jpeg'
+        : data.startsWith('iVBOR') ? 'image/png'
+        : data.startsWith('UklGR') ? 'image/webp'
+        : data.startsWith('R0lGOD') ? 'image/gif' : '';
+      if (plainMime) return {dataBase64: data, mimeType: plainMime};
+      let plain;
+      try {
+        plain = await host.crypto.aesDecrypt({
+          mode: 'cbc', padding: 'pkcs7',
+          key: 'f5d965df75336270', keyEncoding: 'utf8',
+          iv: '97b60394abc2fbe1', ivEncoding: 'utf8',
+          data, dataEncoding: 'base64', outputEncoding: 'base64',
+        });
+      } catch { return null; }
+      plain = text(plain).replace(/\s+/g, '');
       const mimeType = plain.startsWith('/9j/') ? 'image/jpeg'
         : plain.startsWith('iVBOR') ? 'image/png'
         : plain.startsWith('UklGR') ? 'image/webp'
-        : 'image/jpeg';
-      return {dataBase64: plain, mimeType};
+        : plain.startsWith('R0lGOD') ? 'image/gif' : '';
+      // Only claim success when the result really looks like an image.
+      return mimeType ? {dataBase64: plain, mimeType} : null;
     },
 
     async mutateCollection() {

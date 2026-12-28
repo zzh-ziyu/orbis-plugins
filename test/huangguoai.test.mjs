@@ -127,7 +127,7 @@ test('settings empty; loginUi has web login, account fields, cookie fallback', a
   const ui = await plugin.loginUi();
   assert.equal(ui.webLoginUrl, 'https://huangguoai.com/');
   assert.equal(ui.captureWebCookies, true);
-  assert.deepEqual(ui.requiredCookies, ['_LOGIN_']);
+  assert.deepEqual(ui.requiredCookies, ['_USER_TOKEN_', '_LOGIN_']);
   assert.deepEqual(ui.fields.map((f) => f.key), ['username', 'password', 'cookie']);
 });
 
@@ -193,7 +193,9 @@ test('profile reflects login state; network error is distinct', async () => {
     {loggedIn: true, nickname: '测试用户'});
   assert.deepEqual(await plugin.accountProfile({}),
     {signedIn: true, displayName: '测试用户'});
-  await assert.rejects(createPlugin(mockHost({networkDown: true})).profile({}),
+  const down = mockHost({networkDown: true});
+  down.setJar('_LOGIN_=yes; _USER_TOKEN_=x');
+  await assert.rejects(createPlugin(down).profile({}),
     (error) => error.code === 'NETWORK_ERROR');
 });
 
@@ -288,4 +290,47 @@ test('library and collections require login, then report counts', async () => {
   assert.equal(collections.collections[0].count, 1);
   assert.equal(collections.collections[0].containsItem, true);
   assert.equal(collections.collections[1].title, '观看历史');
+});
+
+test('profile falls back to fresh jar when stored cookie is stale', async () => {
+  const host = mockHost();
+  host.store.set('huangguoai.cookie', '_LOGIN_=stale; _USER_TOKEN_=dead');
+  host.setJar('_LOGIN_=yes; _USER_TOKEN_=fresh');
+  const plugin = createPlugin(host);
+  assert.deepEqual(await plugin.profile({}),
+    {loggedIn: true, nickname: '测试用户'});
+  // Fresh jar session persisted for later calls.
+  assert.equal(host.store.get('huangguoai.cookie'),
+    '_LOGIN_=yes; _USER_TOKEN_=fresh');
+});
+
+test('decodeImage fetches by url when host passes no bytes', async () => {
+  const {createCipheriv, createDecipheriv} = await import('node:crypto');
+  const jpeg = Buffer.concat([
+    Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(64, 9),
+    Buffer.from([0xff, 0xd9]),
+  ]);
+  const cipher = createCipheriv('aes-128-cbc',
+    Buffer.from('f5d965df75336270'), Buffer.from('97b60394abc2fbe1'));
+  const encrypted = Buffer.concat([cipher.update(jpeg), cipher.final()]);
+  const host = mockHost();
+  const baseRequest = host.request;
+  host.request = async (req) => req.url.includes('pic.bnghgs.cn')
+    ? {status: 200, headers: {}, body: encrypted.toString('base64'), url: req.url}
+    : baseRequest(req);
+  host.crypto = {
+    aesDecrypt: async ({key, iv, data}) => {
+      const decipher = createDecipheriv('aes-128-cbc',
+        Buffer.from(key), Buffer.from(iv));
+      return Buffer.concat([
+        decipher.update(Buffer.from(data, 'base64')), decipher.final(),
+      ]).toString('base64');
+    },
+  };
+  const plugin = createPlugin(host);
+  const result = await plugin.decodeImage(
+    {url: 'https://pic.bnghgs.cn/upload_01/a.jpg'});
+  assert.equal(result.mimeType, 'image/jpeg');
+  assert.equal(Buffer.from(result.dataBase64, 'base64').equals(jpeg), true);
+  validateResult('decodeImage', result, manifest);
 });
