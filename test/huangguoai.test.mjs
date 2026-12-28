@@ -256,6 +256,35 @@ test('username/password login stores session cookie from Set-Cookie', async () =
   assert.match(host.calls.at(-1).headers.Cookie, /_LOGIN_=yes/);
 });
 
+test('login accepts host nested form shapes (vault form regression)', async () => {
+  // 0.1.5 read only flat values.username; the real host credential
+  // form nests fields, so a filled form looked empty and the host
+  // reported 来源未接受登录资料.
+  for (const shape of [
+    {values: {username: 'tester', password: 'secret123'}},
+    {fields: {username: 'tester', password: 'secret123'}},
+    {data: {account: 'tester', password: 'secret123'}},
+    {credentials: {username: 'tester', password: 'secret123'}},
+    {'https://huangguoai.com': {username: 'tester', password: 'secret123'}},
+    {settings: {username: 'tester', password: 'secret123'}},
+  ]) {
+    const plugin = createPlugin(mockHost());
+    const result = await plugin.login(shape);
+    assert.equal(result.loggedIn, true, JSON.stringify(shape));
+    assert.equal(result.success, true);
+  }
+  // Cookie as name→value record.
+  const plugin = createPlugin(mockHost());
+  const byRecord = await plugin.login(
+    {values: {cookie: {_LOGIN_: 'yes', _USER_TOKEN_: 'abc'}}});
+  assert.equal(byRecord.loggedIn, true);
+  // Failure keeps a locatable message plus success:false.
+  const bad = await createPlugin(mockHost()).login(
+    {values: {username: 'tester', password: 'wrong'}});
+  assert.equal(bad.success, false);
+  assert.match(bad.message, /账号或密码错误/);
+});
+
 test('pasted cookie validated before storing; CRLF rejected', async () => {
   const host = mockHost();
   const plugin = createPlugin(host);

@@ -1,4 +1,4 @@
-// 黄果短剧 (huangguoai) Orbis plugin. Version 0.1.5.
+// 黄果短剧 (huangguoai) Orbis plugin. Version 0.1.6.
 //
 // Site surface (verified 2026-12-28 against huangguoai.com, logged out):
 //   GET  /api/home/latest?page=N        最新 (20/页, data.total)
@@ -338,6 +338,9 @@ export default function createPlugin(host) {
       // 替代网页入口——带 webLoginUrl 时宿主先开网页、表单藏在「手动登录」
       // 后面, 且网页捕获真机确认不了。只给表单, 登录页直接显示账号密码。
       return {
+        // Scope the credential vault to the site origin only, so the
+        // host login-domain picker does not offer the cover CDN.
+        origin: BASE,
         fields: [
           {key: 'username', label: '黄果账号', type: 'text'},
           {key: 'password', label: '黄果密码', type: 'password', secret: true},
@@ -349,15 +352,43 @@ export default function createPlugin(host) {
       };
     },
 
-    async login(values) {
-      const cookie = text(values?.cookie);
-      const username = text(values?.username);
-      const password = String(values?.password ?? '');
+    async login(input) {
+      // Host form shapes (real device, 0.1.5): the credential-vault
+      // form does not pass fields flat at the top level — they arrive
+      // nested (values / fields / data / credentials, possibly under
+      // the login origin or settings), same as Emby/爱丽丝 handle.
+      // Reading only values.username saw an empty form and the host
+      // reported 「来源未接受登录资料」. Top level wins over nested.
+      const root = (input && typeof input === 'object') ? input : {};
+      const layers = [root, root.values, root.fields, root.data,
+        root.credentials, root.input, root[BASE], root[BASE + '/'],
+        root.huangguoai, root['huangguoai.com']]
+        .filter((layer) => layer && typeof layer === 'object'
+          && !Array.isArray(layer));
+      const pick = (...keys) => {
+        for (const layer of layers) {
+          for (const key of keys) {
+            const value = layer[key] ?? layer.settings?.[key];
+            if (typeof value === 'string' && value.trim()) return value;
+            if (value && typeof value === 'object' && !Array.isArray(value)) {
+              // Cookie may arrive as a name→value record.
+              const joined = Object.entries(value)
+                .filter(([, v]) => typeof v === 'string' && v)
+                .map(([k, v]) => k + '=' + v).join('; ');
+              if (joined) return joined;
+            }
+          }
+        }
+        return '';
+      };
+      const cookie = text(pick('cookie', 'cookies'));
+      const username = text(pick('username', 'account', 'user'));
+      const password = pick('password');
       if (cookie && /[\r\n]/.test(cookie)) {
-        return {loggedIn: false, message: 'Cookie 格式不对：不要带换行，请重新复制'};
+        return {loggedIn: false, success: false, message: 'Cookie 格式不对：不要带换行，请重新复制'};
       }
       if ((username && !password) || (!username && password)) {
-        return {loggedIn: false, message: '账号和密码要一起填'};
+        return {loggedIn: false, success: false, message: '账号和密码要一起填'};
       }
       if (username && password) {
         let result;
@@ -368,20 +399,30 @@ export default function createPlugin(host) {
           });
         } catch (error) {
           if (error?.code === 'SOURCE_ERROR' || error?.code === 'NOT_FOUND') {
-            return {loggedIn: false, message: '登录失败：' + error.message};
+            return {loggedIn: false, success: false, message: '登录失败：' + error.message};
           }
           if (error?.code === 'NETWORK_ERROR') {
-            return {loggedIn: false, message: '登录失败：网络错误，连不上黄果，请检查网络后重试'};
+            return {loggedIn: false, success: false, message: '登录失败：网络错误，连不上黄果，请检查网络后重试'};
           }
           throw error;
         }
         // 接口已通过。会话在 Set-Cookie 的 HttpOnly _USER_TOKEN_ 里;
         // 宿主也可能把 Set-Cookie 收进 cookie 罐。逐个候选双验。
-        const fromHeaders = (result.response?.setCookies || [])
+        // Set-Cookie may surface as response.setCookies or a raw
+        // set-cookie header (string or array) depending on host build.
+        const rawSetCookies = [
+          ...(Array.isArray(result.response?.setCookies)
+            ? result.response.setCookies : []),
+          ...[].concat(result.response?.headers?.['set-cookie']
+            || result.response?.headers?.['Set-Cookie'] || []),
+        ];
+        const fromHeaders = rawSetCookies
           .map((line) => text(String(line).split(';')[0]))
           .filter((pair) => pair.includes('='))
           .join('; ');
-        const dataToken = text(result.data?.token || result.data?.access_token);
+        const dataToken = text(result.data?.token
+          || result.data?.access_token || result.data?.accessToken
+          || result.data?.session || result.data?._USER_TOKEN_);
         const candidates = [...new Set([
           fromHeaders,
           dataToken ? '_USER_TOKEN_=' + dataToken : '',
@@ -389,7 +430,7 @@ export default function createPlugin(host) {
         ].filter(Boolean))];
         if (!candidates.length) {
           return {
-            loggedIn: false,
+            loggedIn: false, success: false,
             message: '账号密码正确，但没拿到会话 Cookie（宿主未透传登录响应），请截图反馈',
           };
         }
@@ -399,7 +440,7 @@ export default function createPlugin(host) {
             try { await host.storage?.set(COOKIE_KEY, session); } catch { /* ignore */ }
             await saveLoggedOut([]);
             return {
-              loggedIn: true, nickname: profile.nickname,
+              loggedIn: true, success: true, nickname: profile.nickname,
               message: '已登录黄果账号', session: {cookie: session},
             };
           }
@@ -413,7 +454,7 @@ export default function createPlugin(host) {
         const profile = await checkProfile(cookie);
         if (!profile.loggedIn) {
           return {
-            loggedIn: false,
+            loggedIn: false, success: false,
             message: profile.reason === 'unauthorized'
               ? 'Cookie 已捕获但站点判定未登录（401），请重新复制新的 Cookie'
               : 'Cookie 验证没确认到账号信息，请重新复制新的 Cookie',
@@ -422,7 +463,7 @@ export default function createPlugin(host) {
         try { await host.storage?.set(COOKIE_KEY, cookie); } catch { /* ignore */ }
         await saveLoggedOut([]);
         return {
-          loggedIn: true, nickname: profile.nickname,
+          loggedIn: true, success: true, nickname: profile.nickname,
           message: '已登录黄果账号', session: {cookie},
         };
       }
@@ -443,7 +484,7 @@ export default function createPlugin(host) {
       try { await host.storage?.set(COOKIE_KEY, jar); } catch { /* ignore */ }
       await saveLoggedOut([]);
       return {
-        loggedIn: true, nickname: profile.nickname, message: '已登录黄果账号',
+        loggedIn: true, success: true, nickname: profile.nickname, message: '已登录黄果账号',
         session: {cookie: jar},
       };
     },
