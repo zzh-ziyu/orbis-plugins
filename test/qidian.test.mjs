@@ -46,7 +46,7 @@ const FREE_CHAPTER = `<main><div class="content mt-1.5em text-s-gray-900" data-v
 const VIP_CHAPTER = `<main><div class="content mt-1.5em lock-mask" data-v-f233f990>
 <p> 预览段落。</p></div></main><p class="_bottomText_1tze5_281">登录订阅本章: 10点</p>`;
 
-function mockHost({loggedIn = false, profileBody = null, networkDown = false} = {}) {
+function mockHost({loggedIn = false, profileBody = null, networkDown = false, jarCookie = ''} = {}) {
   const store = new Map();
   const calls = [];
   const cleared = [];
@@ -58,7 +58,10 @@ function mockHost({loggedIn = false, profileBody = null, networkDown = false} = 
       set: async (key, value) => { store.set(key, value); },
       remove: async (key) => { store.delete(key); },
     },
-    cookies: {clear: async (origin) => { cleared.push(origin); }},
+    cookies: {
+      get: async () => jarCookie,
+      clear: async (origin) => { cleared.push(origin); },
+    },
     request: async ({url, headers = {}}) => {
       calls.push({url, headers});
       if (networkDown) throw new Error('socket hang up');
@@ -72,6 +75,13 @@ function mockHost({loggedIn = false, profileBody = null, networkDown = false} = 
       if (url.includes('/book/1035420986/')) return page(DETAIL_HTML);
       if (url.endsWith('/user/')) {
         if (profileBody !== null) return page(profileBody);
+        if (headers.Cookie?.includes('ywkey=good')) {
+          return page('<script>{"nickName":"测试书友"}</script>');
+        }
+        if (headers.Cookie?.includes('ywkey=dead')) {
+          return page('<html>登录</html>',
+            'https://passport.qidian.com/mobile/login?appid=13');
+        }
         return loggedIn
           ? page('<script>{"nickName":"测试书友"}</script>')
           : page('<html>登录</html>', 'https://passport.qidian.com/mobile/login?appid=13');
@@ -95,6 +105,11 @@ test('settings is empty, cookie only on login page', async () => {
   const ui = await plugin.loginUi();
   assert.match(ui.webLoginUrl, /^https:\/\/passport\.qidian\.com\/mobile\/login/);
   assert.equal(ui.captureWebCookies, true);
+  // Host captures only declared names; ywkey/ywguid carry the login.
+  for (const name of ['ywkey', 'ywguid', '_csrfToken', 'e1', 'e2']) {
+    assert.ok(ui.requiredCookies.includes(name), name);
+  }
+  assert.ok(ui.cookieProbeUrls.some((u) => u.includes('passport.qidian.com')));
   assert.equal(ui.fields[0].key, 'cookie');
 });
 
@@ -209,4 +224,20 @@ test('profile: ambiguous page is not logged in; network error is distinct', asyn
   const down = createPlugin(mockHost({networkDown: true}));
   await assert.rejects(down.profile({}),
     (error) => error.code === 'NETWORK_ERROR');
+});
+
+test('stale stored cookie falls back to jar capture; logout tombstones jar', async () => {
+  const jar = 'ywkey=good; ywguid=guid-1';
+  const host = mockHost({jarCookie: jar});
+  host.store.set('qidian.cookie', 'ywkey=dead; ywguid=old');
+  const plugin = createPlugin(host);
+  assert.deepEqual(await plugin.profile({}),
+    {loggedIn: true, nickname: '测试书友'});
+  // Winning jar session persisted over the stale stored value.
+  assert.equal(host.store.get('qidian.cookie'), jar);
+
+  await plugin.logout();
+  // Jar still returns the same cookie in this mock; the tombstone must
+  // keep it from reading back as a live session.
+  assert.deepEqual(await plugin.profile({}), {loggedIn: false});
 });

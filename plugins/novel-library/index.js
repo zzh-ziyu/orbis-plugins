@@ -19,7 +19,7 @@ export default function createPlugin(host) {
 // the 1000 cap matches the SDK per-page item limit and keeps nextPage
 // semantics for larger libraries.
   const PAGE_SIZE = 1000;
-  const PLUGIN_VERSION = '0.3.11';
+  const PLUGIN_VERSION = '0.3.12';
   const TOKEN_KEY = 'novel-library.githubToken';
   const LOGGED_OUT_KEY = 'novel-library.loggedOutToken';
   const MEMO_TTL_MS = 600_000; // 10 minutes, same as the host-cache TTL below
@@ -901,7 +901,13 @@ export default function createPlugin(host) {
       return {
         webLoginUrl: 'https://github.com/login',
         captureWebCookies: true,
-        requiredCookies: ['user_session', '__Host-user_session_same_site'],
+        // Host captures only declared names: user_session is the auth
+        // cookie, _gh_sess/logged_in/dotcom_user ride along on github.com
+        // and some flows check them, so declare the full login set.
+        requiredCookies: [
+          'user_session', '__Host-user_session_same_site',
+          '_gh_sess', 'logged_in', 'dotcom_user',
+        ],
         requireAnyCookie: true,
         cookieProbeUrls: ['https://github.com/'],
         fields: [

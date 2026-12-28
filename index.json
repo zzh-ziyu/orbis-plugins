@@ -149,7 +149,7 @@
       "id": "cn.zhang.orbis.novel-library",
       "name": "我的小说库",
       "mediaType": "novel",
-      "version": "0.3.11",
+      "version": "0.3.12",
       "apiVersion": "0.1",
       "author": "Zhang",
       "description": "直连 GitHub 私有小说库仓库（catalog.json + 整本 TXT），插件内网页登录 GitHub 或填只读令牌，无需自建服务器。",
@@ -175,16 +175,16 @@
           "https://cdn.jsdelivr.net/gh/zzh-ziyu/orbis-plugins@main/dist/cn.zhang.orbis.novel-library.zip",
           "https://zzh-ziyu.github.io/orbis-plugins/dist/cn.zhang.orbis.novel-library.zip"
         ],
-        "sha256": "8cd75c8f5933c6abfdd2c3051558a6b2b39db0ee670d71cca3d4c269330650e8",
-        "size": 54785
+        "sha256": "34348805a07f70a9f898cea9539f3840ee166f68867880499bb025568c365008",
+        "size": 55071
       },
-      "updatedAt": "2026-12-28T01:02:15Z"
+      "updatedAt": "2026-12-28T15:36:36Z"
     },
     {
       "id": "cn.zhang.orbis.qidian",
       "name": "起点中文网",
       "mediaType": "novel",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "apiVersion": "0.1",
       "author": "Zhang",
       "description": "起点中文网插件（移动站 m.qidian.com）：发现页为月票榜等榜单，支持搜索、分类筛选、书籍详情、全量目录与免费章节阅读；点「登录」在插件内网页登录起点账号（cookie 自动捕获）后可读已订阅章节、看书架与登录状态，cookie 粘贴为备选。VIP 章未订阅时明确提示去起点订阅，不绕过付费。www.qidian.com 反爬较强，本插件只走移动站。",
@@ -196,6 +196,7 @@
         "network": {
           "origins": [
             "https://m.qidian.com",
+            "https://www.qidian.com",
             "https://passport.qidian.com",
             "https://passport.yuewen.com",
             "https://bookcover.yuewen.com",
@@ -210,16 +211,16 @@
           "https://cdn.jsdelivr.net/gh/zzh-ziyu/orbis-plugins@main/dist/cn.zhang.orbis.qidian.zip",
           "https://zzh-ziyu.github.io/orbis-plugins/dist/cn.zhang.orbis.qidian.zip"
         ],
-        "sha256": "d06dce05ce627a7f454d33976d0316f48f1629fba3e4738f0a58ffa3d0e2e661",
-        "size": 23518
+        "sha256": "b693cc06b3b9076bf1ee680fb1236970afc548980172830c7b4167db0323371d",
+        "size": 28173
       },
-      "updatedAt": "2026-12-28T01:02:15Z"
+      "updatedAt": "2026-12-28T15:36:36Z"
     },
     {
       "id": "cn.zhang.orbis.qqmusic",
       "name": "QQ音乐",
       "mediaType": "audio",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "apiVersion": "0.1",
       "author": "Zhang",
       "description": "QQ音乐插件：发现页推荐歌单与排行榜（飙升/热歌/新歌等），搜索歌曲/专辑/歌单/歌手，歌单/专辑/榜单曲目，歌词。免费歌曲未登录可播 128k/AAC 完整版；320k、无损与 VIP 歌曲需在插件内网页登录自己的 QQ音乐账号（VIP 需绿钻），拿不到播放地址会明确报错、不做假播放。登录 cookie 只存本机插件会话，不进仓库。",
@@ -252,11 +253,11 @@
           "https://cdn.jsdelivr.net/gh/zzh-ziyu/orbis-plugins@main/dist/cn.zhang.orbis.qqmusic.zip",
           "https://zzh-ziyu.github.io/orbis-plugins/dist/cn.zhang.orbis.qqmusic.zip"
         ],
-        "sha256": "48483fef7a2934df0d5f2d26ffd1766eea0a2d3be8043a64c780ce4858f58c86",
-        "size": 32826
+        "sha256": "5e013da462626c63e84a39d020af251c7093b41132466d297c3bf1e61ca88530",
+        "size": 36109
       },
-      "updatedAt": "2026-12-28T01:02:15Z"
+      "updatedAt": "2026-12-28T15:36:36Z"
     }
   ],
-  "updatedAt": "2026-12-28T15:31:48Z"
+  "updatedAt": "2026-12-28T15:36:36Z"
 }

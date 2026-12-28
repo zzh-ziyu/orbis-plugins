@@ -1,4 +1,4 @@
-// 起点中文网 (qidian) Orbis plugin. Version 0.1.0.
+// 起点中文网 (qidian) Orbis plugin. Version 0.1.2.
 //
 // Site surface (verified 2026-12-28 against m.qidian.com, logged out):
 //   GET /rank/{type}/                 SSR榜单, 20本/页 (pageNum被SSR忽略, 只出前20)
@@ -13,9 +13,12 @@
 // www.qidian.com 对脚本请求回 202 反爬页, 本插件只走移动站。
 //
 // Login: 起点认 cookie, loginUi 给 passport 登录页 + captureWebCookies,
-// 宿主隔离 cookie 罐自动带会话; 粘贴 cookie 为备选 (存 host.storage,
-// 请求时手动带 Cookie 头, 声明 account 后沙箱放行)。requiredCookies
-// 未实测 (无账号可验), 故不设, 登录成功与否以 profile() 实测为准。
+// 粘贴 cookie 为备选 (存 host.storage, 请求时手动带 Cookie 头, 声明
+// account 后沙箱放行)。宿主只捕获 requiredCookies 声明过的 cookie,
+// 起点登录态靠 ywkey/ywguid (公开资料与移动站前端一致), 另带
+// _csrfToken/e1/e2/newstatisticUUID/qdrs/qdgd 等站点 cookie, 必须
+// 全部声明, 否则网页登录后插件确认不了 (黄果/QQ音乐真机同病)。
+// 登录成功与否以 profile() 实测为准, 不假阳性。
 // VIP 章未订阅: read() 抛 VIP_REQUIRED 并提示去起点订阅, 不绕过付费。
 /** @param {import('../../../orbis-connector-starter/sdk/fanfan.d.ts').Host} host */
 export default function createPlugin(host) {
@@ -24,6 +27,7 @@ export default function createPlugin(host) {
     + '&autotime=30&source=m&version=1.0&ticket=1&needRegister=1&unionshow=0'
     + '&returnurl=' + encodeURIComponent(BASE + '/user/');
   const COOKIE_KEY = 'qidian.cookie';
+  const LOGGED_OUT_KEY = 'qidian.loggedOut';
   const CHAPTER_PAGE = 1000;
   const RANKS = {
     yuepiao: '月票榜', hotsales: '畅销榜', readindex: '阅读榜',
@@ -69,19 +73,90 @@ export default function createPlugin(host) {
     return id;
   }
 
-  // ---------- session (pasted cookie fallback) ----------
+  // ---------- session (stored paste + host jar web-login capture) ----------
+  // Logout tombstone: clearing the jar/storage may not stick on the
+  // host side, so remember fingerprints of the cookie(s) present at
+  // logout and ignore those exact values until an explicit login.
+  let loggedOutPrints = null;
+  function fingerprint(value) {
+    let hash = 0x811c9dc5;
+    for (let i = 0; i < value.length; i++) {
+      hash ^= value.charCodeAt(i);
+      hash = Math.imul(hash, 0x01000193);
+    }
+    return `${(hash >>> 0).toString(16)}.${value.length}`;
+  }
+  async function loadLoggedOut() {
+    if (loggedOutPrints !== null) return loggedOutPrints;
+    loggedOutPrints = [];
+    try {
+      const raw = await host.storage?.get(LOGGED_OUT_KEY);
+      const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
+      if (Array.isArray(parsed?.prints)) {
+        loggedOutPrints = parsed.prints.filter((v) => typeof v === 'string');
+      }
+    } catch { /* in-memory tombstone still applies */ }
+    return loggedOutPrints;
+  }
+  async function saveLoggedOut(prints) {
+    loggedOutPrints = prints;
+    try {
+      if (prints.length) {
+        await host.storage?.set(LOGGED_OUT_KEY, JSON.stringify({prints}));
+      } else if (typeof host.storage?.remove === 'function') {
+        await host.storage.remove(LOGGED_OUT_KEY);
+      } else {
+        await host.storage?.set(LOGGED_OUT_KEY, '');
+      }
+    } catch { /* in-memory tombstone still applies */ }
+  }
+  async function usableCookie(cookie) {
+    const clean = text(cookie);
+    // A cookie with CR/LF would break out of the Cookie header.
+    if (!clean || /[\r\n]/.test(clean)) return '';
+    const prints = await loadLoggedOut();
+    return prints.includes(fingerprint(clean)) ? '' : clean;
+  }
   async function pastedCookie() {
     try {
       const stored = await host.storage?.get(COOKIE_KEY);
-      const cookie = text(typeof stored === 'string' ? stored : '');
-      // A cookie with CR/LF would break out of the Cookie header.
-      return /[\r\n]/.test(cookie) ? '' : cookie;
+      return await usableCookie(typeof stored === 'string' ? stored : '');
     } catch { return ''; }
+  }
+  async function jarCookie() {
+    // Merge the jar across the site/passport scopes, first value wins.
+    const seen = new Map();
+    for (const origin of [BASE + '/', 'https://passport.qidian.com/',
+      'https://passport.yuewen.com/', 'https://www.qidian.com/']) {
+      try {
+        const raw = (await host.cookies?.get(origin)) || '';
+        for (const part of String(raw).split(';')) {
+          const i = part.indexOf('=');
+          if (i > 0) {
+            const name = part.slice(0, i).trim();
+            if (name && !seen.has(name)) seen.set(name, part.slice(i + 1).trim());
+          }
+        }
+      } catch { /* scope unavailable */ }
+    }
+    if (!seen.size) return '';
+    return usableCookie(
+      [...seen.entries()].map(([k, v]) => k + '=' + v).join('; '));
+  }
+  async function cookieCandidates() {
+    const out = [];
+    for (const cookie of [await pastedCookie(), await jarCookie()]) {
+      if (cookie && !out.includes(cookie)) out.push(cookie);
+    }
+    return out;
+  }
+  async function sessionCookie() {
+    return (await cookieCandidates())[0] || '';
   }
 
   async function fetchPage(input, path, cookieOverride) {
     const cookie = cookieOverride !== undefined
-      ? cookieOverride : await pastedCookie();
+      ? cookieOverride : await sessionCookie();
     let response;
     try {
       response = await host.request({
@@ -344,6 +419,30 @@ export default function createPlugin(host) {
       + '起点页面可能改版或触发了验证，请稍后重试');
   }
 
+  // A stale stored cookie must not shadow a fresh web-login capture in
+  // the host jar: if the stored one is definitively logged out and the
+  // jar differs, verify the jar and persist it.
+  async function fetchProfileWithFallback(input) {
+    const candidates = await cookieCandidates();
+    if (!candidates.length) return fetchProfile(input, '');
+    let lastError = null;
+    let sawDefinitiveOut = false;
+    for (const cookie of candidates) {
+      try {
+        const profile = await fetchProfile(input, cookie);
+        if (profile.loggedIn) {
+          try { await host.storage?.set(COOKIE_KEY, cookie); } catch { /* ignore */ }
+          return profile;
+        }
+        sawDefinitiveOut = true;
+      } catch (error) {
+        lastError = error;
+      }
+    }
+    if (lastError && !sawDefinitiveOut) throw lastError;
+    return {loggedIn: false};
+  }
+
   async function loadShelf(input) {
     const {body, url} = await fetchPage(input, '/bookshelf/history/');
     if (/passport\.(?:qidian|yuewen)\.com/.test(url)) {
@@ -377,7 +476,18 @@ export default function createPlugin(host) {
       return {
         webLoginUrl: LOGIN_URL,
         captureWebCookies: true,
-        cookieProbeUrls: [BASE + '/user/'],
+        // Host captures only declared names; ywkey/ywguid carry the
+        // login, the rest are site cookies the pages expect alongside.
+        // Subsets vary by login route, hence requireAnyCookie.
+        requiredCookies: [
+          'ywkey', 'ywguid', 'ywGuid', '_csrfToken',
+          'e1', 'e2', 'newstatisticUUID', 'qdrs', 'qdgd',
+        ],
+        requireAnyCookie: true,
+        cookieProbeUrls: [
+          BASE + '/user/', BASE + '/',
+          'https://passport.qidian.com/', 'https://www.qidian.com/',
+        ],
         fields: [{
           key: 'cookie', label: 'Cookie（备选）',
           type: 'password', secret: true,
@@ -401,20 +511,27 @@ export default function createPlugin(host) {
           return {loggedIn: false, message: 'Cookie 已失效，请重新网页登录或复制新的 Cookie'};
         }
         try { await host.storage?.set(COOKIE_KEY, cookie); } catch { /* ignore */ }
+        await saveLoggedOut([]);
         return {
           loggedIn: true,
           nickname: profile.nickname || '起点账号',
           message: '已登录起点账号',
         };
       }
-      const profile = await fetchProfile({});
+      const profile = await fetchProfileWithFallback({});
+      if (profile.loggedIn) await saveLoggedOut([]);
       return profile.loggedIn
         ? {loggedIn: true, nickname: profile.nickname || '起点账号', message: '已登录起点账号'}
         : {loggedIn: false, message: '还没有登录起点账号：请完成网页登录，或粘贴 Cookie'};
     },
 
     async logout() {
+      const prints = new Set(await loadLoggedOut());
+      for (const cookie of await cookieCandidates()) {
+        prints.add(fingerprint(cookie));
+      }
       try { await host.storage?.remove(COOKIE_KEY); } catch { /* ignore */ }
+      await saveLoggedOut([...prints]);
       // Clear the passport session too, not just the mobile site:
       // leaving passport cookies behind silently re-authenticates.
       for (const origin of [
@@ -429,14 +546,14 @@ export default function createPlugin(host) {
     },
 
     async profile(input) {
-      const profile = await fetchProfile(input);
+      const profile = await fetchProfileWithFallback(input);
       return profile.loggedIn
         ? {loggedIn: true, nickname: profile.nickname || '起点账号'}
         : {loggedIn: false};
     },
 
     async accountProfile(input) {
-      const profile = await fetchProfile(input);
+      const profile = await fetchProfileWithFallback(input);
       return profile.loggedIn
         ? {signedIn: true, displayName: profile.nickname || '起点账号'}
         : {signedIn: false};

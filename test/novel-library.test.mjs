@@ -108,8 +108,8 @@ function defaultHandler(state = {}) {
 
 const tokenSettings = { repo: 'someone/novel-library', branch: 'main', githubToken: 'mock-token-1' };
 
-test('manifest is 0.3.11 and declares the LFS media origin', () => {
-  assert.equal(manifest.version, '0.3.11');
+test('manifest is 0.3.12 and declares the LFS media origin', () => {
+  assert.equal(manifest.version, '0.3.12');
   assert.ok(manifest.permissions.network.origins.includes('https://media.githubusercontent.com'));
 });
 
@@ -121,6 +121,11 @@ test('settings are short with no token field; token lives on login page', async 
   assert.ok(items.every((item) => !item.description
     || item.description.length <= 30));
   const ui = await plugin.loginUi({settings: tokenSettings});
+  // Host captures only declared names; declare the full GitHub login set.
+  for (const name of ['user_session', '__Host-user_session_same_site',
+    '_gh_sess', 'logged_in', 'dotcom_user']) {
+    assert.ok(ui.requiredCookies.includes(name), name);
+  }
   assert.deepEqual(ui.fields.map((f) => f.key), ['githubToken']);
   assert.match(ui.tips, /未经真机验证/);
 });
@@ -253,7 +258,7 @@ test('switching tokens does not serve the previous identity cache', async () => 
   assert.equal(keys.length, 2);
   assert.notEqual(keys[0], keys[1]);
   for (const key of keys) {
-    assert.match(key, /:v0.3.11:/);
+    assert.match(key, /:v0.3.12:/);
     assert.doesNotMatch(key, /mock-token/);
   }
   const catalogCalls = host.calls.filter((call) => call.url.includes('/contents/catalog.json'));

@@ -178,7 +178,12 @@ test('qqmusic: browse/search/detail/chapters/resolve/lyrics', async () => {
 
   const ui = await plugin.loginUi();
   assert.equal(ui.captureWebCookies, true);
-  assert.ok(ui.requiredCookies.includes('qm_keyst'));
+  // Host captures only declared names; uin must be declared or the
+  // captured jar can never confirm login (device regression).
+  for (const name of ['uin', 'qqmusic_uin', 'p_uin', 'p_luin', 'skey',
+    'p_skey', 'qm_keyst', 'qqmusic_key', 'pt4_token']) {
+    assert.ok(ui.requiredCookies.includes(name), name);
+  }
 
   const profile = await plugin.profile({});
   assert.equal(profile.loggedIn, false);
@@ -250,4 +255,29 @@ test('qqmusic: logout suppresses the settings cookie until explicit login', asyn
   // CRLF cookie is rejected, not sent.
   const crlf = await plugin.login({cookie: 'uin=o1; qm_keyst=x\r\nInjected: 1'});
   assert.equal(crlf.loggedIn, false);
+});
+
+test('qqmusic: stale stored cookie falls back to fresh jar capture', async () => {
+  const jar = 'uin=o12345; qm_keyst=TESTKEY; p_skey=abc';
+  const host = mockHost({cookie: jar});
+  host.store.set('qqmusic.cookie', 'uin=o12345; qm_keyst=EXPIRED');
+  const plugin = createPlugin(host);
+  const profile = await plugin.profile({});
+  assert.equal(profile.loggedIn, true);
+  // Winning jar session is persisted over the stale stored value.
+  assert.equal(host.store.get('qqmusic.cookie'), jar);
+});
+
+test('qqmusic: p_uin-only cookie and creator uin format mismatch', async () => {
+  const pUin = createPlugin(mockHost(
+    {cookie: 'p_uin=o0012345; qm_keyst=TESTKEY; p_skey=abc'}));
+  assert.equal((await pUin.profile({})).loggedIn, true);
+
+  // creator.uin shape differs from cookie uin; code 0 + nickname is
+  // positive evidence and must not be vetoed by the mismatch.
+  const mismatch = createPlugin(mockHost(
+    {cookie: 'uin=o99999; qm_keyst=TESTKEY; p_skey=abc'}));
+  const profile = await mismatch.profile({});
+  assert.equal(profile.loggedIn, true);
+  assert.equal(profile.nickname, '测试用户');
 });

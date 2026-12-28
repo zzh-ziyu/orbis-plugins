@@ -24,6 +24,7 @@
     "network": {
       "origins": [
         "https://m.qidian.com",
+        "https://www.qidian.com",
         "https://passport.qidian.com",
         "https://passport.yuewen.com",
         "https://bookcover.yuewen.com",
@@ -31,5 +32,5 @@
       ]
     }
   },
-  "version": "0.1.1"
+  "version": "0.1.2"
 }

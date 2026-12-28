@@ -15,6 +15,13 @@
 //   main search returns nothing, so it still yields results anywhere.
 // No cookie/token is bundled; login state lives in the host session jar or
 // the user's own settings, never in this repository.
+//
+// Web-login capture: the host only captures cookies named in
+// requiredCookies. checkProfile needs the uin cookie as well as the key
+// cookies, so every login cookie name must be declared (uin/qqmusic_uin/
+// p_uin/p_luin, skey/p_skey, qm_keyst/qqmusic_key, pt4_token, plus the
+// WeChat-login markers) — declaring only qm_keyst/qqmusic_key left the
+// jar without a uin and login could never be confirmed on device.
 /** @param {import('../../../orbis-connector-starter/sdk/fanfan.d.ts').Host} host */
 export default function createPlugin(host) {
   const PAGE_SIZE = 30;
@@ -102,9 +109,25 @@ export default function createPlugin(host) {
     } catch { /* in-memory tombstone still applies */ }
   }
   async function usableCookie(cookie) {
-    if (!cookie) return '';
+    if (!cookie || /[\r\n]/.test(cookie)) return '';
     const prints = await loadLoggedOut();
     return prints.includes(fingerprint(cookie)) ? '' : cookie;
+  }
+  const COOKIE_KEY = 'qqmusic.cookie';
+  async function storedCookie() {
+    try {
+      const raw = await host.storage?.get(COOKIE_KEY);
+      return await usableCookie(text(typeof raw === 'string' ? raw : ''));
+    } catch { return ''; }
+  }
+  async function jarCookie() {
+    try {
+      return await usableCookie((await host.cookies.get('https://y.qq.com/')) || '');
+    } catch { return ''; }
+  }
+  async function persistCookie(cookie) {
+    if (!cookie) return;
+    try { await host.storage?.set(COOKIE_KEY, cookie); } catch { /* jar still holds it */ }
   }
   function parseCookie(cookie) {
     const out = {};
@@ -114,19 +137,33 @@ export default function createPlugin(host) {
     }
     return out;
   }
-  async function sessionCookie(input) {
-    const pasted = await usableCookie(cookieOf(input));
-    if (pasted) return pasted;
-    try {
-      return await usableCookie((await host.cookies.get('https://y.qq.com/')) || '');
-    } catch {
-      return '';
+  // Session candidates, most explicit first: a cookie persisted by a
+  // confirmed login, the host jar's fresh web-login capture, then the
+  // legacy settings paste. A stale value must not shadow a fresh web
+  // login, so profile checks fall through the list (see below).
+  async function cookieCandidates(input) {
+    const out = [];
+    for (const cookie of [
+      await storedCookie(),
+      await jarCookie(),
+      await usableCookie(cookieOf(input)),
+    ]) {
+      if (cookie && !out.includes(cookie)) out.push(cookie);
     }
+    return out;
+  }
+  async function sessionCookie(input) {
+    return (await cookieCandidates(input))[0] || '';
+  }
+  function normalizeUin(value) {
+    // uin cookies look like o0012345; profile responses may return the
+    // bare number, an o-prefixed string, or a number.
+    const raw = String(value ?? '').trim().replace(/^o/i, '').replace(/^0+(?=\d)/, '');
+    return /^\d+$/.test(raw) ? raw : '';
   }
   function uinOf(cookie) {
     const map = parseCookie(cookie);
-    const raw = String(map.uin || map.qqmusic_uin || '').replace(/^o0*/, '');
-    return /^\d+$/.test(raw) ? raw : '';
+    return normalizeUin(map.uin || map.qqmusic_uin || map.p_uin || map.p_luin || '');
   }
   function gtkOf(cookie) {
     const skey = parseCookie(cookie).p_skey || parseCookie(cookie).skey || '';
@@ -420,11 +457,39 @@ export default function createPlugin(host) {
     }
     const creator = data?.data?.creator || {};
     const nick = text(creator.nick || creator.nickname);
-    const creatorUin = String(creator.uin ?? '').replace(/^o0*/, '');
-    if (data?.code === 0 && (nick || creatorUin || data?.data?.mymusic)
-      && (!creatorUin || creatorUin === uin)) {
-      return {loggedIn: true, nickname: nick || 'QQ音乐用户', uin};
+    const creatorUin = normalizeUin(creator.uin);
+    // code 0 is itself strong evidence (unauthenticated/expired returns
+    // code 1000, verified live). creator.uin may come back in a
+    // different shape than the cookie uin (o-prefixed, zero-padded, or
+    // an encrypted euin), so a format mismatch must not veto an
+    // otherwise positive profile.
+    if (data?.code === 0 && (nick || creatorUin || data?.data?.mymusic)) {
+      return {loggedIn: true, nickname: nick || 'QQ音乐用户', uin: creatorUin || uin};
     }
+    return {loggedIn: false};
+  }
+
+  // Try each session candidate: a stale stored/settings cookie failing
+  // auth must not hide a fresh web-login capture in the host jar. The
+  // winning cookie is persisted so later calls use it directly.
+  async function checkProfileWithFallback(input) {
+    const candidates = await cookieCandidates(input);
+    let lastError = null;
+    let sawDefinitiveOut = false;
+    for (const cookie of candidates) {
+      try {
+        const profile = await checkProfile(input, cookie);
+        if (profile.loggedIn) {
+          await persistCookie(cookie);
+          return profile;
+        }
+        sawDefinitiveOut = true;
+      } catch (error) {
+        lastError = error;
+      }
+    }
+    // Network failure on every candidate is not "logged out".
+    if (lastError && !sawDefinitiveOut) throw lastError;
     return {loggedIn: false};
   }
 
@@ -641,9 +706,16 @@ export default function createPlugin(host) {
       return {
         webLoginUrl: 'https://y.qq.com/',
         captureWebCookies: true,
-        requiredCookies: ['qm_keyst', 'qqmusic_key'],
+        // Host captures only declared names; uin is required by
+        // checkProfile, and QQ vs WeChat login set different subsets,
+        // hence requireAnyCookie with the full name list.
+        requiredCookies: [
+          'uin', 'qqmusic_uin', 'p_uin', 'p_luin', 'euin',
+          'skey', 'p_skey', 'qm_keyst', 'qqmusic_key', 'pt4_token',
+          'tmeLoginType', 'wxopenid', 'wxunionid',
+        ],
         requireAnyCookie: true,
-        cookieProbeUrls: ['https://y.qq.com/'],
+        cookieProbeUrls: ['https://y.qq.com/', 'https://c.y.qq.com/'],
         fields: [
           {key: 'cookie', label: 'Cookie', type: 'password', secret: true},
         ],
@@ -668,21 +740,23 @@ export default function createPlugin(host) {
           return {loggedIn: false, message: '网页登录状态已失效，请重新登录 QQ音乐'};
         }
         await saveLoggedOut([]);
-        return {loggedIn: true, nickname: profile.nickname};
+        await persistCookie(jar);
+        return {loggedIn: true, nickname: profile.nickname, session: {cookie: jar}};
       }
       const profile = await checkProfile(values, cookie);
       if (!profile.loggedIn) {
         return {loggedIn: false, message: 'Cookie 已失效或不完整，请重新网页登录或复制新的 Cookie'};
       }
       await saveLoggedOut([]);
+      await persistCookie(cookie);
       return {loggedIn: true, nickname: profile.nickname, session: {cookie}};
     },
     async profile(input) {
-      const p = await checkProfile(input);
+      const p = await checkProfileWithFallback(input);
       return p.loggedIn ? {loggedIn: true, nickname: p.nickname} : {loggedIn: false};
     },
     async accountProfile(input) {
-      const p = await checkProfile(input);
+      const p = await checkProfileWithFallback(input);
       return p.loggedIn
         ? {signedIn: true, displayName: p.nickname, handle: p.uin ? 'QQ ' + p.uin : undefined}
         : {signedIn: false};
@@ -716,10 +790,10 @@ export default function createPlugin(host) {
       const prints = new Set(await loadLoggedOut());
       const fromSettings = cookieOf(input);
       if (fromSettings) prints.add(fingerprint(fromSettings));
-      try {
-        const jar = (await host.cookies.get('https://y.qq.com/')) || '';
-        if (jar) prints.add(fingerprint(jar));
-      } catch { /* jar unavailable */ }
+      for (const cookie of await cookieCandidates(input)) {
+        prints.add(fingerprint(cookie));
+      }
+      try { await host.storage?.remove(COOKIE_KEY); } catch { /* ignore */ }
       await saveLoggedOut([...prints]);
       try { await host.cookies.clear('https://y.qq.com/'); } catch { /* best effort */ }
       return {ok: true, loggedIn: false, message: '已退出 QQ音乐登录'};
