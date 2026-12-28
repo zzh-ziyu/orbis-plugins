@@ -1,4 +1,4 @@
-// 黄果短剧 (huangguoai) Orbis plugin. Version 0.1.8.
+// 黄果短剧 (huangguoai) Orbis plugin. Version 0.1.9.
 //
 // Site surface (verified 2026-12-28 against huangguoai.com, logged out):
 //   GET  /api/home/latest?page=N        最新 (20/页, data.total)
@@ -39,6 +39,11 @@
 // _USER_TOKEN_/_LOGIN_ 种回罐并存为手动会话; 沙箱拒绝 manual
 // (PERMISSION_DENIED) 或 setCookies 被剥时, 再走隔离罐老路, 罐
 // 验证失败再读 cookies.get 的完整串手动验。
+// 0.1.8 真机三路仍失败。0.1.9: loginUi 先引导开信任模式
+// (host.runtime.unrestricted; manual 抓 setCookies 与完整响应头
+// 都只在 unrestricted/宽松模式有保证), 失败文案按 unrestricted
+// 信号与 manual 结果 (被拒 / setCookies 为空 / 无令牌 / 令牌被站点
+// 拒) 分开报, 截图即可定位。宿主侧缺口已向 Orbis 提 issue。
 /** @param {import('../../../orbis-connector-starter/sdk/fanfan.d.ts').Host} host */
 export default function createPlugin(host) {
   const BASE = 'https://huangguoai.com';
@@ -127,6 +132,13 @@ export default function createPlugin(host) {
   async function jarCookie() {
     return usableCookie(await rawJarCookie());
   }
+  // Trust mode (信任模式/宽松网络) signal. Manual cookie capture and
+  // full response headers are only guaranteed when unrestricted, so
+  // login guidance and failure wording key off this flag.
+  function unrestricted() {
+    return host.runtime?.unrestricted === true;
+  }
+  const TRUST_GUIDE = '来源管理→黄果短剧→扩展设置里开启信任模式（宽松网络）';
   // ---------- HTTP ----------
   // cookie option: undefined = default session (stored pasted cookie
   // first, host jar on 401 retry); 'jar' or '' = send no manual Cookie
@@ -389,7 +401,10 @@ export default function createPlugin(host) {
           {key: 'password', label: '黄果密码', type: 'password', secret: true},
           {key: 'cookie', label: 'Cookie（备选）', type: 'password', secret: true},
         ],
-        tips: '直接填黄果账号密码点登录即可，密码只发往 huangguoai.com。'
+        tips: (unrestricted()
+          ? '已检测到信任模式：直接填黄果账号密码点保存登录即可，密码只发往 huangguoai.com。'
+          : '先到' + TRUST_GUIDE + '，再回来填黄果账号密码点保存登录'
+            + '（不开信任模式宿主不给插件登录会话，账号密码正确也登不上）；密码只发往 huangguoai.com。')
           + '备选：电脑浏览器登录黄果后 F12→应用→Cookie，复制 _USER_TOKEN_ 与 _LOGIN_ 两项粘贴到 Cookie 框'
           + '（令牌是 HttpOnly，手机书签脚本读不到）。不登录也能看和播，登录后可看收藏与历史。',
       };
@@ -489,12 +504,17 @@ export default function createPlugin(host) {
         // hosts reject manual mode with PERMISSION_DENIED — that, or
         // stripped setCookies, falls through to the jar route. Wrong
         // credentials throw before any retry, so no double login.
+        // Track exactly how route 1 failed so the final message can
+        // separate manual-denied from empty setCookies (0.1.8 lumped
+        // them together and the screenshot could not locate it).
+        let manualOutcome = '';
         let manualResult = null;
         try {
           manualResult = await loginOnce({cookieMode: 'manual'});
         } catch (error) {
           if (error?.code !== 'PERMISSION_DENIED'
             && error?.code !== 'UNSUPPORTED_METHOD') throw error;
+          manualOutcome = 'denied:' + error.code;
         }
         if (manualResult) {
           const lines = setCookieLines(manualResult);
@@ -502,6 +522,9 @@ export default function createPlugin(host) {
           if (session.includes('_USER_TOKEN_=')) {
             const accepted = await acceptSession(session, lines);
             if (accepted) return accepted;
+            manualOutcome = 'token-rejected';
+          } else {
+            manualOutcome = lines.length ? 'no-token' : 'empty-setcookies';
           }
         }
 
@@ -538,8 +561,21 @@ export default function createPlugin(host) {
           const accepted = await acceptSession(session);
           if (accepted) return accepted;
         }
-        throw host.error('AUTH_REQUIRED',
-          '账号密码正确，但没拿到登录会话（手动抓取与宿主会话罐都没确认到，站点判定未登录），请截图反馈');
+        const manualDetail = manualOutcome.startsWith('denied:')
+          ? '手动抓取被宿主拒绝（' + manualOutcome.slice(7) + '）'
+          : manualOutcome === 'empty-setcookies'
+            ? '手动抓取返回的 setCookies 为空'
+            : manualOutcome === 'no-token'
+              ? '手动抓取的 setCookies 里没有登录令牌 _USER_TOKEN_'
+              : manualOutcome === 'token-rejected'
+                ? '手动抓到了登录令牌但站点判定未登录'
+                : '手动抓取没确认到登录';
+        throw host.error('AUTH_REQUIRED', unrestricted()
+          ? '账号密码正确，但没拿到登录会话：已开信任模式，' + manualDetail
+            + '，宿主会话罐也没确认到。请截图反馈（已向 Orbis 提 issue）'
+          : '账号密码正确，但没拿到登录会话：当前未开信任模式，' + manualDetail
+            + '，宿主会话罐也没确认到。请先到' + TRUST_GUIDE
+            + '，再填账号密码保存；已开仍失败请截图反馈');
       }
       if (cookie) {
         const profile = await checkProfile(cookie);
@@ -561,8 +597,9 @@ export default function createPlugin(host) {
       // (web-login capture) without a manual Cookie header.
       const profile = await checkProfileWithFallback();
       if (!profile.loggedIn) {
-        throw host.error('BAD_INPUT',
-          '还没登录：请填黄果账号密码点保存登录');
+        throw host.error('BAD_INPUT', unrestricted()
+          ? '还没登录：请填黄果账号密码点保存登录'
+          : '还没登录：请先到' + TRUST_GUIDE + '，再填黄果账号密码点保存登录');
       }
       await saveLoggedOut([]);
       return {

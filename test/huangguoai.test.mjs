@@ -19,7 +19,8 @@ const LIST_ITEM = {
 const ok = (data) => JSON.stringify({data, status: 1, msg: '', req_time: 1});
 
 function mockHost({loggedIn = false, networkDown = false,
-  manualCapture = false, manualDenied = false, jarNoAttach = false} = {}) {
+  manualCapture = false, manualDenied = false, jarNoAttach = false,
+  jarDead = false, unrestricted = false} = {}) {
   const store = new Map();
   const calls = [];
   const cleared = [];
@@ -27,6 +28,8 @@ function mockHost({loggedIn = false, networkDown = false,
   let jarAuthed = false;
   return {
     calls, store, cleared,
+    runtime: {platform: 'test', apiVersion: '0.1', unrestricted,
+      userAgent: 'test'},
     setJar(value) { jar = value; jarAuthed = /_LOGIN_=yes/.test(value); },
     error: (code, message, extra) => Object.assign(new Error(message), {code, ...extra}),
     storage: {
@@ -69,6 +72,13 @@ function mockHost({loggedIn = false, networkDown = false,
               '_USER_TOKEN_=tok123; Path=/; HttpOnly; Max-Age=604800',
               '_LOGIN_=yes; Path=/; Max-Age=604800',
             ]);
+          }
+          if (jarDead) {
+            // 0.1.8 device: login succeeds but no session is reachable
+            // — setCookies stripped/empty, jar holds only the visible
+            // marker and never confirms. All three routes fail.
+            jar = '_LOGIN_=yes'; jarAuthed = false;
+            return json(ok({id: 42, nickname: '测试用户'}), 200, []);
           }
           if (jarNoAttach) {
             // Host ingested into the jar but never auto-attaches
@@ -169,6 +179,11 @@ test('settings empty; loginUi is account/password form first, no web entry', asy
   assert.equal(ui.captureWebCookies, undefined);
   assert.deepEqual(ui.fields.map((f) => f.key), ['username', 'password', 'cookie']);
   assert.equal(ui.fields[1].secret, true);
+  // 0.1.9: tips guide trust mode first when not unrestricted, and
+  // say so when the host already reports unrestricted.
+  assert.match(ui.tips, /来源管理→黄果短剧→扩展设置里开启信任模式（宽松网络）/);
+  const trusted = await createPlugin(mockHost({unrestricted: true})).loginUi();
+  assert.match(trusted.tips, /已检测到信任模式/);
 });
 
 test('login failures throw concrete reasons (host swallows false+message)', async () => {
@@ -347,6 +362,33 @@ test('password login uses full jar string when jar never auto-attaches', async (
   assert.equal(good.loggedIn, true);
   assert.equal(host.store.get('huangguoai.cookie'),
     '_LOGIN_=yes; _USER_TOKEN_=tok123');
+});
+
+test('login failure wording splits trust mode and manual outcome', async () => {
+  // 0.1.8 device: all three routes failed with one lumped message.
+  // 0.1.9 separates manual-denied vs empty setCookies, and whether
+  // trust mode (runtime.unrestricted) was on.
+  const creds = {username: 'tester', password: 'secret123'};
+  await assert.rejects(
+    createPlugin(mockHost({manualDenied: true, jarDead: true})).login(creds),
+    (e) => e.code === 'AUTH_REQUIRED'
+      && /当前未开信任模式/.test(e.message)
+      && /手动抓取被宿主拒绝（PERMISSION_DENIED）/.test(e.message)
+      && /开启信任模式（宽松网络）/.test(e.message));
+  await assert.rejects(
+    createPlugin(mockHost({jarDead: true})).login(creds),
+    (e) => /当前未开信任模式/.test(e.message)
+      && /setCookies 为空/.test(e.message));
+  await assert.rejects(
+    createPlugin(mockHost({manualDenied: true, jarDead: true,
+      unrestricted: true})).login(creds),
+    (e) => /已开信任模式/.test(e.message)
+      && /手动抓取被宿主拒绝（PERMISSION_DENIED）/.test(e.message)
+      && /已向 Orbis 提 issue/.test(e.message));
+  await assert.rejects(
+    createPlugin(mockHost({jarDead: true, unrestricted: true})).login(creds),
+    (e) => /已开信任模式/.test(e.message)
+      && /setCookies 为空/.test(e.message));
 });
 
 test('login accepts host nested form shapes (vault form regression)', async () => {
