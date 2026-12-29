@@ -264,6 +264,15 @@ export default function createPlugin(host) {
       ...(artists.length ? {artist: artists.join(' / ')} : {}),
       subtitle: trackAlbumName(song),
       description: '',
+      // Track-shaped fields so the host builds a playback queue from
+      // discovery/search song lists (like playlist chapters) instead of
+      // a single-track session, which renders a stop action (black
+      // square) on the lock-screen media card.
+      playable: true,
+      ...(trackAlbumName(song) ? {album: trackAlbumName(song)} : {}),
+      ...(albumMid ? {albumId: 'album:' + albumMid} : {}),
+      ...(Number.isFinite(Number(song?.interval)) && Number(song.interval) > 0
+        ? {durationMs: Math.round(Number(song.interval) * 1000)} : {}),
       ...albumCover(albumMid),
     };
   }
