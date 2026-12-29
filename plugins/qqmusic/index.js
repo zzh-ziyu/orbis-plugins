@@ -355,7 +355,7 @@ export default function createPlugin(host) {
     return Array.from(new Map(items.filter(Boolean).map((i) => [i.id, i])).values());
   }
   function itemKey(itemId) {
-    const m = /^(song|album|playlist|toplist|singer):(.+)$/.exec(text(itemId));
+    const m = /^(song|album|playlist|toplist|singer|daily):(.+)$/.exec(text(itemId));
     if (!m) throw host.error('BAD_INPUT', '作品标识无效');
     return [m[1], m[2]];
   }
@@ -390,34 +390,44 @@ export default function createPlugin(host) {
   // the Huangguo lesson). Logged out / empty falls back to the 飙升榜
   // top 30 so discovery still shows 30 playable songs, labelled as
   // such; logging in switches it to the account's own daily 30.
-  async function daily30(input) {
+  // Discovery returns ONE playlist item; its chapters are the 30 tracks.
+  // Song items tapped straight from a list play as a single-track
+  // session whose lock-screen card shows a stop action (black square,
+  // device-verified 0.1.7); playlist chapters queue like 我喜欢 and
+  // render the normal prev/pause/next card.
+  async function daily30Songs(input) {
     const param = {dirid: 202, tid: 0, song_begin: 0, song_num: 30,
       userinfo: 1, tag: 1};
     for (const override of [undefined, '']) {
       try {
         const req = await musicu(input, 'music.srfDissInfo.aiDissInfo',
           'uniform_get_Dissinfo', param, override);
-        const songs = unique(rows(req?.data?.songlist).map(songItem));
-        if (songs.length) {
-          return {
-            items: songs.slice(0, 30).map((i) => ({
-              ...i, subtitle: '每日30首' + (i.subtitle ? ' · ' + i.subtitle : ''),
-            })),
-            nextPage: null,
-          };
-        }
+        const songs = unique(rows(req?.data?.songlist).map(songChapter));
+        if (songs.length) return {songs: songs.slice(0, 30), fallback: false};
       } catch { /* fall through to jar attempt / fallback */ }
     }
     const data = await toplistDetail(input, 62, 0, 30);
-    const songs = unique(rows(data.songInfoList).map(songItem));
+    const songs = unique(rows(data.songInfoList).map(songChapter));
+    return {songs: songs.slice(0, 30), fallback: true};
+  }
+  function daily30Item(songs, fallback) {
     return {
-      items: songs.slice(0, 30).map((i) => ({
-        ...i,
-        subtitle: '每日30首（未登录为飙升榜，登录后是你的日推）'
-          + (i.subtitle ? ' · ' + i.subtitle : ''),
-      })),
-      nextPage: null,
+      id: 'daily:30',
+      kind: 'playlist',
+      title: '每日30首',
+      url: 'https://y.qq.com/n/ryqq/toplist/62',
+      authors: ['QQ音乐'],
+      subtitle: fallback ? '未登录为飙升榜，登录后是你的日推' : '你的日推',
+      description: fallback
+        ? '未登录时为飙升榜前30首；登录后是账号自己的每日30首。'
+        : '账号自己的每日30首。',
+      trackCount: songs.length,
+      ...(songs[0]?.cover ? {cover: songs[0].cover} : {}),
     };
+  }
+  async function daily30(input) {
+    const {songs, fallback} = await daily30Songs(input);
+    return {items: [daily30Item(songs, fallback)], nextPage: null};
   }
 
   async function searchSongs(input, query, page) {
@@ -614,6 +624,10 @@ export default function createPlugin(host) {
     },
     async detail(input) {
       const [kind, id] = itemKey(input.itemId);
+      if (kind === 'daily') {
+        const {songs, fallback} = await daily30Songs(input);
+        return daily30Item(songs, fallback);
+      }
       if (kind === 'song') {
         const {track, info} = await songDetail(input, id);
         const item = songItem(track);
@@ -666,6 +680,11 @@ export default function createPlugin(host) {
       const [kind, id] = itemKey(input.itemId);
       const page = pageOf(input);
       const offset = (page - 1) * TRACK_PAGE;
+      if (kind === 'daily') {
+        if (page > 1) return {items: [], nextPage: null};
+        const {songs} = await daily30Songs(input);
+        return {items: songs, nextPage: null};
+      }
       if (kind === 'song') {
         if (page > 1) return {items: [], nextPage: null};
         const {track} = await songDetail(input, id);

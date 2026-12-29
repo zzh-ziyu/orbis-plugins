@@ -220,7 +220,7 @@
       "id": "cn.zhang.orbis.qqmusic",
       "name": "QQ音乐",
       "mediaType": "audio",
-      "version": "0.1.7",
+      "version": "0.1.8",
       "apiVersion": "0.1",
       "author": "Ziyu",
       "description": "QQ音乐插件：发现页默认每日30首（登录后为账号日推，未登录为飙升榜前30），可切推荐歌单与排行榜，搜索歌曲/专辑/歌单/歌手，歌单/专辑/榜单曲目，歌词。免费歌曲未登录可播 128k/AAC 完整版；320k、无损与 VIP 歌曲需在插件内网页登录自己的 QQ音乐账号（VIP 需绿钻），拿不到播放地址会明确报错、不做假播放。登录 cookie 只存本机插件会话，不进仓库。",
@@ -253,11 +253,11 @@
           "https://cdn.jsdelivr.net/gh/zzh-ziyu/orbis-plugins@main/dist/cn.zhang.orbis.qqmusic.zip",
           "https://zzh-ziyu.github.io/orbis-plugins/dist/cn.zhang.orbis.qqmusic.zip"
         ],
-        "sha256": "3bba11770bf7023b09107158091182405ee87c132c475fe964146478e264a4b2",
-        "size": 40268
+        "sha256": "1e3749e2a59dbce93bf75ece7def45c684685a8c613de6e71cbfcd6a42651eba",
+        "size": 41309
       },
-      "updatedAt": "2026-12-29T03:14:36Z"
+      "updatedAt": "2026-12-29T03:29:21Z"
     }
   ],
-  "updatedAt": "2026-12-29T03:14:36Z"
+  "updatedAt": "2026-12-29T03:29:21Z"
 }

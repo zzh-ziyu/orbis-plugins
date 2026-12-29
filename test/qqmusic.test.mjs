@@ -142,12 +142,21 @@ test('qqmusic: browse/search/detail/chapters/resolve/lyrics', async () => {
   const plugin = createPlugin(host);
   validateMethods(plugin, manifest);
 
-  // Discovery defaults to 每日30首; logged out falls back to 飙升榜 songs.
+  // Discovery defaults to one 每日30首 playlist item (chapters queue
+  // like 我喜欢; bare song items render a stop black square on the
+  // lock-screen card). Logged out falls back to 飙升榜 tracks.
   const latest = await plugin.latest({page: 1});
   validateResult('latest', latest, manifest, {page: 1});
-  assert.equal(latest.items[0].id, 'song:' + song.mid);
-  assert.match(latest.items[0].subtitle, /每日30首/);
+  assert.equal(latest.items.length, 1);
+  assert.equal(latest.items[0].id, 'daily:30');
+  assert.equal(latest.items[0].kind, 'playlist');
+  assert.equal(latest.items[0].title, '每日30首');
+  assert.match(latest.items[0].subtitle, /飙升榜/);
   assert.match(latest.items[0].cover.url, /T002R800x800M000/);
+  const dailyChapters = await plugin.chapters({itemId: 'daily:30', page: 1});
+  validateResult('chapters', dailyChapters, manifest, {itemId: 'daily:30', page: 1});
+  assert.equal(dailyChapters.items[0].id, song.mid);
+  assert.equal(dailyChapters.items[0].playable, true);
   assert.deepEqual(await plugin.latest({page: 2}), {items: [], nextPage: null});
 
   const plaza = await plugin.latest({page: 1, filter: {channel: ['playlist']}});
@@ -236,10 +245,11 @@ test('qqmusic: logged-in profile and library via cookie', async () => {
 
   // Logged in: discovery is the account's own daily 30.
   const daily = await plugin.latest({page: 1});
-  assert.equal(daily.items[0].id, 'song:' + song.mid);
-  assert.match(daily.items[0].subtitle, /^每日30首/);
+  assert.equal(daily.items[0].id, 'daily:30');
+  assert.equal(daily.items[0].kind, 'playlist');
   assert.doesNotMatch(daily.items[0].subtitle, /飙升榜/);
-  assert.equal(daily.items[0].playable, true);
+  const dailyChapters = await plugin.chapters({itemId: 'daily:30', page: 1});
+  assert.equal(dailyChapters.items[0].id, song.mid);
 
   const library = await plugin.library({page: 1});
   validateResult('library', library, manifest, {page: 1});
