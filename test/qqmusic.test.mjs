@@ -239,6 +239,7 @@ test('qqmusic: logged-in profile and library via cookie', async () => {
   assert.equal(daily.items[0].id, 'song:' + song.mid);
   assert.match(daily.items[0].subtitle, /^每日30首/);
   assert.doesNotMatch(daily.items[0].subtitle, /飙升榜/);
+  assert.equal(daily.items[0].playable, true);
 
   const library = await plugin.library({page: 1});
   validateResult('library', library, manifest, {page: 1});
