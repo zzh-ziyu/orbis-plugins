@@ -219,7 +219,7 @@ const emptyBooksPage = () => jsonResp(
   {total: 0, page: 1, page_size: 24, total_pages: 0, books: []});
 
 test('alicesw 0.1.7: custom domain whitelist, tokens never leave declared hosts', async () => {
-  assert.equal(manifest.version, '0.1.13');
+  assert.equal(manifest.version, '0.1.14');
   const host = hostWith(() => emptyBooksPage());
   const plugin = createPlugin(host);
   for (const bad of [
@@ -624,9 +624,9 @@ test('alicesw 0.1.7: addToLibrary idempotent, logout tombstone, remove not decla
   const settings = {accessToken: 'good-token'};
   assert.equal((await plugin.addToLibrary({itemId: '555', settings})).ok, true);
   await assert.rejects(() => plugin.addToLibrary({itemId: '556', settings}),
-    (error) => error.code === 'HTTP_ERROR' && error.status === 400);
+    (error) => error.code === 'BAD_INPUT' && error.status === 400);
   await assert.rejects(() => plugin.removeFromLibrary({itemId: '555', settings}),
-    (error) => error.code === 'ACCESS_DENIED');
+    (error) => error.code === 'UNSUPPORTED_METHOD');
 
   assert.equal((await plugin.profile({settings})).loggedIn, true);
   const logout = await plugin.logout({settings});
@@ -1273,7 +1273,7 @@ test('alicesw 0.1.8: read distinguishes ticket, token and locked-chapter 401s', 
   await assert.rejects(
     () => createPlugin(lockedHost).read({
       itemId: '1', chapterId: '1', settings: {accessToken: 'good-token'}}),
-    (error) => error.code === 'AUTH_REQUIRED'
+    (error) => error.code === 'VIP_REQUIRED'
       && error.serverCode === 'VIP_REQUIRED');
   assert.equal(lockedChapterCalls, 1, 'locked chapter skips anonymous retry');
 
@@ -1559,10 +1559,10 @@ test('alicesw 0.1.12: login state + shelf detection surface', async () => {
   assert.equal(added.collectionId, shelf.id);
   await assert.rejects(() => plugin.mutateCollection({
     action: 'remove', collectionId: shelf.id, media: 'novel', itemId: '51291'}),
-    (error) => error.code === 'ACCESS_DENIED' && /网站上移除/.test(error.message));
+    (error) => error.code === 'UNSUPPORTED_METHOD' && /网站上移除/.test(error.message));
   await assert.rejects(() => plugin.mutateCollection({
     action: 'create', collectionId: '', media: 'novel', title: '分组'}),
-    (error) => error.code === 'ACCESS_DENIED');
+    (error) => error.code === 'UNSUPPORTED_METHOD');
 
   const synced = await plugin.syncAccountState(
     {event: 'bookshelf', media: 'novel', itemId: '51291', active: true});

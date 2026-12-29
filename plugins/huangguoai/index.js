@@ -1,4 +1,4 @@
-// 黄果短剧 (huangguoai) Orbis plugin. Version 0.1.10.
+// 黄果短剧 (huangguoai) Orbis plugin. Version 0.1.11.
 //
 // Site surface (verified 2026-12-28 against huangguoai.com, logged out):
 //   GET  /api/home/latest?page=N        最新 (20/页, data.total)
@@ -146,6 +146,24 @@ export default function createPlugin(host) {
     return host.runtime?.unrestricted === true;
   }
   const TRUST_GUIDE = '来源管理→黄果短剧→扩展设置里开启信任模式（宽松网络）';
+  // host.cache (volatile, per-plugin) JSON helpers: best-effort,
+  // survives plugin re-instantiation. Only public data is cached
+  // (hot tags); session-bearing responses are never put here.
+  async function hostCacheGetJson(key) {
+    try {
+      if (typeof host.cache?.get !== 'function') return null;
+      const raw = await host.cache.get(key);
+      if (!raw || typeof raw !== 'string') return null;
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' ? parsed : null;
+    } catch { return null; }
+  }
+  async function hostCacheSetJson(key, value, ttlMs) {
+    try {
+      if (typeof host.cache?.set !== 'function') return;
+      await host.cache.set(key, JSON.stringify(value), {ttlMs});
+    } catch { /* best effort */ }
+  }
   // URL allowlists (audit): decodeImage must not fetch arbitrary URLs
   // the host hands it, and playback sources must stay on the origins
   // declared in the manifest. Manual parse: sandbox has no URL global.
@@ -187,6 +205,7 @@ export default function createPlugin(host) {
     const session = (typeof cookie === 'string' && cookie !== 'jar')
       ? cookie : '';
     let response;
+    for (let attempt = 0; ; attempt++) {
     try {
       response = await host.request({
         url: BASE + path,
@@ -212,6 +231,21 @@ export default function createPlugin(host) {
       throw host.error('NETWORK_ERROR',
         '连不上黄果短剧：' + text(error?.message || error, 200));
     }
+    // One polite retry for idempotent GETs on 429/503 via host.sleep,
+    // bounded by Retry-After when the server sends it. POSTs (login,
+    // playback, logout) are never retried.
+    if (method === 'GET' && attempt === 0
+      && (response?.status === 429 || response?.status === 503)
+      && typeof host.sleep === 'function') {
+      const seconds = Number(response?.headers?.['retry-after']);
+      const wait = Math.min(Math.max(
+        Number.isFinite(seconds) && seconds > 0 ? seconds * 1000 : 1000,
+        250), 3000);
+      try { await host.sleep(wait); } catch { /* retry anyway */ }
+      continue;
+    }
+    break;
+    }
     let payload = null;
     try { payload = JSON.parse(String(response?.body ?? '')); } catch { /* below */ }
     if (response?.status === 401 || payload?.msg === 'unauthorized') {
@@ -225,7 +259,25 @@ export default function createPlugin(host) {
     }
     if (payload.status !== 1) {
       const msg = text(payload.msg) || '接口返回失败';
-      if (/不存在|无效/.test(msg)) throw host.error('NOT_FOUND', msg);
+      // Map HTTP status to contract ErrorCodes instead of flattening
+      // everything to SOURCE_ERROR: 429/403/404/5xx mean different
+      // things to the host (retry, denied, gone, server fault).
+      if (response?.status === 429) {
+        const seconds = Number(response?.headers?.['retry-after']);
+        throw host.error('RATE_LIMITED', '黄果短剧请求太频繁，稍后再试',
+          Number.isFinite(seconds) && seconds > 0
+            ? {retryAfterMs: Math.round(seconds * 1000)} : undefined);
+      }
+      if (response?.status === 403) {
+        throw host.error('ACCESS_DENIED', '黄果短剧拒绝访问：' + msg);
+      }
+      if (response?.status === 404 || /不存在|无效/.test(msg)) {
+        throw host.error('NOT_FOUND', msg);
+      }
+      if (Number(response?.status) >= 500) {
+        throw host.error('HTTP_ERROR',
+          '黄果短剧服务器异常（HTTP ' + response.status + '）：' + msg);
+      }
       throw host.error('SOURCE_ERROR', msg);
     }
     return {data: payload.data, response};
@@ -235,8 +287,14 @@ export default function createPlugin(host) {
   function coverOf(raw) {
     const cover = text(raw);
     if (!cover) return undefined;
-    const url = cover.startsWith('http') ? cover
-      : PIC + (cover.startsWith('/') ? cover : '/' + cover);
+    let url = cover.startsWith('//') ? 'https:' + cover
+      : cover.startsWith('http') ? cover
+        : PIC + (cover.startsWith('/') ? cover : '/' + cover);
+    // Manifest declares https cover origins only; an http cover URL
+    // on the same CDN would be blocked by the host image loader.
+    if (url.startsWith('http://') && isCoverUrl('https://' + url.slice(7))) {
+      url = 'https://' + url.slice(7);
+    }
     // Signed auth_key expires; the unsigned cover URL works (verified).
     // Bytes are AES-128-CBC encrypted (no plain-cover domain or field on
     // the site, verified 2026-12-28); decodeImage below returns the
@@ -263,35 +321,62 @@ export default function createPlugin(host) {
       text(row?.cate_name, 64),
       ...(Array.isArray(row?.tags) ? row.tags.map((t) => text(t, 64)) : []),
     ].filter(Boolean))].slice(0, 16);
-    const episodes = Number(row?.episode_count) || undefined;
+    const episodeCount = Number(row?.episode_count);
+    const episodes = Number.isSafeInteger(episodeCount) && episodeCount > 0
+      ? episodeCount : undefined;
+    const finished = row?.is_finished === true || row?.is_finished === 1
+      || row?.is_finished === '1';
+    const finishedKnown = finished || row?.is_finished === false
+      || row?.is_finished === 0 || row?.is_finished === '0';
+    const score = Number(row?.score);
     const subtitle = text([author, text(row?.cate_name, 64),
       episodes ? episodes + '集' : '',
-      row?.is_finished ? '已完结' : ''].filter(Boolean).join(' · '), 160);
+      finished ? '已完结' : ''].filter(Boolean).join(' · '), 160);
+    const cover = coverOf(row?.cover);
+    const description = text(row?.description || row?.desc, 500);
+    const lastUpdate = text(
+      row?.play_at || row?.last_ep_at || row?.created_at, 64);
+    // Optional fields are omitted, never explicit undefined, so a
+    // strict host validator cannot reject the whole list over one row.
     return {
       id,
       title,
       url: BASE + '/video/' + id + '/',
-      cover: coverOf(row?.cover),
       authors: author ? [author] : [],
-      authorId: row?.author?.id ? text(row.author.id, 128) : undefined,
-      description: text(row?.description || row?.desc, 500),
-      tags,
-      tagIds: Object.fromEntries(tags.map((t) => [t, t])),
-      rating: Number(row?.score) || undefined,
-      chapterCount: episodes,
-      latestChapter: episodes ? '共' + episodes + '集' : undefined,
-      isComplete: typeof row?.is_finished === 'boolean' ? row.is_finished : undefined,
-      lastUpdate: text(row?.play_at || row?.last_ep_at || row?.created_at, 64) || undefined,
+      ...(cover ? {cover} : {}),
+      ...(row?.author?.id ? {authorId: text(row.author.id, 128)} : {}),
+      ...(description ? {description} : {}),
+      ...(tags.length ? {
+        tags,
+        tagIds: Object.fromEntries(tags.map((t) => [t, t])),
+      } : {}),
+      ...(Number.isFinite(score) && score > 0 && score <= 10
+        ? {rating: score} : {}),
+      ...(episodes ? {chapterCount: episodes, latestChapter: '共' + episodes + '集'} : {}),
+      ...(finishedKnown ? {isComplete: finished} : {}),
+      ...(lastUpdate ? {lastUpdate} : {}),
       ...(subtitle ? {subtitle} : {}),
     };
   }
-  function pageResult(data, page) {
+  const PAGE_SIZE = 20;
+  function pageResult(data, page, {fullPageNext = true} = {}) {
     const rows = Array.isArray(data?.items) ? data.items : [];
     const items = rows.map(toItem).filter(Boolean);
     const pagination = data?.pagination;
     let nextPage = null;
-    if (pagination && Number(pagination.pages) > page) nextPage = page + 1;
-    else if (Number(data?.total) > page * (Number(data?.size) || 20)) {
+    if (pagination && Number.isFinite(Number(pagination.pages))) {
+      // Explicit page count is authoritative, including termination.
+      if (Number(pagination.pages) > page) nextPage = page + 1;
+    } else if (Number(data?.total) > 0) {
+      if (Number(data.total) > page * (Number(data?.size) || PAGE_SIZE)) {
+        nextPage = page + 1;
+      }
+    } else if (fullPageNext && rows.length >= PAGE_SIZE) {
+      // No pagination metadata at all (some category/tag/sort feeds):
+      // a full page probably has a successor. The next fetch returns
+      // a short/empty page and terminates with nextPage:null, instead
+      // of silently truncating browsing at page 1. The hot chart is
+      // a fixed 20 with no paging, so its caller opts out.
       nextPage = page + 1;
     }
     return {items, nextPage};
@@ -316,7 +401,7 @@ export default function createPlugin(host) {
     if (feed === 'hot') {
       if (page > 1) return {items: [], nextPage: null};
       const {data} = await api('/api/ranks/hot');
-      return pageResult(data, page);
+      return pageResult(data, page, {fullPageNext: false});
     }
     const path = feed === 'latest' ? '/api/home/latest?page=' + page
       : feed === 'recommend' ? '/api/home/recommends?page=' + page
@@ -325,11 +410,24 @@ export default function createPlugin(host) {
     return pageResult(data, page);
   }
 
+  // Short in-instance memo: detail(), chapters() and checkUpdate()
+  // all need the same payload and the host often calls them back to
+  // back. Keyed by stored-cookie fingerprint so a pasted-cookie
+  // login/logout cannot serve the previous session's payload; a
+  // jar-only session change can be stale for at most the TTL.
+  // resolve() never uses this (signed playback URLs stay fresh).
+  const detailMemo = new Map();
   async function loadDetail(id) {
+    const stored = await storedCookie();
+    const key = id + '|' + (stored ? fingerprint(stored) : 'jar');
+    const hit = detailMemo.get(key);
+    if (hit && hit.expiresAt > Date.now()) return hit.data;
     const {data} = await api('/api/videos/' + id);
     if (!data || !text(data.title)) {
       throw host.error('PARSE_ERROR', '没解析到短剧详情，站点可能改版了');
     }
+    if (detailMemo.size >= 8) detailMemo.clear();
+    detailMemo.set(key, {data, expiresAt: Date.now() + 60 * 1000});
     return data;
   }
 
@@ -401,11 +499,19 @@ export default function createPlugin(host) {
     // Collect/history rows may nest the video object.
     const items = rows.map((row) => toItem(row?.video || row)).filter(Boolean);
     const pagination = data?.pagination;
-    const total = Number(pagination?.total ?? data?.total) || items.length;
-    return {
-      items, total,
-      nextPage: pagination && Number(pagination.pages) > page ? page + 1 : null,
-    };
+    const rawTotal = Number(pagination?.total ?? data?.total);
+    const total = Number.isFinite(rawTotal) && rawTotal >= 0
+      ? rawTotal : items.length;
+    let nextPage = null;
+    if (pagination && Number.isFinite(Number(pagination.pages))) {
+      if (Number(pagination.pages) > page) nextPage = page + 1;
+    } else if (Number.isFinite(rawTotal) && rawTotal > 0) {
+      const size = Number(pagination?.size ?? data?.size) || rows.length;
+      if (size > 0 && rawTotal > page * size) nextPage = page + 1;
+    } else if (rows.length >= PAGE_SIZE) {
+      nextPage = page + 1;
+    }
+    return {items, total, nextPage};
   }
 
   return {
@@ -666,20 +772,38 @@ export default function createPlugin(host) {
     },
 
     async filters() {
+      // Hot tags are public and change slowly, but filters() runs on
+      // every Discover open: cache in host.cache for 10 minutes.
+      // Failures are not cached and still degrade to no tag group.
       let tags = {};
-      try {
-        const {data} = await api('/api/search/tags/hot');
-        for (const row of Array.isArray(data?.items) ? data.items : []) {
-          const name = text(row?.name);
-          if (name) tags[name] = name;
+      const cachedTags = await hostCacheGetJson('huangguoai.hotTags.v1');
+      if (cachedTags?.tags && typeof cachedTags.tags === 'object'
+        && !Array.isArray(cachedTags.tags)) {
+        for (const name of Object.keys(cachedTags.tags)) {
+          if (name && name.length <= 128) tags[name] = name;
+          if (Object.keys(tags).length >= 100) break;
         }
-      } catch { tags = {}; }
+      }
+      if (!Object.keys(tags).length) {
+        try {
+          const {data} = await api('/api/search/tags/hot');
+          for (const row of Array.isArray(data?.items) ? data.items : []) {
+            const name = text(row?.name);
+            if (name && name.length <= 128) tags[name] = name;
+            if (Object.keys(tags).length >= 100) break;
+          }
+          if (Object.keys(tags).length) {
+            await hostCacheSetJson(
+              'huangguoai.hotTags.v1', {tags}, 10 * 60 * 1000);
+          }
+        } catch { tags = {}; }
+      }
       return {
         items: {
-          feed: {title: '发现', default: 'latest', options: FEEDS},
-          category: {title: '分类', options: CATEGORIES},
+          feed: {title: '发现', default: 'latest', min: 0, max: 1, options: FEEDS},
+          category: {title: '分类', min: 0, max: 1, options: CATEGORIES},
           ...(Object.keys(tags).length
-            ? {tag: {title: '标签', options: tags}} : {}),
+            ? {tag: {title: '标签', min: 0, max: 1, options: tags}} : {}),
         },
       };
     },
@@ -690,11 +814,18 @@ export default function createPlugin(host) {
       const query = text(input?.query);
       const page = pageOf(input);
       const tagId = text(input?.tagId);
-      if (!query) {
-        return listing(tagId
-          ? {...input, filter: {...input?.filter, tag: [tagId]}}
-          : input);
+      // Tag search (features: tags + tagSearch): the host may call
+      // with field:'tag' + tagId/query instead of a keyword. Route
+      // to the tag listing (clearing feed/category, which listing()
+      // would otherwise let win) instead of keyword-searching the
+      // tag name. Author search has no known endpoint; field:'author'
+      // falls through to keyword search on the query.
+      const tag = input?.field === 'tag' ? (tagId || query)
+        : (!query ? tagId : '');
+      if (tag) {
+        return listing({...input, filter: {tag: [tag]}});
       }
+      if (!query) return listing(input);
       const {data} = await api(
         '/api/search?q=' + encodeURIComponent(query) + '&page=' + page);
       return pageResult(data, page);
@@ -703,29 +834,58 @@ export default function createPlugin(host) {
     async detail(input) {
       const id = videoIdOf(input);
       const data = await loadDetail(id);
-      const item = toItem(data);
+      // Detail payload may omit id (or carry it as video_id): anchor
+      // to the requested id instead of crashing on a null item.
+      const item = toItem({...data, id: data.id ?? data.video_id ?? id})
+        || {id, title: text(data.title, 512), url: BASE + '/video/' + id + '/',
+          authors: []};
       return {
         ...item,
-        description: text(data.description, 4000) || item.description,
-        authors: item.authors,
+        // Detail.description/authors are required by the contract.
+        description: text(data.description || data.desc, 4000)
+          || item.description || '',
+        authors: item.authors || [],
       };
+    },
+
+    async checkUpdate(input) {
+      // Lightweight freshness for saved items; any failure means
+      // "unknown" ({}), never a failed host poll.
+      try {
+        const data = await loadDetail(videoIdOf(input));
+        const count = Number(data.episode_count)
+          || (Array.isArray(data.episodes) ? data.episodes.length : 0);
+        const finished = data.is_finished === true
+          || data.is_finished === 1 || data.is_finished === '1';
+        const parts = [count ? '共' + count + '集' : '',
+          finished ? '已完结' : ''].filter(Boolean);
+        return parts.length ? {update: text(parts.join(' · '), 128)} : {};
+      } catch { return {}; }
     },
 
     async chapters(input) {
       const id = videoIdOf(input);
       const data = await loadDetail(id);
       const episodes = Array.isArray(data.episodes) ? data.episodes : [];
+      const seen = new Set();
       const items = episodes.map((ep) => {
         const num = Number(ep?.ep_num);
-        if (!Number.isSafeInteger(num) || num < 1) return null;
+        // Chapter ids must be unique within the item: drop duplicate
+        // episode numbers instead of emitting colliding ids.
+        if (!Number.isSafeInteger(num) || num < 1 || seen.has(num)) return null;
+        seen.add(num);
+        const epTitle = text(ep?.title || ep?.name, 100);
+        const duration = Number(ep?.duration);
         return {
           id: String(num),
-          title: '第' + num + '集',
+          title: text('第' + num + '集' + (epTitle ? ' · ' + epTitle : ''), 200),
           episodeNumber: num,
-          durationMs: Number(ep?.duration) ? Number(ep.duration) * 1000 : undefined,
+          ...(Number.isFinite(duration) && duration > 0
+            ? {durationMs: Math.round(duration * 1000)} : {}),
           playable: ep?.status === 1,
         };
-      }).filter(Boolean);
+      }).filter(Boolean)
+        .sort((a, b) => a.episodeNumber - b.episodeNumber);
       if (!items.length) {
         throw host.error('PARSE_ERROR', '没解析到选集，站点可能改版了');
       }
@@ -761,8 +921,13 @@ export default function createPlugin(host) {
           '这一集暂时不能播放，可能需要登录黄果账号或付费解锁；'
           + '点插件「登录」登录后重试，插件不会绕过付费。');
       }
-      const expiresAt = Number(data?.timestamp) * 1000 > Date.now()
-        ? Number(data.timestamp) * 1000
+      // timestamp may be epoch seconds or milliseconds; normalize,
+      // and cap the claimed lifetime so a bogus far-future value
+      // cannot make the host cache a signed URL indefinitely.
+      const rawTs = Number(data?.timestamp);
+      const tsMs = rawTs > 1e12 ? rawTs : rawTs * 1000;
+      const expiresAt = tsMs > Date.now()
+        ? Math.min(tsMs, Date.now() + 6 * 60 * 60 * 1000)
         : Date.now() + 30 * 60 * 1000;
       const sources = [];
       if (main) {
@@ -791,24 +956,41 @@ export default function createPlugin(host) {
 
     async accountCollections(input) {
       const collections = [];
-      for (const [kind, id, title] of [
-        ['collects', 'huangguoai-collects', '我的收藏'],
-        ['history', 'huangguoai-history', '观看历史'],
+      for (const [kind, id, title, collectionKind] of [
+        ['collects', 'huangguoai-collects', '我的收藏', 'favorite'],
+        // History is not a favorite list; 'custom' is the honest kind.
+        ['history', 'huangguoai-history', '观看历史', 'custom'],
       ]) {
         let total = 0;
         let containsItem;
+        let signedIn = false;
         try {
-          const result = await loadCollection(kind, 1);
+          let result = await loadCollection(kind, 1);
+          signedIn = true;
           total = result.total;
           if (input?.itemId) {
-            containsItem = result.items.some(
-              (item) => item.id === text(input.itemId));
+            const want = text(input.itemId);
+            containsItem = result.items.some((item) => item.id === want);
+            // Page 1 alone cannot prove absence: scan a bounded
+            // number of further pages, and if the collection is
+            // longer than that, report unknown (omit) not false.
+            let scanned = 1;
+            while (!containsItem && result.nextPage && scanned < 5) {
+              result = await loadCollection(kind, result.nextPage);
+              scanned++;
+              containsItem = result.items.some((item) => item.id === want);
+            }
+            if (!containsItem && result.nextPage) containsItem = undefined;
           }
-        } catch { /* not logged in: count stays 0 */ }
+        } catch { /* not logged in / unreachable: count stays 0 */ }
         collections.push({
-          id, title, kind: 'favorite', count: total,
-          writable: false, canCreate: false, containsItem,
-          subtitle: total ? '共 ' + total + ' 部' : '登录后显示',
+          id, title, kind: collectionKind, count: total,
+          // writable:false is the contract signal; mutateCollection
+          // stays UNSUPPORTED until the site's collect-write API is
+          // captured (do not guess endpoints with user credentials).
+          writable: false, canCreate: false,
+          ...(containsItem !== undefined ? {containsItem} : {}),
+          subtitle: !signedIn ? '登录后显示' : '共 ' + total + ' 部',
         });
       }
       return {collections, canCreate: false};

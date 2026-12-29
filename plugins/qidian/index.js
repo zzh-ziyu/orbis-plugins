@@ -1,4 +1,4 @@
-// 起点中文网 (qidian) Orbis plugin. Version 0.1.2.
+// 起点中文网 (qidian) Orbis plugin. Version 0.1.5.
 //
 // Site surface (verified 2026-12-28 against m.qidian.com, logged out):
 //   GET /rank/{type}/                 SSR榜单, 20本/页 (pageNum被SSR忽略, 只出前20)
@@ -53,8 +53,14 @@ export default function createPlugin(host) {
       .replace(/&nbsp;/gi, ' ').replace(/&amp;/gi, '&')
       .replace(/&lt;/gi, '<').replace(/&gt;/gi, '>')
       .replace(/&quot;/gi, '"').replace(/&#0?39;|&apos;/gi, "'")
-      .replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(Number(n)))
-      .replace(/&#x([0-9a-f]+);/gi, (_, n) => String.fromCodePoint(parseInt(n, 16)));
+      .replace(/&#(\d+);/g, (_, n) => {
+        const cp = Number(n);
+        return cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : '';
+      })
+      .replace(/&#x([0-9a-f]+);/gi, (_, n) => {
+        const cp = parseInt(n, 16);
+        return cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : '';
+      });
   }
   function stripTags(html) {
     return decodeEntities(String(html ?? '').replace(/<[^>]+>/g, ' '))
@@ -71,6 +77,26 @@ export default function createPlugin(host) {
     const id = text(input?.itemId ?? input?.id);
     if (!/^\d+$/.test(id)) throw host.error('BAD_INPUT', '书籍 ID 不正确');
     return id;
+  }
+
+  // Volatile host.cache memo for parsed public pages (rank / category /
+  // detail / catalog). Catalog keys include a fingerprint of the session
+  // cookie because VIP/unpaid markers may be account-dependent; profile,
+  // shelf and chapter bodies are never cached, so nothing account-bound
+  // outlives logout. Any cache failure falls through to a live fetch.
+  async function cachedJson(key, ttlMs, load) {
+    try {
+      const hit = await host.cache?.get(key);
+      if (typeof hit === 'string' && hit) return JSON.parse(hit);
+    } catch { /* cache unavailable: fetch live */ }
+    const value = await load();
+    try {
+      const raw = JSON.stringify(value);
+      if (raw && raw.length <= 2 * 1024 * 1024) {
+        await host.cache?.set(key, raw, {ttlMs});
+      }
+    } catch { /* live value already in hand */ }
+    return value;
   }
 
   // ---------- session (stored paste + host jar web-login capture) ----------
@@ -187,6 +213,9 @@ export default function createPlugin(host) {
         '起点触发了人机验证，请在验证页完成后再试',
         {verifyUrl: BASE + path});
     }
+    if (response?.status === 429) {
+      throw host.error('RATE_LIMITED', '起点请求过于频繁，请稍后重试', {retryAfterMs: 30000});
+    }
     if (response?.status === 404) throw host.error('NOT_FOUND', '起点没有这个页面');
     if (response?.status >= 400) {
       throw host.error('HTTP_ERROR', '起点返回 HTTP ' + response.status);
@@ -238,7 +267,7 @@ export default function createPlugin(host) {
         description: desc ? text(stripTags(desc[1]), 500) : '',
         tags,
         subtitle: [author, category, words].filter(Boolean).join(' · '),
-        isComplete: tagPs.includes('完本') || tagPs.includes('完结') ? true : undefined,
+        ...(tagPs.includes('完本') || tagPs.includes('完结') ? {isComplete: true} : {}),
       });
     }
     return items;
@@ -284,6 +313,10 @@ export default function createPlugin(host) {
 
   async function detail(input) {
     const bid = bookIdOf(input);
+    return cachedJson('qidian.detail.' + bid, 10 * 60 * 1000, () => detailLive(input, bid));
+  }
+
+  async function detailLive(input, bid) {
     const {body} = await fetchPage(input, '/book/' + bid + '/');
     const info = extractBookInfo(body);
     const title = text(info?.bookName) || metaContent(body, 'og:novel:book_name');
@@ -296,22 +329,26 @@ export default function createPlugin(host) {
       text(info?.chanName), text(info?.subCateName),
       ...(Array.isArray(info?.bookLabels) ? info.bookLabels.map((t) => text(t?.tagName || t)) : []),
     ].filter(Boolean))];
-    const chapterCount = Number(body.match(/"cTCnt":(\d+)/)?.[1]) || undefined;
+    const chapterCount = Number(body.match(/"cTCnt":(\d+)/)?.[1]);
+    const wordCount = Number(info?.wordsCnt);
+    const latestChapter = text(info?.updChapterName);
+    const lastUpdate = text(info?.updTime);
     return {
       id: bid,
       title,
       url: BASE + '/book/' + bid + '/',
       cover: {url: coverUrl(bid)},
       authors: author ? [author] : [],
-      authorId: info?.authorId ? String(info.authorId) : undefined,
+      ...(info?.authorId ? {authorId: String(info.authorId)} : {}),
       description: desc,
       tags,
       tagIds: Object.fromEntries(tags.map((t) => [t, t])),
-      isComplete: /完本|完结/.test(status) ? true : /连载/.test(status) ? false : undefined,
-      wordCount: Number(info?.wordsCnt) || undefined,
-      chapterCount,
-      latestChapter: text(info?.updChapterName) || undefined,
-      lastUpdate: text(info?.updTime) || undefined,
+      ...(/完本|完结/.test(status) ? {isComplete: true}
+        : /连载/.test(status) ? {isComplete: false} : {}),
+      ...(Number.isFinite(wordCount) && wordCount > 0 ? {wordCount} : {}),
+      ...(Number.isSafeInteger(chapterCount) && chapterCount > 0 ? {chapterCount} : {}),
+      ...(latestChapter ? {latestChapter} : {}),
+      ...(lastUpdate ? {lastUpdate} : {}),
       subtitle: [author, text(info?.chanName), status,
         text(info?.showWordsCnt) ? text(info.showWordsCnt) + '字' : '']
         .filter(Boolean).join(' · '),
@@ -320,6 +357,15 @@ export default function createPlugin(host) {
 
   // ---------- chapters / read ----------
   async function loadChapters(input, bid) {
+    // chapters() re-slices the full catalog per 1,000-chapter page;
+    // without this memo a 10k-chapter book refetches the whole
+    // catalog HTML once per page.
+    const cookie = await sessionCookie();
+    const key = 'qidian.catalog.' + bid + '.' + (cookie ? fingerprint(cookie) : 'anon');
+    return cachedJson(key, 5 * 60 * 1000, () => loadChaptersLive(input, bid));
+  }
+
+  async function loadChaptersLive(input, bid) {
     const {body} = await fetchPage(input, '/book/' + bid + '/catalog/');
     const chapters = [];
     const seen = new Set();
@@ -339,7 +385,7 @@ export default function createPlugin(host) {
       chapters.push({
         id: cid,
         title,
-        group: volume || undefined,
+        ...(volume ? {group: volume} : {}),
         vip,
         tags: vip ? ['VIP'] : ['免费'],
       });
@@ -492,9 +538,12 @@ export default function createPlugin(host) {
       // Rank SSR only ever renders the first 20; pageNum is ignored
       // upstream (verified), so page 2+ is honestly empty.
       if (pageOf(input) > 1) return {items: [], nextPage: null};
-      const {body} = await fetchPage(input, '/rank/' + type + '/');
-      const items = parseBookList(body);
-      if (!items.length) throw host.error('PARSE_ERROR', '没解析到榜单，起点页面可能改版了');
+      const items = await cachedJson('qidian.rank.' + type, 10 * 60 * 1000, async () => {
+        const {body} = await fetchPage(input, '/rank/' + type + '/');
+        const parsed = parseBookList(body);
+        if (!parsed.length) throw host.error('PARSE_ERROR', '没解析到榜单，起点页面可能改版了');
+        return parsed;
+      });
       return {items, nextPage: null};
       }
 
@@ -607,13 +656,34 @@ export default function createPlugin(host) {
     latest: latestImpl,
 
     async search(input) {
-      const query = text(input?.query);
       const page = pageOf(input);
       const category = filterValue(input, 'category');
+      // features declares 'tags' and detail() emits tagIds, so a tag
+      // tap arrives here as field:'tag' / tagId (the tag label itself,
+      // see detail). A top-level category tag goes to its category
+      // page; any other label (sub-category / book label) keyword-
+      // searches, which is how the site itself resolves them.
+      const tagId = text(input?.tagId);
+      const query = text(input?.query) || (input?.field === 'tag' ? tagId : '');
+      const tagCategory = CATEGORIES[tagId] ? tagId
+        : Object.keys(CATEGORIES).find((id) => CATEGORIES[id] === tagId);
+      if (tagId && tagCategory && !text(input?.query)) {
+        if (page > 1) return {items: [], nextPage: null};
+        const items = await cachedJson('qidian.category.' + tagCategory,
+          10 * 60 * 1000, async () => {
+            const {body} = await fetchPage(input, '/category/catid' + tagCategory + '/');
+            return parseBookList(body);
+          });
+        return {items, nextPage: null};
+      }
       if (!query && category && CATEGORIES[category]) {
         if (page > 1) return {items: [], nextPage: null};
-        const {body} = await fetchPage(input, '/category/catid' + category + '/');
-        return {items: parseBookList(body), nextPage: null};
+        const items = await cachedJson('qidian.category.' + category,
+          10 * 60 * 1000, async () => {
+            const {body} = await fetchPage(input, '/category/catid' + category + '/');
+            return parseBookList(body);
+          });
+        return {items, nextPage: null};
       }
       if (!query) {
         const rank = filterValue(input, 'rank');
@@ -643,9 +713,10 @@ export default function createPlugin(host) {
     read,
 
     async library(input) {
+      // Shelf is a single page; page 2+ is honestly empty and must
+      // not refetch (or throw AUTH_REQUIRED) just to say so.
+      if (pageOf(input) > 1) return {items: [], nextPage: null};
       const items = await loadShelf(input);
-      const page = pageOf(input);
-      if (page > 1) return {items: [], nextPage: null};
       return {items, nextPage: null};
     },
 
@@ -658,9 +729,9 @@ export default function createPlugin(host) {
         collections: [{
           id: 'qidian-shelf', title: '起点书架', kind: 'shelf',
           count: items.length, writable: false, canCreate: false,
-          containsItem: input?.itemId
-            ? items.some((item) => item.id === text(input.itemId))
-            : undefined,
+          ...(input?.itemId
+            ? {containsItem: items.some((item) => item.id === text(input.itemId))}
+            : {}),
           subtitle: items.length ? '书架共 ' + items.length + ' 本'
             : (shelfError || '登录后显示书架本数'),
         }],

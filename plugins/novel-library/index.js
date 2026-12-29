@@ -19,7 +19,7 @@ export default function createPlugin(host) {
 // the 1000 cap matches the SDK per-page item limit and keeps nextPage
 // semantics for larger libraries.
   const PAGE_SIZE = 1000;
-  const PLUGIN_VERSION = '0.3.12';
+  const PLUGIN_VERSION = '0.3.13';
   const TOKEN_KEY = 'novel-library.githubToken';
   const LOGGED_OUT_KEY = 'novel-library.loggedOutToken';
   const MEMO_TTL_MS = 600_000; // 10 minutes, same as the host-cache TTL below
@@ -107,6 +107,17 @@ export default function createPlugin(host) {
   function scalarText(value) {
     return (typeof value === 'string' || typeof value === 'number')
       ? String(value).trim() : '';
+  }
+  // Length cap that never leaves a lone high surrogate at the cut point
+  // (tag keys are capped at 64 chars by the SDK; a split pair could make
+  // the host reject the whole item).
+  function capText(value, max) {
+    const text = String(value ?? '');
+    if (text.length <= max) return text;
+    let cut = text.slice(0, max);
+    const last = cut.charCodeAt(cut.length - 1);
+    if (last >= 0xd800 && last <= 0xdbff) cut = cut.slice(0, -1);
+    return cut;
   }
   // Settings may arrive under settings / values / fields / data depending on
   // which host surface calls us (loginUi vs. browse vs. profile); accept all.
@@ -357,24 +368,69 @@ export default function createPlugin(host) {
     if (response.status === 429) return true;
     if (response.status !== 403) return false;
     // GitHub signals rate limiting on 403 via these headers; a plain 403
-    // without them is a permission problem, not throttling.
-    return headerOf(response, 'x-ratelimit-remaining') === '0' ||
-      headerOf(response, 'retry-after') !== undefined;
+    // without them is a permission problem, not throttling. Secondary
+    // rate limits sometimes carry only a message body, so check that too.
+    if (headerOf(response, 'x-ratelimit-remaining') === '0' ||
+        headerOf(response, 'retry-after') !== undefined) return true;
+    return /rate limit|abuse detection|too many requests/i
+      .test(bodyText(response).slice(0, 2000));
+  }
+  // Milliseconds until the limit resets, from retry-after (seconds or
+  // HTTP-date) or x-ratelimit-reset (epoch seconds). Undefined when the
+  // response carries neither, so no retry hint is invented.
+  function retryAfterMsOf(response) {
+    const retryAfter = headerOf(response, 'retry-after');
+    if (retryAfter !== undefined) {
+      const seconds = Number(retryAfter);
+      if (Number.isFinite(seconds) && seconds > 0) {
+        return Math.min(3_600_000, Math.round(seconds * 1000));
+      }
+      const when = Date.parse(retryAfter);
+      if (Number.isFinite(when) && when > Date.now()) {
+        return Math.min(3_600_000, when - Date.now());
+      }
+    }
+    const reset = Number(headerOf(response, 'x-ratelimit-reset'));
+    if (Number.isFinite(reset) && reset > 0) {
+      const ms = reset * 1000 - Date.now();
+      if (ms > 0) return Math.min(3_600_000, Math.round(ms));
+    }
+    return undefined;
+  }
+  function rateLimitedError(response, message) {
+    const retryAfterMs = retryAfterMsOf(response);
+    return host.error('RATE_LIMITED', message,
+      retryAfterMs ? {retryAfterMs} : undefined);
   }
   // Transport failures are NETWORK_ERROR (cross-plugin convention), never
   // misreported as an auth problem. Already-coded host errors pass through.
   async function hostRequest(request) {
-    let response;
-    try {
-      response = await host.request(request);
-    } catch (error) {
-      if (error && typeof error.code === 'string' && error.code) throw error;
-      throw host.error('NETWORK_ERROR', '网络请求失败，请检查网络后重试');
+    // Every request this plugin makes is an idempotent GET, so one
+    // polite retry (host.sleep backoff) on a transport failure or a
+    // transient 502/503/504 is safe. Coded host errors and 429s are
+    // never retried here; rate limits surface with retryAfterMs.
+    for (let attempt = 0; ; attempt++) {
+      let response;
+      try {
+        response = await host.request(request);
+      } catch (error) {
+        if (error && typeof error.code === 'string' && error.code) throw error;
+        if (attempt === 0 && typeof host.sleep === 'function') {
+          await host.sleep(600);
+          continue;
+        }
+        throw host.error('NETWORK_ERROR', '网络请求失败，请检查网络后重试');
+      }
+      if (!isRecord(response) || !Number.isFinite(response.status)) {
+        throw host.error('NETWORK_ERROR', 'GitHub 无响应，请检查网络后重试');
+      }
+      if (attempt === 0 && [502, 503, 504].includes(response.status)
+          && typeof host.sleep === 'function') {
+        await host.sleep(600);
+        continue;
+      }
+      return response;
     }
-    if (!isRecord(response) || !Number.isFinite(response.status)) {
-      throw host.error('NETWORK_ERROR', 'GitHub 无响应，请检查网络后重试');
-    }
-    return response;
   }
   function bodyText(response) {
     if (typeof response.body === 'string') return response.body;
@@ -389,7 +445,7 @@ export default function createPlugin(host) {
     if (token) headers.Authorization = 'Bearer ' + token;
     const response = await hostRequest({ url: API + path, method: 'GET', headers });
     if (isRateLimited(response)) {
-      throw host.error('RATE_LIMITED', 'GitHub 接口限流，请稍后再试');
+      throw rateLimitedError(response, 'GitHub 接口限流，请稍后再试');
     }
     if (response.status === 401) throw host.error('AUTH_REQUIRED', 'GitHub 令牌无效或已过期');
     if (response.status === 403) throw host.error('ACCESS_DENIED', 'GitHub 拒绝访问：检查令牌是否只读授权了这个仓库，或稍后再试');
@@ -414,7 +470,7 @@ export default function createPlugin(host) {
       headers: { Accept: 'text/plain' },
     });
     if (isRateLimited(response)) {
-      throw host.error('RATE_LIMITED', 'GitHub 限流，请稍后再试');
+      throw rateLimitedError(response, 'GitHub 限流，请稍后再试');
     }
     if (response.status === 401 || response.status === 403) {
       throw host.error('AUTH_REQUIRED',
@@ -447,7 +503,7 @@ export default function createPlugin(host) {
       headers: { Accept: 'text/html' },
     });
     if (isRateLimited(response)) {
-      throw host.error('RATE_LIMITED', 'GitHub 限流，请稍后再试');
+      throw rateLimitedError(response, 'GitHub 限流，请稍后再试');
     }
     if (response.status === 401) return { state: 'out' };
     if (response.status < 200 || response.status >= 300) {
@@ -663,8 +719,7 @@ export default function createPlugin(host) {
     return books.length ? books : null;
   }
 
-  // host.cache.get (this plugin's only persisted read; it uses no
-  // host.storage) may hand back the stored JSON string, an already-parsed
+  // host.cache.get may hand back the stored JSON string, an already-parsed
   // value (array), or null/undefined -- accept string|array|null alike.
   function parseCachedBooks(cached) {
     let parsed = cached;
@@ -748,8 +803,8 @@ export default function createPlugin(host) {
   // Privacy, honestly: hashed filenames only avoid listing book titles in
   // plain text. Anyone who guesses a book's title, author and sorted-first
   // file path can recompute its id and fetch that cover; treat covers as public.
-  function coverUrl(input, book) {
-    const { repo, coverRepo } = config(input);
+  function coverUrl(cfg, book) {
+    const { repo, coverRepo } = cfg;
     if (coverRepo === 'none') return '';
     const explicit = String(book.cover || '').trim();
     if (explicit) {
@@ -768,15 +823,18 @@ export default function createPlugin(host) {
     return `https://gh-proxy.org/https://raw.githubusercontent.com/${mirror}/main/covers/${book.id}.jpg`;
   }
 
-  function toItem(input, book) {
-    const { repo, branch } = config(input);
-    const cover = coverUrl(input, book);
+  // cfg is resolved once by the caller: listing() maps up to PAGE_SIZE
+  // books, and re-running config()/coverUrl()'s config() per book was
+  // 2,000 redundant settings parses for a full page.
+  function toItem(cfg, book) {
+    const { repo, branch } = cfg;
+    const cover = coverUrl(cfg, book);
     const authors = [...new Set(
       (Array.isArray(book.authors) && book.authors.length ? book.authors : [book.author])
-        .map((a) => scalarText(a).slice(0, 128)).filter(Boolean))].slice(0, 16);
+        .map((a) => capText(scalarText(a), 128)).filter(Boolean))].slice(0, 16);
     const tags = [...new Set(
       [book.category, book.status, ...(Array.isArray(book.tags) ? book.tags : [])]
-        .map((tag) => scalarText(tag).slice(0, 64)).filter(Boolean))].slice(0, 16);
+        .map((tag) => capText(scalarText(tag), 64)).filter(Boolean))].slice(0, 16);
     const count = chapterCount(book);
     const archived = parseArchived(book.archived_on);
     const chars = Number(String(book.chars ?? '').replace(/[,\s]/g, ''));
@@ -791,16 +849,19 @@ export default function createPlugin(host) {
     // Optional fields are omitted, never present-but-undefined (SDK shape).
     return {
       id: book.id,
-      title: String(book.title || '').slice(0, 1024),
+      title: capText(String(book.title || ''), 1024),
       url: `https://github.com/${repo}/blob/${encodeURIComponent(branch)}/${encodePath(book.editions[0]?.path || '')}`,
       ...(cover ? { cover: { url: cover } } : {}),
       authors,
-      description: String(book.note || '').slice(0, 500),
+      // Opaque author identity for scoped search (SDK: 1-1024 chars);
+      // the author name itself is the identity in this catalog.
+      ...(authors.length ? {authorId: authors[0]} : {}),
+      description: capText(String(book.note || ''), 500),
       ...(subtitle ? { subtitle } : {}),
       ...(wordCount ? { wordCount } : {}),
       tags,
       tagIds: Object.fromEntries(tags.map((tag) => [tag, tag])),
-      ...(book.last ? { latestChapter: String(book.last).slice(0, 512) } : {}),
+      ...(book.last ? { latestChapter: capText(String(book.last), 512) } : {}),
       ...(count !== undefined ? { chapterCount: count } : {}),
       isComplete: isCompleteStatus(book.status),
       ...(archived ? { lastUpdate: archived.iso } : {}),
@@ -818,12 +879,30 @@ export default function createPlugin(host) {
     return typeof value === 'string' ? value.trim() : '';
   }
 
-  async function listing(input, query) {
+  async function listing(input, query, scope = {}) {
     const books = await loadBooks(input);
+    const cfg = config(input);
     const category = filterValue(input, 'category');
     const status = filterValue(input, 'status');
     let rows = books.filter((book) =>
       (!category || book.category === category) && (!status || book.status === status));
+    // Scoped lookups (SDK search field/authorId/tagId): exact match on
+    // the identity toItem emitted (author name / tag label), applied
+    // before the free-text terms so a tag tap never degrades to a
+    // substring search that also matches notes.
+    if (scope.tag) {
+      // toItem caps tag labels at 64 chars; compare capped forms so a
+      // long tag still matches the identity the host sends back.
+      rows = rows.filter((book) => capText(book.category, 64) === scope.tag
+        || capText(book.status, 64) === scope.tag
+        || (Array.isArray(book.tags)
+          && book.tags.some((tag) => capText(tag, 64) === scope.tag)));
+    }
+    if (scope.author) {
+      rows = rows.filter((book) => capText(book.author, 128) === scope.author
+        || (Array.isArray(book.authors)
+          && book.authors.some((name) => capText(name, 128) === scope.author)));
+    }
     const terms = normalizeSearchText(query).split(' ').filter(Boolean);
     if (terms.length) {
       const joined = terms.join('');
@@ -858,7 +937,7 @@ export default function createPlugin(host) {
     const page = pageOf(input);
     const start = (page - 1) * PAGE_SIZE;
     return {
-      items: rows.slice(start, start + PAGE_SIZE).map((book) => toItem(input, book)),
+      items: rows.slice(start, start + PAGE_SIZE).map((book) => toItem(cfg, book)),
       nextPage: start + PAGE_SIZE < rows.length ? page + 1 : null,
     };
   }
@@ -1036,8 +1115,8 @@ export default function createPlugin(host) {
       booksMemo = null;
       try {
         const cacheKey = cacheKeyOf(await configAsync(input));
-        if (typeof host.cache?.delete === 'function') await host.cache.delete(cacheKey);
-        else if (typeof host.cache?.remove === 'function') await host.cache.remove(cacheKey);
+        // HostCache contract: remove(key), there is no delete().
+        if (typeof host.cache?.remove === 'function') await host.cache.remove(cacheKey);
       } catch { /* unconfigured or cache unavailable: memo already cleared */ }
       storedTokenMemo = '';
       try {
@@ -1079,8 +1158,58 @@ export default function createPlugin(host) {
 
     async search(input) {
       const src = asInput(input);
-      if (typeof src.query !== 'string') throw host.error('BAD_INPUT', '搜索词必须是文字');
-      return listing(src, src.query);
+      // Filter-only browsing may arrive with no query at all; that is
+      // an empty search, not bad input. A non-string query still is.
+      if (src.query !== undefined && src.query !== null
+          && typeof src.query !== 'string') {
+        throw host.error('BAD_INPUT', '搜索词必须是文字');
+      }
+      const query = typeof src.query === 'string' ? src.query : '';
+      const scope = {};
+      const tagId = scalarText(src.tagId);
+      const authorId = scalarText(src.authorId);
+      if (src.field === 'tag' || tagId) scope.tag = tagId || query.trim();
+      if (src.field === 'author' || authorId) {
+        scope.author = authorId || query.trim();
+      }
+      // A scoped lookup whose identity is the query itself must not
+      // also run as free text (it would re-filter on notes etc.).
+      const scopedOnly = (scope.tag && scope.tag === query.trim())
+        || (scope.author && scope.author === query.trim());
+      return listing(src, scopedOnly ? '' : query, scope);
+    },
+
+    // Same category first, then shared tags, newest first; purely
+    // local over the cached catalog, no extra GitHub request.
+    async related(input) {
+      const src = asInput(input);
+      const page = pageOf(src);
+      const books = await loadBooks(src);
+      const cfg = config(src);
+      const self = typeof src.itemId === 'string'
+        ? books.find((row) => row.id === src.itemId) : undefined;
+      if (!self) throw host.error('NOT_FOUND', '书目不存在，目录可能已更新，请重新搜索');
+      const selfTags = new Set(Array.isArray(self.tags) ? self.tags : []);
+      const scored = books
+        .filter((book) => book.id !== self.id)
+        .map((book) => {
+          const shared = (Array.isArray(book.tags) ? book.tags : [])
+            .filter((tag) => selfTags.has(tag)).length;
+          const sameAuthor = Boolean(self.author) && book.author === self.author;
+          const score = (self.category && book.category === self.category ? 4 : 0)
+            + shared * 2 + (sameAuthor ? 3 : 0);
+          return {book, score};
+        })
+        .filter((row) => row.score > 0)
+        .sort((a, b) => b.score - a.score
+          || archivedTime(b.book) - archivedTime(a.book)
+          || a.book.title.localeCompare(b.book.title, 'zh-CN'));
+      const start = (page - 1) * PAGE_SIZE;
+      return {
+        items: scored.slice(start, start + PAGE_SIZE)
+          .map((row) => toItem(cfg, row.book)),
+        nextPage: start + PAGE_SIZE < scored.length ? page + 1 : null,
+      };
     },
 
     async detail(input) {
@@ -1095,8 +1224,8 @@ export default function createPlugin(host) {
         book.last ? `最新：${book.last}` : '',
       ].filter(Boolean).join(' · ');
       return {
-        ...toItem(src, book),
-        description: [book.note, meta].filter(Boolean).join('\n\n').slice(0, 8000),
+        ...toItem(config(src), book),
+        description: capText([book.note, meta].filter(Boolean).join('\n\n'), 8000),
       };
     },
 
@@ -1106,10 +1235,14 @@ export default function createPlugin(host) {
       // Validate the book even on page 2+: an unknown itemId is NOT_FOUND,
       // not an empty page.
       const book = await findBook(src, src.itemId);
-      if (page > 1) return { items: [], nextPage: null };
+      // Page properly instead of returning everything on page 1: the
+      // SDK caps chapters at 1,000 per page, and a many-volume book
+      // must not lose editions past the cap.
+      const start = (page - 1) * PAGE_SIZE;
       return {
-        items: book.editions.map((edition) => ({ id: edition.id, title: edition.title, editionId: edition.id })),
-        nextPage: null,
+        items: book.editions.slice(start, start + PAGE_SIZE)
+          .map((edition) => ({ id: edition.id, title: edition.title, editionId: edition.id })),
+        nextPage: start + PAGE_SIZE < book.editions.length ? page + 1 : null,
       };
     },
 
@@ -1119,7 +1252,14 @@ export default function createPlugin(host) {
       const book = await findBook(src, src.itemId);
       const edition = book.editions.find((row) => row.id === src.chapterId);
       if (!edition) throw host.error('NOT_FOUND', '这个版本不存在，请重新打开目录');
-      const format = edition.format || extensionOf(edition.filename) || 'txt';
+      const rawFormat = edition.format || extensionOf(edition.filename) || 'txt';
+      // EbookContent.format is only 'epub' | 'txt' in the SDK; handing
+      // back e.g. 'mobi'/'pdf' risks OUTPUT_INVALID for the whole read.
+      if (rawFormat !== 'epub' && rawFormat !== 'txt') {
+        throw host.error('UNSUPPORTED_MEDIA',
+          `这个版本是 ${capText(rawFormat, 16)} 格式，阅读器只支持 epub / txt，请选其他版本`);
+      }
+      const format = rawFormat;
       const filename = downloadFilename(book, edition);
       if (!token) {
         // Web-login mode: hand the host the raw github.com URL. Whether its

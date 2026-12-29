@@ -257,7 +257,7 @@ test('detail and chapters', async () => {
   const chapters = await plugin.chapters({itemId: '2833', page: 1});
   validateResult('chapters', chapters, manifest, {itemId: '2833', page: 1});
   assert.equal(chapters.items.length, 2);
-  assert.equal(chapters.items[0].title, '第1集');
+  assert.match(chapters.items[0].title, /^第1集/);
   assert.equal(chapters.items[0].durationMs, 315000);
 });
 

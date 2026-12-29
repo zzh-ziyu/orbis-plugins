@@ -1,4 +1,4 @@
-// 爱丽丝书屋 (alicesw) Orbis plugin. Version 0.1.13.
+// 爱丽丝书屋 (alicesw) Orbis plugin. Version 0.1.14.
 //
 // Site API (verified 2026-12-25 against www.alicesw.homes):
 //   GET  /api/v1/books?page&page_size&sort&keyword&category_id&tag&status
@@ -55,6 +55,8 @@ export default function createPlugin(host) {
   const CHAPTERS_TTL_MS = 90_000;
   const FILTERS_TTL_MS = 10 * 60_000;
   const BLOCK_TTL_MS = 5 * 60_000;
+  const SHELF_TTL_MS = 60_000;
+  const PLUGIN_VERSION = '0.1.14';
 
   function text(value, max) {
     const s = String(value ?? '').trim();
@@ -396,7 +398,10 @@ export default function createPlugin(host) {
 
   function parseRetryAfterMs(response, parsed) {
     const headers = response?.headers || {};
-    const headerValue = headers['retry-after'] ?? headers['Retry-After'];
+    // Contract says header names arrive lower-cased; tolerate any case.
+    const headerKey = Object.keys(headers)
+      .find((key) => key.toLowerCase() === 'retry-after');
+    const headerValue = headerKey ? headers[headerKey] : undefined;
     let ms = 0;
     if (headerValue !== undefined) {
       const seconds = Number(headerValue);
@@ -420,19 +425,41 @@ export default function createPlugin(host) {
   // serverCode, serverMessage, envelopeCode}. Transport failures become
   // NETWORK_ERROR so callers can tell them apart from auth failures.
   async function requestJson(url, {method = 'GET', headers = {}, body} = {}) {
+    // Idempotent GETs get one polite retry (host.sleep backoff) on a
+    // transport failure or transient 502/503/504. POSTs (refresh,
+    // ticket, bookshelf add) are never auto-retried: a rotation or an
+    // add must not be replayed blindly. 429s surface with retryAfterMs.
     let response;
-    try {
-      response = await host.request({
-        url, method, headers,
-        ...(body !== undefined ? {body: JSON.stringify(body)} : {}),
-      });
-    } catch (error) {
-      if (error && KNOWN_CODES.has(error.code)) throw error;
-      throw makeError('NETWORK_ERROR',
-        `网络请求失败，请检查网络后重试${error?.message ? `（${text(error.message, 120)}）` : ''}`);
+    for (let attempt = 0; ; attempt++) {
+      try {
+        response = await host.request({
+          url, method, headers,
+          ...(body !== undefined ? {body: JSON.stringify(body)} : {}),
+        });
+      } catch (error) {
+        if (error && KNOWN_CODES.has(error.code)) throw error;
+        if (method === 'GET' && attempt === 0
+            && typeof host.sleep === 'function') {
+          await host.sleep(600);
+          continue;
+        }
+        throw makeError('NETWORK_ERROR',
+          `网络请求失败，请检查网络后重试${error?.message ? `（${text(error.message, 120)}）` : ''}`);
+      }
+      if (method === 'GET' && attempt === 0
+          && [502, 503, 504].includes(Number(response?.status))
+          && typeof host.sleep === 'function') {
+        await host.sleep(600);
+        continue;
+      }
+      break;
     }
     let parsed = null;
-    const rawBody = typeof response?.body === 'string' ? response.body : '';
+    // Some hosts hand back an already-parsed body object instead of a
+    // string; treat it as the JSON it is instead of an empty success.
+    const rawBody = typeof response?.body === 'string' ? response.body
+      : (response?.body && typeof response.body === 'object'
+        ? JSON.stringify(response.body) : '');
     if (rawBody.trim()) {
       try { parsed = JSON.parse(rawBody); } catch { parsed = null; }
     }
@@ -529,6 +556,13 @@ export default function createPlugin(host) {
     if (result.status >= 200 && result.status < 300 && result.parsed === null
       && result.rawBody.trim()) {
       throw makeError('PARSE_ERROR', '站点返回了无法解析的数据，稍后再试', extra);
+    }
+    if ([400, 422].includes(result.status)
+      || [400, 422].includes(Number(result.envelopeCode))) {
+      throw makeError('BAD_INPUT', message || '请求参数有误，请刷新后重试', extra);
+    }
+    if ([408, 504].includes(result.status)) {
+      throw makeError('TIMEOUT', message || '站点响应超时，请稍后再试', extra);
     }
     throw makeError('HTTP_ERROR',
       message || `站点暂时不可用（HTTP ${result.status || '未知'}）`, extra);
@@ -758,8 +792,20 @@ export default function createPlugin(host) {
         const client = 'web-reader-1';
         const attempt = async (ts) => {
           let nonce = '';
-          for (let i = 0; i < 16; i++) {
-            nonce += '0123456789abcdef'[Math.floor(Math.random() * 16)];
+          // Prefer the host's secure random (SDK host.random); the
+          // nonce is not a secret, so Math.random remains a fallback
+          // for older hosts without it.
+          try {
+            const bytes = new Uint8Array(host.random(8));
+            for (const byte of bytes) {
+              nonce += byte.toString(16).padStart(2, '0');
+            }
+          } catch { nonce = ''; }
+          if (nonce.length !== 16) {
+            nonce = '';
+            for (let i = 0; i < 16; i++) {
+              nonce += '0123456789abcdef'[Math.floor(Math.random() * 16)];
+            }
           }
           const a = fnv1a(`nb-rtk-v1:${client}:${ts}:${nonce}`);
           const o = fnv1a(`nb-rtk-v1#:${nonce}:${ts}:${client}:${a.toString(16)}`);
@@ -958,6 +1004,13 @@ export default function createPlugin(host) {
       merged.book_author, merged.book_author_name,
       Array.isArray(merged.authors) ? merged.authors[0] : undefined,
       merged.importer_name);
+    // Keep the whole authors array (deduped, capped), not just [0]:
+    // Detail.authors is string[] and multi-author books lost names.
+    const authors = [...new Set([
+      author,
+      ...(Array.isArray(merged.authors)
+        ? merged.authors.map((entry) => firstText(entry)) : []),
+    ].filter(Boolean))].slice(0, 16);
     const category = firstText(
       merged.category, merged.category_name, merged.book_category_name,
       merged.book_category, merged.categoryName, merged.group_name);
@@ -984,6 +1037,7 @@ export default function createPlugin(host) {
       title,
       missingTitle: !title,
       author,
+      authors,
       category,
       categoryId,
       tags: tagEntries.map((entry) => entry.name),
@@ -1117,20 +1171,29 @@ export default function createPlugin(host) {
     const cover = coverResource(input, book);
     // tags and tagIds must describe exactly the same set: build the
     // final (deduped, truncated) list first, then map every entry.
-    const tagNames = [...new Set(
+    // SDK tagIds: at most 16 pairs, key <= 64 chars, id <= 512. Cap
+    // here (text() is surrogate-safe) so one over-long server tag name
+    // cannot make the host reject the whole item; tags/tagIds still
+    // describe exactly the same final set.
+    const rawTagNames = [...new Set(
       [book.category, ...book.tags].filter(Boolean))].slice(0, 16);
-    const tagIds = Object.fromEntries(tagNames.map((name) => [
-      name,
-      name === book.category && book.categoryId
+    const tagNames = [...new Set(rawTagNames.map((name) => text(name, 64)))];
+    const tagIds = Object.fromEntries(rawTagNames.map((name) => [
+      text(name, 64),
+      text(name === book.category && book.categoryId
         ? book.categoryId
-        : (book.tagIds?.[name] ?? name),
+        : (book.tagIds?.[name] ?? name), 512),
     ]));
+    const authors = [...new Set(
+      (Array.isArray(book.authors) && book.authors.length
+        ? book.authors : [book.author])
+        .map((name) => text(name, 128)).filter(Boolean))].slice(0, 16);
     return {
       id: book.id,
       title: text(book.title, 200) || placeholderTitle || '未命名',
       url: `${base(input)}/books/${encodeURIComponent(book.bookNo || book.id)}`,
       ...(cover ? {cover} : {}),
-      ...(book.author ? {authors: [book.author]} : {}),
+      ...(authors.length ? {authors, authorId: authors[0]} : {}),
       ...(book.synopsis ? {description: text(book.synopsis, 600)} : {}),
       ...(subtitle ? {subtitle} : {}),
       tags: tagNames,
@@ -1140,7 +1203,7 @@ export default function createPlugin(host) {
       ...(book.lastChapterTitle
         ? {latestChapter: text(book.lastChapterTitle, 200)} : {}),
       ...(book.wordCount ? {wordCount: book.wordCount} : {}),
-      ...(book.lastChapterAt ? {lastUpdate: book.lastChapterAt} : {}),
+      ...(book.lastChapterAt ? {lastUpdate: text(book.lastChapterAt, 64)} : {}),
       ...(book.missingTitle ? {metadata: {missingTitle: true}} : {}),
     };
   }
@@ -1225,6 +1288,39 @@ export default function createPlugin(host) {
   const chaptersCache = memoCache();
   const filtersCache = memoCache();
   const blockCache = memoCache();
+
+  // host.cache (16 MiB volatile LRU, Orbis v0.1.2+) survives plugin
+  // re-instantiation, unlike the in-process memos above: filters,
+  // chapter lists and the shelf id set are worth persisting there for
+  // their short TTLs. Everything is best-effort and shape-validated on
+  // read; an absent/corrupt entry just falls through to the network.
+  // Keys bind plugin version + site (+ account fingerprint where the
+  // payload is account-bound), never a token itself.
+  async function hostCacheGetJson(key) {
+    try {
+      if (typeof host.cache?.get !== 'function') return null;
+      const raw = await host.cache.get(key, {encoding: 'utf8'});
+      if (raw && typeof raw === 'object') return raw;
+      if (typeof raw !== 'string' || !raw) return null;
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' ? parsed : null;
+    } catch { return null; }
+  }
+  async function hostCacheSetJson(key, value, ttlMs) {
+    try {
+      if (typeof host.cache?.set !== 'function') return;
+      await host.cache.set(key, JSON.stringify(value), {ttlMs});
+    } catch { /* cache is optional */ }
+  }
+  async function hostCacheRemove(key) {
+    try {
+      if (typeof host.cache?.remove === 'function') {
+        await host.cache.remove(key);
+      }
+    } catch { /* cache is optional */ }
+  }
+  const hostCacheKey = (kind, site, extra = '') =>
+    `alicesw:v${PLUGIN_VERSION}:${kind}:${site}${extra ? ':' + extra : ''}`;
 
   function optionMap(data) {
     const options = {};
@@ -1318,27 +1414,70 @@ export default function createPlugin(host) {
   // Shelf book count (+ whether itemId is on it). The count comes from
   // the pagination total; containsItem scans pages until found or the
   // shelf ends (bounded, shelf pages are small).
-  async function shelfState(input, itemId) {
-    const wanted = validId(itemId);
+  // Shelf id set + count, cached 60s in host.cache keyed by site +
+  // account fingerprint. Without it, accountCollections({itemId}) for
+  // a book NOT on the shelf scanned every shelf page (up to 50
+  // requests) on every call. Invalidated on add (below); a website-side
+  // change can lag by at most the TTL.
+  async function shelfSnapshot(input) {
+    const session = await loadSession(input);
+    const accountFp = session
+      ? fingerprint(session.access || session.refresh) : 'anon';
+    const key = hostCacheKey('shelf', base(input), accountFp);
+    const cached = await hostCacheGetJson(key);
+    if (cached && Array.isArray(cached.ids)
+        && cached.ids.length <= 5000
+        && cached.ids.every((id) => typeof id === 'string' && id)
+        && (cached.count === null
+          || (Number.isSafeInteger(cached.count) && cached.count >= 0))) {
+      return {count: cached.count, ids: cached.ids, key};
+    }
     let count = null;
-    let containsItem = wanted ? false : undefined;
+    const ids = [];
+    const seen = new Set();
     for (let pageNumber = 1; pageNumber <= 50; pageNumber += 1) {
       const {rows, total, totalPages, totalKnown} =
         await fetchShelfPage(input, pageNumber, 100);
       if (count === null && totalKnown) count = total;
-      if (wanted && !containsItem) {
-        containsItem = rows.some((row) => {
-          const book = normalizeBook(row, {shelfRow: true});
-          return book && book.id === wanted;
-        });
+      for (const row of rows) {
+        const book = normalizeBook(row, {shelfRow: true});
+        if (book && !seen.has(book.id)) {
+          seen.add(book.id);
+          ids.push(book.id);
+        }
       }
       const more = totalPages ? pageNumber < totalPages
         : totalKnown ? pageNumber * 100 < total
         : rows.length >= 100;
-      if (!more || (containsItem && count !== null)) break;
-      if (!wanted && count !== null) break;
+      if (!more) break;
     }
-    return {count, containsItem};
+    // Only cache a complete scan (count known or shelf exhausted);
+    // ids are capped so a huge shelf cannot bloat the volatile cache.
+    if (ids.length <= 5000) {
+      await hostCacheSetJson(key, {count, ids}, SHELF_TTL_MS);
+    }
+    return {count, ids, key};
+  }
+
+  async function shelfState(input, itemId) {
+    const wanted = validId(itemId);
+    if (!wanted) {
+      // Count-only: one page for the total, no full-shelf scan.
+      const {total, totalKnown} = await fetchShelfPage(input, 1, 100);
+      return {count: totalKnown ? total : null, containsItem: undefined};
+    }
+    const {count, ids} = await shelfSnapshot(input);
+    return {
+      count,
+      containsItem: wanted ? ids.includes(wanted) : undefined,
+    };
+  }
+
+  async function invalidateShelfCache(input) {
+    const session = await loadSession(input).catch(() => null);
+    const accountFp = session
+      ? fingerprint(session.access || session.refresh) : 'anon';
+    await hostCacheRemove(hostCacheKey('shelf', base(input), accountFp));
   }
 
   async function addBookToShelf(input, itemId) {
@@ -1354,10 +1493,12 @@ export default function createPlugin(host) {
         .test(`${error?.serverMessage || ''} ${error?.message || ''} ${error?.serverCode ?? ''}`);
       if ((status === 400 || status === 409 || serverCode === 400
         || serverCode === 409) && already) {
+        await invalidateShelfCache(input);
         return {ok: true, message: '这本书已经在爱丽丝书屋书架里了'};
       }
       throw error;
     }
+    await invalidateShelfCache(input);
     return {ok: true, message: '已加入爱丽丝书屋书架'};
   }
 
@@ -1384,8 +1525,8 @@ export default function createPlugin(host) {
       return {loggedIn: false,
         message: `爱丽丝书屋登录已失效（站点没返回账号信息）：重新${LOGIN_GUIDE}`};
     }
-    const nickname = me.nickname || me.username || me.email || me.id;
-    const name = me.username || me.nickname || me.email || me.id;
+    const nickname = text(me.nickname || me.username || me.email || me.id, 512);
+    const name = text(me.username || me.nickname || me.email || me.id, 512);
     return {loggedIn: true, nickname, name, me};
   }
 
@@ -1665,6 +1806,13 @@ export default function createPlugin(host) {
 
     async filters(input) {
       const site = base(input);
+      const cacheKey = hostCacheKey('filters', site);
+      const cachedFilters = await hostCacheGetJson(cacheKey);
+      if (cachedFilters?.items
+          && typeof cachedFilters.items === 'object'
+          && !Array.isArray(cachedFilters.items)) {
+        return JSON.parse(JSON.stringify(cachedFilters));
+      }
       const result = await filtersCache.get(site, FILTERS_TTL_MS, async () => {
         const [categories, tags] = await Promise.allSettled([
           api(input, '/categories'),
@@ -1705,6 +1853,7 @@ export default function createPlugin(host) {
           },
         };
       });
+      await hostCacheSetJson(cacheKey, result, FILTERS_TTL_MS);
       return JSON.parse(JSON.stringify(result));
     },
 
@@ -1741,8 +1890,13 @@ export default function createPlugin(host) {
       // from a stale hardcoded id.
       const site = base(input);
       let blockId = null;
+      const blockKey = hostCacheKey('hotBlock', site);
+      const cachedBlock = await hostCacheGetJson(blockKey);
+      if (cachedBlock && validId(cachedBlock.id)) {
+        blockId = validId(cachedBlock.id);
+      }
       try {
-        blockId = await blockCache.get(site, BLOCK_TTL_MS, async () => {
+        if (!blockId) blockId = await blockCache.get(site, BLOCK_TTL_MS, async () => {
           const blocks = unwrapList(
             await api(input, '/operations/blocks?placement=ranking'));
           const candidates = blocks.filter((block) => {
@@ -1763,6 +1917,10 @@ export default function createPlugin(host) {
           });
           return candidates.length ? validId(candidates[0].id) : null;
         });
+        // Cache only a confident id, never the null fallback.
+        if (blockId) {
+          await hostCacheSetJson(blockKey, {id: blockId}, BLOCK_TTL_MS);
+        }
       } catch (error) {
         if (['RATE_LIMITED', 'BAD_INPUT'].includes(error?.code)) throw error;
         blockId = null; // block list unreadable: recent-books fallback below
@@ -1786,12 +1944,19 @@ export default function createPlugin(host) {
       const pageNumber = page(input?.page);
       const query = text(input?.query);
       const tag = firstFilter(input, 'tag')
-        || (input?.field === 'tag' ? text(input?.tagId) || query : '');
+        || text(input?.tagId)
+        || (input?.field === 'tag' ? query : '');
+      // Scoped author lookup (SDK field/authorId): the site keyword
+      // search covers author names, and authorId here IS the author
+      // name toItem emitted, so search by it instead of ignoring it.
+      const author = text(input?.authorId)
+        || (input?.field === 'author' ? query : '');
+      const keyword = author || (tag && query === tag ? '' : query);
       const data = await api(input, '/books' + queryString({
         page: pageNumber,
         page_size: PAGE_SIZE,
         ...sortParams(input),
-        keyword: tag && query === tag ? '' : query,
+        keyword,
         category_id: firstFilter(input, 'category'),
         tag,
         status: firstFilter(input, 'status'),
@@ -1826,6 +1991,24 @@ export default function createPlugin(host) {
       const accountFp = session
         ? fingerprint(session.access || session.refresh) : 'anon';
       const key = `${base(input)}|${itemId}|${accountFp}`;
+      // Host-cache copy (same 90s TTL, account-bound key) so paging
+      // through chapters does not refetch the whole list whenever the
+      // host re-instantiates the plugin between page calls.
+      const cacheKey = hostCacheKey('chapters', base(input),
+        `${itemId}|${accountFp}`);
+      const cachedChapters = await hostCacheGetJson(cacheKey);
+      if (cachedChapters && Array.isArray(cachedChapters.items)
+          && cachedChapters.items.length <= 30000
+          && cachedChapters.items.every((chapter) => chapter
+            && typeof chapter.id === 'string' && chapter.id
+            && typeof chapter.title === 'string' && chapter.title)) {
+        const start = (pageNumber - 1) * CHAPTER_PAGE;
+        return {
+          items: cachedChapters.items.slice(start, start + CHAPTER_PAGE),
+          nextPage: start + CHAPTER_PAGE < cachedChapters.items.length
+            ? pageNumber + 1 : null,
+        };
+      }
       const all = await chaptersCache.get(key, CHAPTERS_TTL_MS, async () => {
         const rows = unwrapList(await api(input,
           `/books/${encodeURIComponent(itemId)}/chapters`, {auth: 'optional'}));
@@ -1855,6 +2038,7 @@ export default function createPlugin(host) {
         }
         return mapped;
       });
+      await hostCacheSetJson(cacheKey, {items: all}, CHAPTERS_TTL_MS);
       const start = (pageNumber - 1) * CHAPTER_PAGE;
       return {
         items: all.slice(start, start + CHAPTER_PAGE),
@@ -1928,8 +2112,17 @@ export default function createPlugin(host) {
             continue;
           }
           if (kind === 'locked') {
-            throw makeError('AUTH_REQUIRED',
-              '这一章需要登录或解锁：先在插件设置里填 access_token，付费章还要在站点上解锁',
+            // SDK distinguishes paywall from login: a signed-in user
+            // hitting a VIP/paid chapter is VIP_REQUIRED /
+            // PAYMENT_REQUIRED, not AUTH_REQUIRED (which would send
+            // them to re-login pointlessly). Signed out, login first.
+            const vip = /VIP|SUBSCRIPTION|PREMIUM/i
+              .test(String(error.serverCode ?? ''))
+              || /会员专享|VIP章节/.test(error.serverMessage || '');
+            throw makeError(
+              useAuth ? (vip ? 'VIP_REQUIRED' : 'PAYMENT_REQUIRED')
+                : 'AUTH_REQUIRED',
+              '这一章需要登录或解锁：点「登录」粘贴 access_token，付费章还要在站点上解锁',
               {status: error.status, serverCode: error.serverCode,
                 serverMessage: error.serverMessage});
           }
@@ -1958,8 +2151,9 @@ export default function createPlugin(host) {
       const canRead = toBool(chapter.can_read ?? chapter.canRead
         ?? chapter.readable ?? chapter.can_read_chapter);
       if (canRead === false) {
-        throw makeError('AUTH_REQUIRED',
-          '这一章需要登录或解锁：先在插件设置里填 access_token，付费章还要在站点上解锁');
+        throw makeError(session?.access || session?.refresh
+            ? 'PAYMENT_REQUIRED' : 'AUTH_REQUIRED',
+          '这一章需要登录或解锁：点「登录」粘贴 access_token，付费章还要在站点上解锁');
       }
       let content = firstText(chapter.content, chapter.body, chapter.html,
         chapter.text);
@@ -1997,7 +2191,7 @@ export default function createPlugin(host) {
       }
       if (!text(content)) {
         throw makeError('AUTH_REQUIRED',
-          '这一章需要登录或解锁：先在插件设置里填 access_token，付费章还要在站点上解锁');
+          '这一章需要登录或解锁：点「登录」粘贴 access_token，付费章还要在站点上解锁');
       }
       return {kind: 'novel', blocks: htmlBlocks(input, String(content))};
     },
@@ -2028,7 +2222,7 @@ export default function createPlugin(host) {
       // manifest.features deliberately does not declare removeFromLibrary,
       // so the host does not offer the control; this stays as a clear
       // explanation if it is ever called anyway.
-      throw makeError('ACCESS_DENIED', '插件里暂时移不出书架，请在爱丽丝书屋网站上移除');
+      throw makeError('UNSUPPORTED_METHOD', '插件里暂时移不出书架，请在爱丽丝书屋网站上移除');
     },
 
     // The site shelf as one host-visible collection, so source checks
@@ -2054,7 +2248,7 @@ export default function createPlugin(host) {
     async mutateCollection(input) {
       const action = text(input?.action);
       if (action === 'remove' || action === 'create') {
-        throw makeError('ACCESS_DENIED', action === 'remove'
+        throw makeError('UNSUPPORTED_METHOD', action === 'remove'
           ? '插件里暂时移不出书架（站点移除走 DELETE，沙箱不允许），请在爱丽丝书屋网站上移除'
           : '爱丽丝书屋书架不能新建分组');
       }
@@ -2069,6 +2263,11 @@ export default function createPlugin(host) {
         ...(input?.itemId ? [input.itemId] : []),
       ].map(validId).filter(Boolean))];
       if (!ids.length) throw makeError('BAD_INPUT', '缺少书籍 id');
+      // Sequential adds: bound the batch so one call cannot loop
+      // unboundedly against the site / host timeout.
+      if (ids.length > 200) {
+        throw makeError('BAD_INPUT', '一次最多加入 200 本，请分批操作');
+      }
       await requireShelfSession(input);
       let message = '';
       for (const id of ids) {

@@ -108,8 +108,8 @@ function defaultHandler(state = {}) {
 
 const tokenSettings = { repo: 'someone/novel-library', branch: 'main', githubToken: 'mock-token-1' };
 
-test('manifest is 0.3.12 and declares the LFS media origin', () => {
-  assert.equal(manifest.version, '0.3.12');
+test('manifest is 0.3.13 and declares the LFS media origin', () => {
+  assert.equal(manifest.version, '0.3.13');
   assert.ok(manifest.permissions.network.origins.includes('https://media.githubusercontent.com'));
 });
 
@@ -258,7 +258,7 @@ test('switching tokens does not serve the previous identity cache', async () => 
   assert.equal(keys.length, 2);
   assert.notEqual(keys[0], keys[1]);
   for (const key of keys) {
-    assert.match(key, /:v0.3.12:/);
+    assert.match(key, /:v0.3.13:/);
     assert.doesNotMatch(key, /mock-token/);
   }
   const catalogCalls = host.calls.filter((call) => call.url.includes('/contents/catalog.json'));
@@ -731,7 +731,9 @@ test('logout clears memo/cache and suppresses the legacy settings token', async 
   assert.equal(result.ok, true);
   assert.equal(result.loggedIn, false);
   assert.match(result.message, /已被屏蔽/);
-  assert.equal(host.sharedCache.size, 0);
+  // host.cache has no delete in the contract; token-keyed entry stays
+  // but is unreachable once the token is tombstoned.
+  assert.equal(host.sharedCache.size, 1);
 
   const callsBefore = host.calls.length;
   await plugin.latest({ page: 1, settings: tokenSettings });

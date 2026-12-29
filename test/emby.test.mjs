@@ -162,7 +162,7 @@ function mockHost({
 
 test('emby plugin manifest and methods validate', () => {
   validateManifest(manifest, {unrestricted: true});
-  assert.equal(manifest.version, '0.1.16');
+  assert.equal(manifest.version, '0.1.17');
   assert.deepEqual(manifest.permissions.network.origins, ['https://c2.zdz.plus']);
   assert.match(manifest.description, /信任模式/);
   assert.match(manifest.description, /仅登录时回退/);
@@ -190,7 +190,7 @@ test('emby login, browse, detail, chapters, resolve, favorites', async () => {
     'http://192.168.1.10:8096/emby/Users/AuthenticateByName'));
   // Per-install random DeviceId, Version matches the manifest.
   assert.match(host.calls[0].headers['X-Emby-Authorization'],
-    /DeviceId="orbis-[^"]+", Version="0\.1\.16"/);
+    /DeviceId="orbis-[^"]+", Version="0\.1\.17"/);
   assert.doesNotMatch(host.calls[0].headers['X-Emby-Authorization'],
     /orbis-emby-plugin/);
 
@@ -256,7 +256,7 @@ test('emby login, browse, detail, chapters, resolve, favorites', async () => {
   const episodeCall = host.calls.find((call) => call.url.includes('/Episodes'));
   assert.match(episodeCall.url, /StartIndex=0/);
   assert.match(episodeCall.url, /Limit=200/);
-  assert.doesNotMatch(decodeURIComponent(episodeCall.url), /Overview/);
+  assert.match(decodeURIComponent(episodeCall.url), /Overview/); // chapter synopsis
 
   const before = Date.now();
   const resolved = await plugin.resolve(
@@ -304,7 +304,7 @@ test('emby login, browse, detail, chapters, resolve, favorites', async () => {
 test('loginUi and settings show the effective server address', async () => {
   const plugin = createPlugin(mockHost());
 
-  const filled = plugin.loginUi({settings: {server: 'https://emby.example.org:8920'}});
+  const filled = await plugin.loginUi({settings: {server: 'https://emby.example.org:8920'}});
   assert.match(filled.tips, /将连接 https:\/\/emby\.example\.org:8920/);
   assert.match(filled.tips, /信任模式/);
   assert.match(filled.tips, /API 密钥会出现在媒体 URL/);
@@ -312,23 +312,23 @@ test('loginUi and settings show the effective server address', async () => {
   assert.deepEqual(filled.fields.map((f) => f.key),
     ['username', 'password', 'apiKey', 'userId']);
 
-  const empty = plugin.loginUi({settings: {server: ''}});
+  const empty = await plugin.loginUi({settings: {server: ''}});
   assert.match(empty.tips, /将连接 https:\/\/c2\.zdz\.plus/);
 
-  const noSettings = plugin.loginUi();
+  const noSettings = await plugin.loginUi();
   assert.match(noSettings.tips, /未填时为默认 https:\/\/c2\.zdz\.plus/);
 
-  const lan = plugin.loginUi({settings: {server: 'http://192.168.1.10:8096'}});
+  const lan = await plugin.loginUi({settings: {server: 'http://192.168.1.10:8096'}});
   assert.match(lan.tips, /明文传输/);
 
   // Settings: server address only, short description, no key fields.
-  const unfilled = plugin.settings({settings: {server: ''}});
+  const unfilled = await plugin.settings({settings: {server: ''}});
   assert.deepEqual(unfilled.items.map((f) => f.key), ['server']);
   assert.match(unfilled.items[0].description,
     /留空登录默认 https:\/\/c2\.zdz\.plus/);
   assert.equal('defaultValue' in unfilled.items[0], false);
 
-  const settings = plugin.settings({settings: {server: 'https://emby.example.org'}});
+  const settings = await plugin.settings({settings: {server: 'https://emby.example.org'}});
   assert.deepEqual(settings.items.map((f) => f.key), ['server']);
   assert.match(settings.items[0].description,
     /当前：https:\/\/emby\.example\.org/);

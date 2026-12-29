@@ -64,6 +64,26 @@ export default function createPlugin(host) {
     return Array.isArray(v) ? text(v[0]) : text(v);
   };
 
+  // Volatile host.cache memo for public, non-personalised responses
+  // (toplists / playlist plaza / song detail / lyrics). Never used for
+  // profile, library, daily-30 or vkey playback URLs: those are
+  // account-bound or expiring, and a cached copy would outlive logout.
+  // Any cache failure falls through to a live fetch.
+  async function cachedJson(key, ttlMs, load) {
+    try {
+      const hit = await host.cache?.get(key);
+      if (typeof hit === 'string' && hit) return JSON.parse(hit);
+    } catch { /* cache unavailable: fetch live */ }
+    const value = await load();
+    try {
+      const raw = JSON.stringify(value);
+      if (raw && raw.length <= 1024 * 1024) {
+        await host.cache?.set(key, raw, {ttlMs});
+      }
+    } catch { /* live value already in hand */ }
+    return value;
+  }
+
   function cookieOf(input) {
     const fromSettings = text(input?.settings?.cookie);
     return fromSettings && !/[\r\n]/.test(fromSettings) ? fromSettings : '';
@@ -177,7 +197,7 @@ export default function createPlugin(host) {
     if (cookie) headers.Cookie = cookie;
     if (body) headers['Content-Type'] = 'application/json';
     const reply = await host.request({url, method, headers, body});
-    if (reply.status === 429) throw host.error('RATE_LIMITED', 'QQ音乐请求过于频繁，请稍后重试');
+    if (reply.status === 429) throw host.error('RATE_LIMITED', 'QQ音乐请求过于频繁，请稍后重试', {retryAfterMs: 30000});
     if (reply.status < 200 || reply.status >= 300) {
       throw host.error('HTTP_ERROR', 'QQ音乐暂不可用（HTTP ' + reply.status + '）');
     }
@@ -226,7 +246,7 @@ export default function createPlugin(host) {
     return allowed ? u : '';
   }
   function albumCover(albumMid) {
-    return albumMid
+    return ID_RE.test(albumMid || '')
       ? {cover: {url: 'https://y.gtimg.cn/music/photo_new/T002R800x800M000' + albumMid + '.jpg'}}
       : {};
   }
@@ -249,10 +269,11 @@ export default function createPlugin(host) {
   function trackAlbumName(song) {
     return text(song?.album?.name || song?.album?.title || song?.albumname || song?.albumName || song?.songInfo?.album?.name);
   }
+  const ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
   function songItem(song) {
     const mid = trackMid(song);
     const title = trackTitle(song);
-    if (!mid || !title) return null;
+    if (!ID_RE.test(mid) || !title) return null;
     const artists = singerNames(song);
     const albumMid = trackAlbumMid(song);
     return {
@@ -279,7 +300,7 @@ export default function createPlugin(host) {
   function songChapter(song) {
     const mid = trackMid(song);
     const title = trackTitle(song);
-    if (!mid || !title) return null;
+    if (!ID_RE.test(mid) || !title) return null;
     const artists = singerNames(song);
     const interval = Number(song?.interval);
     const pay = song?.pay || {};
@@ -318,7 +339,7 @@ export default function createPlugin(host) {
   function albumItem(a) {
     const mid = text(a?.albumMid || a?.mid);
     const title = text(a?.albumName || a?.name || a?.title);
-    if (!mid || !title) return null;
+    if (!ID_RE.test(mid) || !title) return null;
     const artists = rows(a?.singerList || a?.singer).map((s) => text(s?.name)).filter(Boolean);
     const singerName = text(a?.singerName);
     if (!artists.length && singerName) artists.push(singerName);
@@ -361,7 +382,8 @@ export default function createPlugin(host) {
   }
 
   async function toplists(input) {
-    const data = await musicuData(input, 'musicToplist.ToplistInfoServer', 'GetAll', {});
+    const data = await cachedJson('qqmusic.toplists', 10 * 60 * 1000, () =>
+      musicuData(input, 'musicToplist.ToplistInfoServer', 'GetAll', {}));
     const out = [];
     for (const group of rows(data.group)) {
       for (const t of rows(group?.toplist)) out.push(toplistItem(t, text(group?.groupName)));
@@ -369,16 +391,21 @@ export default function createPlugin(host) {
     return unique(out);
   }
   async function plaza(input, page, categoryId) {
-    const data = await musicuData(input, 'playlist.PlayListPlazaServer', 'get_playlist_by_tag', {
-      id: Number(categoryId) || 10000000,
-      sin: (page - 1) * PAGE_SIZE,
-      size: PAGE_SIZE,
-      order: 5,
-      curPage: page,
-    });
-    const items = unique(rows(data.v_playlist).map(playlistItem));
+    const id = Number(categoryId) || 10000000;
+    const data = await cachedJson('qqmusic.plaza.' + id + '.' + page, 5 * 60 * 1000, () =>
+      musicuData(input, 'playlist.PlayListPlazaServer', 'get_playlist_by_tag', {
+        id,
+        sin: (page - 1) * PAGE_SIZE,
+        size: PAGE_SIZE,
+        order: 5,
+        curPage: page,
+      }));
+    const raw = rows(data.v_playlist);
+    const items = unique(raw.map(playlistItem));
     const total = Number(data.total) || 0;
-    return {items, nextPage: page * PAGE_SIZE < total ? page + 1 : null};
+    // total missing/0 must not truncate a full page to a single page.
+    const more = total > 0 ? page * PAGE_SIZE < total : raw.length >= PAGE_SIZE;
+    return {items, nextPage: more && items.length ? page + 1 : null};
   }
 
   // 每日30首: the account's daily AI playlist is dirid 202 via
@@ -444,8 +471,13 @@ export default function createPlugin(host) {
       playlistItem({tid: p?.dissid ?? p?.tid, title: p?.dissname ?? p?.title, logo: p?.imgurl, song_cnt: p?.song_count}));
     const items = unique([...songs, ...albums, ...lists]);
     const meta = req?.data?.meta || {};
-    const more = Number(meta.nextpage) > 0 || songs.length >= PAGE_SIZE;
-    return {items, nextPage: more ? page + 1 : null};
+    // meta.nextpage is authoritative when present; the page-size
+    // heuristic only fills in when upstream omits it. An empty page
+    // always terminates (Page.nextPage null), never loops.
+    const more = 'nextpage' in meta
+      ? Number(meta.nextpage) > 0
+      : rows(body.song?.list).length >= PAGE_SIZE;
+    return {items, nextPage: more && items.length ? page + 1 : null};
   }
   async function smartbox(input, query) {
     const cookie = await sessionCookie(input);
@@ -461,7 +493,7 @@ export default function createPlugin(host) {
     const singers = rows(d.singer?.itemlist).map((s) => {
       const mid = text(s?.mid);
       const name = text(s?.name);
-      if (!mid || !name) return null;
+      if (!ID_RE.test(mid) || !name) return null;
       const pic = httpsUrl(s?.pic);
       return {
         id: 'singer:' + mid, kind: 'singer', title: name,
@@ -474,7 +506,8 @@ export default function createPlugin(host) {
   }
 
   async function songDetail(input, mid) {
-    const data = await musicuData(input, 'music.pf_song_detail_svr', 'get_song_detail_yqq', {song_mid: mid});
+    const data = await cachedJson('qqmusic.song.' + mid, 10 * 60 * 1000, () =>
+      musicuData(input, 'music.pf_song_detail_svr', 'get_song_detail_yqq', {song_mid: mid}));
     const track = data.track_info;
     if (!track || text(track.mid) !== mid) throw host.error('NOT_FOUND', 'QQ音乐上没有找到这首歌');
     return {track, info: data.info || {}};
@@ -583,19 +616,7 @@ export default function createPlugin(host) {
     throw host.error('BAD_INPUT', '曲目标识无效');
   }
 
-  return {
-    async settings() {
-      return {items: [
-        {key: 'quality', title: '音质', type: 'radio', defaultValue: 'auto', options: QUALITIES},
-      ]};
-    },
-    async filters() {
-      return {items: {
-        channel: {title: '发现', default: 'daily', options: {daily: '每日30首', playlist: '推荐歌单', toplist: '排行榜'}},
-        category: {title: '歌单分类', default: '10000000', options: CATEGORIES},
-      }};
-    },
-    async latest(input) {
+  async function latestImpl(input) {
       const page = pageOf(input);
       const channel = filterValue(input, 'channel') || 'daily';
       if (channel === 'daily') {
@@ -611,11 +632,25 @@ export default function createPlugin(host) {
         };
       }
       return plaza(input, page, filterValue(input, 'category') || '10000000');
+  }
+
+  return {
+    async settings() {
+      return {items: [
+        {key: 'quality', title: '音质', type: 'radio', defaultValue: 'auto', options: QUALITIES},
+      ]};
     },
+    async filters() {
+      return {items: {
+        channel: {title: '发现', default: 'daily', options: {daily: '每日30首', playlist: '推荐歌单', toplist: '排行榜'}},
+        category: {title: '歌单分类', default: '10000000', options: CATEGORIES},
+      }};
+    },
+    latest: latestImpl,
     async search(input) {
       const page = pageOf(input);
       const query = text(input?.query);
-      if (!query) return this.latest(input);
+      if (!query) return latestImpl(input);
       const result = await searchSongs(input, query, page);
       if (result.items.length || page > 1) return result;
       // Main search can come back empty (region/IP dependent); smartbox is
@@ -631,6 +666,7 @@ export default function createPlugin(host) {
       if (kind === 'song') {
         const {track, info} = await songDetail(input, id);
         const item = songItem(track);
+        if (!item) throw host.error('PARSE_ERROR', 'QQ音乐歌曲信息不完整');
         const intro = text(rows(info.intro?.content)[0]?.value);
         return {...item, description: intro.slice(0, 2000), authors: singerNames(track)};
       }
@@ -638,6 +674,7 @@ export default function createPlugin(host) {
         const data = await albumDetail(input, id);
         const basic = data.basicInfo;
         const item = albumItem({...basic, singerList: data.singer?.singerList || data.singerList});
+        if (!item) throw host.error('PARSE_ERROR', 'QQ音乐专辑信息不完整');
         const count = Number(data.totalNum ?? basic.songNum ?? basic.totalNum);
         return {
           ...item,
@@ -650,11 +687,13 @@ export default function createPlugin(host) {
         const data = await playlistDetail(input, id, 0, 1);
         const dir = data.dirinfo;
         const item = playlistItem({...dir, tid: dir.id, title: dir.title, songnum: dir.songnum});
+        if (!item) throw host.error('PARSE_ERROR', 'QQ音乐歌单信息不完整');
         return {...item, description: text(dir.desc).slice(0, 4000), authors: item.authors.length ? item.authors : ['QQ音乐']};
       }
       if (kind === 'toplist') {
         const data = await toplistDetail(input, id, 0, 1);
         const item = toplistItem({...data.data, song: rows(data.songInfoList).map((s) => ({cover: ''}))}, '');
+        if (!item) throw host.error('PARSE_ERROR', 'QQ音乐榜单信息不完整');
         const cover = albumCover(text(rows(data.songInfoList)[0]?.album?.mid));
         return {
           ...item,
@@ -665,8 +704,8 @@ export default function createPlugin(host) {
       }
       const singer = await singerDetail(input, id);
       const basic = singer.basic_info;
-      const pic = basic.singer_pmid
-        ? 'https://y.gtimg.cn/music/photo_new/T001R300x300M000' + basic.singer_pmid + '.jpg'
+      const pic = ID_RE.test(text(basic.singer_pmid))
+        ? 'https://y.gtimg.cn/music/photo_new/T001R300x300M000' + text(basic.singer_pmid) + '.jpg'
         : '';
       return {
         id: 'singer:' + id, kind: 'singer', title: text(basic.name),
@@ -695,21 +734,27 @@ export default function createPlugin(host) {
         const data = await musicuData(input, 'music.musichallAlbum.AlbumSongList', 'GetAlbumSongList', {
           albumMid: id, begin: offset, num: TRACK_PAGE, order: 2,
         });
-        const items = unique(rows(data.songList).map((row) => songChapter(row?.songInfo || row)));
+        const raw = rows(data.songList);
+        const items = unique(raw.map((row) => songChapter(row?.songInfo || row)));
         const total = Number(data.totalNum) || 0;
-        return {items, nextPage: offset + TRACK_PAGE < total ? page + 1 : null};
+        const more = total > 0 ? offset + TRACK_PAGE < total : raw.length >= TRACK_PAGE;
+        return {items, nextPage: more && items.length ? page + 1 : null};
       }
       if (kind === 'playlist') {
         const data = await playlistDetail(input, id, offset, TRACK_PAGE);
-        const items = unique(rows(data.songlist).map(songChapter));
+        const raw = rows(data.songlist);
+        const items = unique(raw.map(songChapter));
         const total = Number(data.total_song_num ?? data.dirinfo?.songnum) || 0;
-        return {items, nextPage: offset + TRACK_PAGE < total ? page + 1 : null};
+        const more = total > 0 ? offset + TRACK_PAGE < total : raw.length >= TRACK_PAGE;
+        return {items, nextPage: more && items.length ? page + 1 : null};
       }
       if (kind === 'toplist') {
         const data = await toplistDetail(input, id, offset, TRACK_PAGE);
-        const items = unique(rows(data.songInfoList).map(songChapter));
-        const total = Number(data.data?.totalNum) || items.length;
-        return {items, nextPage: offset + TRACK_PAGE < total ? page + 1 : null};
+        const raw = rows(data.songInfoList);
+        const items = unique(raw.map(songChapter));
+        const total = Number(data.data?.totalNum) || 0;
+        const more = total > 0 ? offset + TRACK_PAGE < total : raw.length >= TRACK_PAGE;
+        return {items, nextPage: more && items.length ? page + 1 : null};
       }
       // Singer: no stable public song-list module; use search by name and
       // keep only tracks credited to this singer when mids are present.
@@ -762,8 +807,18 @@ export default function createPlugin(host) {
       }
       const chosen = order.find((prefix) => byPrefix[prefix]);
       if (!chosen) {
-        throw host.error('VIP_REQUIRED',
-          'QQ音乐未返回播放地址：这首歌需要登录或绿钻会员。请在插件里网页登录 QQ音乐（VIP 歌曲需绿钻）后再播。');
+        // Only call it VIP when the track itself is pay-to-play;
+        // a free track with no purl is usually region/copyright,
+        // and telling the user to buy 绿钻 would be wrong.
+        const pay = track.pay || {};
+        const vipTrack = Number(pay.pay_play) > 0 || Number(pay.payplay) > 0;
+        if (vipTrack) {
+          throw host.error('VIP_REQUIRED',
+            'QQ音乐未返回播放地址：这首歌需要登录或绿钻会员。请在插件里网页登录 QQ音乐（VIP 歌曲需绿钻）后再播。');
+        }
+        throw host.error('ACCESS_DENIED',
+          'QQ音乐未返回这首歌的播放地址（可能因版权或地区限制，或登录已失效）。'
+          + '可先在插件里重新网页登录 QQ音乐再试；仍不行就是这首歌当前不可播。');
       }
       let sipHost = 'aqqmusic.tc.qq.com';
       for (const sip of rows(data.sip)) {
@@ -782,27 +837,52 @@ export default function createPlugin(host) {
           mimeType,
           url: 'https://' + sipHost + '/' + byPrefix[chosen],
           headers: {Referer: 'https://y.qq.com/'},
-          expiresAt: Date.now() + 2 * 60 * 60 * 1000,
+          // vkey validity is not stated upstream; a conservative
+          // finite expiry makes the host re-resolve instead of
+          // replaying a dead signed URL (null = unknown risks the
+          // host caching it indefinitely).
+          expiresAt: Date.now() + 30 * 60 * 1000,
         }],
       };
     },
     async lyrics(input) {
       const mid = resolveTrackMid(input);
-      const cookie = await sessionCookie(input);
-      const data = await requestJson(
-        'https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg?songmid=' + enc(mid) +
-          '&format=json&nobase64=1&g_tk=' + gtkOf(cookie) +
-          '&inCharset=utf8&outCharset=utf-8&platform=yqq.json',
-        {cookie});
-      const lyric = text(data?.lyric);
-      const trans = text(data?.trans);
-      if (!lyric) return {format: 'lrc', text: '', instrumental: true};
-      return {
-        format: 'lrc',
-        text: lyric.slice(0, 262144),
-        ...(trans ? {translation: trans.slice(0, 262144)} : {}),
-        instrumental: false,
-      };
+      // Lyrics are public and stable; cache the shaped result.
+      return cachedJson('qqmusic.lyrics.' + mid, 60 * 60 * 1000, async () => {
+        const cookie = await sessionCookie(input);
+        const data = await requestJson(
+          'https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg?songmid=' + enc(mid) +
+            '&format=json&nobase64=1&g_tk=' + gtkOf(cookie) +
+            '&inCharset=utf8&outCharset=utf-8&platform=yqq.json',
+          {cookie});
+        const lyric = text(data?.lyric);
+        const trans = text(data?.trans);
+        if (!lyric) {
+          // An upstream error code with no lyric is not "instrumental".
+          if (data && 'code' in data && Number(data.code) !== 0) {
+            throw host.error('SOURCE_ERROR', 'QQ音乐歌词接口未完成请求（code ' + data.code + '）');
+          }
+          return {format: 'lrc', text: '', instrumental: true};
+        }
+        const timed = /\[\d{1,3}:\d{2}(?:[.:]\d{1,3})?\]/.test(lyric);
+        const plain = lyric
+          .replace(/\[[^\]]*\]/g, '')
+          .split(/\r?\n/).map((line) => line.trim()).filter(Boolean).join('\n');
+        // Placeholder-only lyric ("纯音乐，请欣赏") is instrumental,
+        // not a one-line song the host should scroll.
+        if (/^(纯音乐|instrumental)/i.test(plain) && plain.length <= 20) {
+          return {format: 'lrc', text: '', instrumental: true, plainText: plain};
+        }
+        return {
+          format: 'lrc',
+          text: lyric.slice(0, 262144),
+          // Contract: translation is its own LRC string; drop a
+          // duplicate of the original instead of echoing it.
+          ...(trans && trans !== lyric ? {translation: trans.slice(0, 262144)} : {}),
+          ...(!timed && plain ? {plainText: plain.slice(0, 262144)} : {}),
+          instrumental: false,
+        };
+      });
     },
     async loginUi() {
       return {
