@@ -121,6 +121,9 @@ function mockHost({loggedIn = false, networkDown = false,
       if (url.includes('/api/videos/2833')) {
         return json(ok({
           ...LIST_ITEM,
+          // Real detail payloads carry absolute covers on the
+          // pic.efzstic.cn CDN (verified 2026-12-29), lists relative.
+          cover: 'https://pic.efzstic.cn/upload_01/a.jpg?auth_key=1-0-0-abc',
           episodes: [
             {ep_num: 1, duration: 315, status: 1, title: '测试短剧1'},
             {ep_num: 2, duration: 300, status: 1, title: '测试短剧2'},
@@ -254,6 +257,10 @@ test('detail and chapters', async () => {
   const detail = await plugin.detail({itemId: '2833'});
   validateResult('detail', detail, manifest, {itemId: '2833'});
   assert.equal(detail.title, '测试短剧');
+  // Detail cover on pic.efzstic.cn normalizes onto the declared
+  // pic.bnghgs.cn origin (undeclared origin = host source check
+  // reported 来源未提供封面 on device, 2026-12-29).
+  assert.equal(detail.cover.url, 'https://pic.bnghgs.cn/upload_01/a.jpg');
   const chapters = await plugin.chapters({itemId: '2833', page: 1});
   validateResult('chapters', chapters, manifest, {itemId: '2833', page: 1});
   assert.equal(chapters.items.length, 2);

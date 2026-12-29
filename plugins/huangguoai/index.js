@@ -1,4 +1,4 @@
-// 黄果短剧 (huangguoai) Orbis plugin. Version 0.1.11.
+// 黄果短剧 (huangguoai) Orbis plugin. Version 0.1.12.
 //
 // Site surface (verified 2026-12-28 against huangguoai.com, logged out):
 //   GET  /api/home/latest?page=N        最新 (20/页, data.total)
@@ -175,7 +175,8 @@ export default function createPlugin(host) {
   }
   function isCoverUrl(url) {
     const host = hostOf(url);
-    return host === 'pic.bnghgs.cn' || host.endsWith('.bnghgs.cn');
+    return host === 'pic.bnghgs.cn' || host.endsWith('.bnghgs.cn')
+      || host === 'pic.efzstic.cn' || host.endsWith('.efzstic.cn');
   }
   function isStreamUrl(url) {
     const host = hostOf(url);
@@ -295,6 +296,14 @@ export default function createPlugin(host) {
     if (url.startsWith('http://') && isCoverUrl('https://' + url.slice(7))) {
       url = 'https://' + url.slice(7);
     }
+    // Detail payloads carry absolute covers on pic.efzstic.cn while
+    // lists use relative paths; same path serves on pic.bnghgs.cn
+    // (verified 2026-12-29). Normalize known cover CDNs onto the
+    // declared PIC origin: an undeclared cover origin made the host
+    // source check report 「来源未提供封面」 on device.
+    const cdn = /^https:\/\/[a-z0-9-]+\.(?:bnghgs|efzstic)\.cn(\/[^?#]*)/i
+      .exec(url);
+    if (cdn) url = PIC + cdn[1];
     // Signed auth_key expires; the unsigned cover URL works (verified).
     // Bytes are AES-128-CBC encrypted (no plain-cover domain or field on
     // the site, verified 2026-12-28); decodeImage below returns the
