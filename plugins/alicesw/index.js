@@ -1,4 +1,4 @@
-// 爱丽丝书屋 (alicesw) Orbis plugin. Version 0.1.15.
+// 爱丽丝书屋 (alicesw) Orbis plugin. Version 0.1.16.
 //
 // Domestic-first (主人规矩 2026-12-29: 默认先使用国内，无法连接再使用
 // 国外): the default site is a domestic mirror (www.alicesw5.homes,
@@ -80,7 +80,7 @@ export default function createPlugin(host) {
   const FILTERS_TTL_MS = 10 * 60_000;
   const BLOCK_TTL_MS = 5 * 60_000;
   const SHELF_TTL_MS = 60_000;
-  const PLUGIN_VERSION = '0.1.15';
+  const PLUGIN_VERSION = '0.1.16';
 
   function text(value, max) {
     const s = String(value ?? '').trim();
@@ -205,6 +205,15 @@ export default function createPlugin(host) {
     return DEFAULT_SITE;
   }
 
+  // The site a session's token was copied from, normalized and checked
+  // against the declared-host whitelist; '' when absent/undeclared, so
+  // a tampered stored session can never steer tokens off-manifest.
+  function boundSiteOf(session) {
+    const hostname = session?.site ? parseHostname(session.site) : null;
+    return hostname && isDeclaredHost(hostname)
+      ? 'https://' + hostname : '';
+  }
+
   // Ordered sites to try for one request: the chosen/default domestic
   // mirror, the other domestic mirrors, then the permanent address.
   // A custom domain is user-forced: single site, no fallback. For auth
@@ -214,22 +223,45 @@ export default function createPlugin(host) {
   function siteCandidates(input, session, auth) {
     if (customSiteOf(input)) return [base(input)];
     const ordered = [base(input), ...DOMESTIC_SITES, PERMANENT_SITE];
-    if (auth && session?.site) {
-      const boundHostname = parseHostname(session.site);
-      if (boundHostname && isDeclaredHost(boundHostname)) {
-        ordered.splice(1, 0, 'https://' + boundHostname);
-      }
-    }
+    const boundSite = auth ? boundSiteOf(session) : '';
+    if (boundSite) ordered.splice(1, 0, boundSite);
     return [...new Set(ordered)];
   }
 
+  // Failures that say "this site could not serve the request" rather
+  // than "the request itself was refused": transport errors, timeouts,
+  // 5xx (HTTP status or envelope code alike), a status-0 response, and
+  // an unparseable body (a mirror answering with an HTML wall page).
+  // Only idempotent requests fall back on these (GETs, the reader
+  // ticket, the bookshelf add); auth refusals are handled separately.
   function isConnectionFailure(error) {
     if (!error) return false;
-    if (error.code === 'NETWORK_ERROR' || error.code === 'TIMEOUT') {
+    if (error.code === 'NETWORK_ERROR' || error.code === 'TIMEOUT'
+      || error.code === 'PARSE_ERROR') {
       return true;
     }
-    return error.code === 'HTTP_ERROR'
-      && Number(error.status) >= 500 && Number(error.status) < 600;
+    if (error.code !== 'HTTP_ERROR') return false;
+    const status = Number(error.status);
+    const serverCode = Number(error.serverCode);
+    return status === 0
+      || (status >= 500 && status < 600)
+      || (serverCode >= 500 && serverCode < 600);
+  }
+
+  // A 403 that is neither a reader-ticket rejection nor a paywall:
+  // on a mirror this is typically a WAF block or a token that only
+  // works on its bound site, so another site may still serve it.
+  function isSiteDenied(error) {
+    if (error?.code !== 'ACCESS_DENIED') return false;
+    if (Number(error.status) !== 403 && Number(error.serverCode) !== 403) {
+      return false;
+    }
+    const detail = `${error.serverCode ?? ''} ${error.serverMessage || ''}`;
+    return !/ticket|READER_TICKET|阅读票据|浏览器正常访问/i.test(detail)
+      && !/VIP|PAYMENT|PAID|UNLOCK|SUBSCRIPTION|PREMIUM/i
+        .test(String(error.serverCode ?? ''))
+      && !/付费章节|需要解锁|解锁后|会员专享|VIP章节/
+        .test(error.serverMessage || '');
   }
 
   // ---- session (access/refresh tokens) --------------------------------------
@@ -479,6 +511,12 @@ export default function createPlugin(host) {
     // ticket, bookshelf add) are never auto-retried: a rotation or an
     // add must not be replayed blindly. 429s surface with retryAfterMs.
     let response;
+    const politeSleep = async () => {
+      try { await host.sleep(600); } catch (error) {
+        if (error?.code === 'CANCELLED') throw error;
+        // A broken sleep must not mask the failure being retried.
+      }
+    };
     for (let attempt = 0; ; attempt++) {
       try {
         response = await host.request({
@@ -489,7 +527,7 @@ export default function createPlugin(host) {
         if (error && KNOWN_CODES.has(error.code)) throw error;
         if (method === 'GET' && attempt === 0
             && typeof host.sleep === 'function') {
-          await host.sleep(600);
+          await politeSleep();
           continue;
         }
         throw makeError('NETWORK_ERROR',
@@ -498,7 +536,7 @@ export default function createPlugin(host) {
       if (method === 'GET' && attempt === 0
           && [502, 503, 504].includes(Number(response?.status))
           && typeof host.sleep === 'function') {
-        await host.sleep(600);
+        await politeSleep();
         continue;
       }
       break;
@@ -633,11 +671,23 @@ export default function createPlugin(host) {
     // anyway, and the renewed session records the site that answered.
     const sites = siteCandidates(input, session, true);
     const key = `${sites.join(',')}|${fingerprint(session.refresh)}`;
-    let flight = refreshFlights.get(key);
+    // A settled flight is reused for a few seconds: one api() call
+    // walking its candidate chain would otherwise re-run the whole
+    // multi-site refresh at every candidate (and replay a rotated
+    // refresh token). Logout clears the map, so this never revives
+    // a session past a logout.
+    let entry = refreshFlights.get(key);
+    if (entry && entry.expiresAt && Date.now() >= entry.expiresAt) {
+      refreshFlights.delete(key);
+      entry = null;
+    }
+    let flight = entry?.flight;
     if (!flight) {
       flight = (async () => {
-        let sawInvalid = false;
+        const boundSite = boundSiteOf(session);
+        const invalidSites = new Set();
         let lastConnectionError = null;
+        let lastSiteError = null;
         for (let index = 0; index < sites.length; index++) {
           const site = sites[index];
           let result;
@@ -667,17 +717,21 @@ export default function createPlugin(host) {
           }
           const code = Number(result.envelopeCode);
           if ([400, 401, 403].includes(result.status) || [400, 401, 403].includes(code)) {
-            sawInvalid = true;
-            // Invalid on a mirror proves little (the token may be
-            // bound to the permanent address), but invalid on every
-            // mirror is just hammering: jump straight to permanent.
-            const permanentIndex = sites.indexOf(PERMANENT_SITE);
-            if (site !== PERMANENT_SITE && permanentIndex > index) {
-              index = permanentIndex - 1;
-            }
+            invalidSites.add(site);
+            // Invalid on a mirror proves little (the token may only
+            // work on its bound site or the permanent address), but
+            // invalid on every mirror is just hammering: jump to the
+            // bound site first, then the permanent address. (Jumping
+            // straight to permanent skipped the bound site entirely
+            // and could declare a bound token dead untried.)
+            const jump = [boundSite, PERMANENT_SITE]
+              .map((target) => sites.indexOf(target))
+              .find((at) => at > index);
+            if (jump !== undefined) index = jump - 1;
             continue;
           }
-          if (result.status >= 500 && result.status < 600) {
+          if ((result.status >= 500 && result.status < 600)
+            || (code >= 500 && code < 600)) {
             try {
               throwForResult(result, 'refresh_token 无效或已过期，请重新从浏览器复制');
             } catch (error) {
@@ -685,31 +739,57 @@ export default function createPlugin(host) {
             }
             continue;
           }
-          // 429 / malformed success: distinct from an invalid token.
+          if (result.status === 404 || code === 404
+            || (result.status >= 200 && result.status < 300)) {
+            // The refresh endpoint is missing on this mirror, or it
+            // answered a malformed "success" with no access token:
+            // a site problem, not proof the token is dead. Try the
+            // next site; surface it only if no site renews.
+            try {
+              throwForResult(result, 'refresh_token 无效或已过期，请重新从浏览器复制');
+            } catch (error) {
+              if (error.code === 'NOT_FOUND') {
+                error.message = '令牌续期失败：站点续期接口返回 404，稍后再试或重新复制令牌';
+              } else if (error.code === 'HTTP_ERROR'
+                || error.code === 'PARSE_ERROR') {
+                error.message = `令牌续期失败：${error.message}`;
+              }
+              lastSiteError = error;
+            }
+            continue;
+          }
+          // 429 and the rest: distinct from an invalid token, and a
+          // rate limit must not be dodged by hopping mirrors.
           try {
             throwForResult(result, 'refresh_token 无效或已过期，请重新从浏览器复制');
           } catch (error) {
-            if (error.code === 'NOT_FOUND') {
-              // A 404 here is the refresh endpoint, not a missing book.
-              error.message = '令牌续期失败：站点续期接口返回 404，稍后再试或重新复制令牌';
-            } else if (error.code === 'HTTP_ERROR' || error.code === 'PARSE_ERROR') {
+            if (error.code === 'HTTP_ERROR' || error.code === 'PARSE_ERROR') {
               error.message = `令牌续期失败：${error.message}`;
             }
             throw error;
           }
         }
-        // Every site that answered said the token is invalid -> dead.
-        // Sites that never answered prove nothing: surface the
-        // connection failure instead of logging the user out.
-        if (sawInvalid && !lastConnectionError) return null;
+        // Dead only when the authorities that could vouch for the
+        // token (its bound site and the permanent address, whichever
+        // are in the chain) all said invalid and nothing was left
+        // unanswered. A site that never answered, or whose refresh
+        // endpoint is broken, proves nothing: surface that failure
+        // instead of logging the user out.
+        const authorities = [boundSite, PERMANENT_SITE]
+          .filter((target) => target && sites.includes(target));
+        if (invalidSites.size && !lastConnectionError
+          && (!lastSiteError
+            || authorities.every((target) => invalidSites.has(target)))) {
+          return null;
+        }
         if (lastConnectionError) throw lastConnectionError;
+        if (lastSiteError) throw lastSiteError;
         return null;
       })();
-      refreshFlights.set(key, flight);
-      const cleanup = () => {
-        if (refreshFlights.get(key) === flight) refreshFlights.delete(key);
-      };
-      flight.then(cleanup, cleanup);
+      entry = {flight, expiresAt: 0};
+      refreshFlights.set(key, entry);
+      const settle = () => { entry.expiresAt = Date.now() + 5_000; };
+      flight.then(settle, settle);
     }
     const next = await flight;
     // A logout/clear during the flight wins: return the renewed session
@@ -736,34 +816,50 @@ export default function createPlugin(host) {
     let session = options.session
       ?? (auth ? await loadSession(input) : null);
     const candidates = siteCandidates(input, session, auth);
+    // A caller holding a site-bound artifact (the reader ticket)
+    // starts on the site that issued it, keeping the rest of the
+    // chain as fallback. Only reorders the existing chain, so a
+    // user-forced custom domain (single candidate) is never bypassed.
+    const preferredAt = options.preferredSite
+      ? candidates.indexOf(options.preferredSite) : -1;
+    if (preferredAt > 0) {
+      candidates.splice(preferredAt, 1);
+      candidates.unshift(options.preferredSite);
+    }
+    // At most one successful token renewal per api() call: if the
+    // renewed access token is still rejected on the bound/permanent
+    // site, rotating again at every candidate only churns tokens.
+    const refreshState = {renewed: false};
     let lastError = null;
     for (let index = 0; index < candidates.length; index++) {
       try {
-        return await apiAtSite(input, candidates[index], path, {
-          ...options, session,
+        const data = await apiAtSite(input, candidates[index], path, {
+          ...options, session, refreshState,
           onSessionRenewed: (renewed) => {
             session = renewed;
             options.onSessionRenewed?.(renewed);
           },
         });
+        options.onSiteUsed?.(candidates[index]);
+        return data;
       } catch (error) {
         lastError = error;
         const hasNext = index < candidates.length - 1;
         if (!hasNext) throw error;
         // Domestic first, foreign last: a connection failure moves to
-        // the next site (GETs only — a POST whose outcome is unknown
-        // must not replay). An auth refusal was rejected before
-        // executing, so retrying it on the session's bound site (or
-        // the permanent address) cannot double-apply anything.
-        if (method === 'GET' && isConnectionFailure(error)) continue;
-        if (auth && error?.code === 'AUTH_REQUIRED') {
+        // the next site (GETs, plus POSTs the caller marks idempotent
+        // — a POST whose outcome is unknown must not otherwise
+        // replay). An auth refusal was rejected before executing, so
+        // retrying it on the session's bound site (or the permanent
+        // address) cannot double-apply anything.
+        if ((method === 'GET' || options.replayOnConnectionFailure)
+          && isConnectionFailure(error)) continue;
+        if (auth && (error?.code === 'AUTH_REQUIRED'
+          || isSiteDenied(error))) {
           // A token rejected on a mirror may still be valid on its
           // bound site or the permanent address; other mirrors would
           // only repeat the rejection, so jump to those directly.
-          const boundHostname = session?.site
-            ? parseHostname(session.site) : null;
-          const boundSite = boundHostname && isDeclaredHost(boundHostname)
-            ? 'https://' + boundHostname : '';
+          const boundSite = boundSiteOf(session);
           const jump = candidates.findIndex((candidate, at) => at > index
             && (candidate === boundSite || candidate === PERMANENT_SITE));
           if (jump > index) {
@@ -771,6 +867,11 @@ export default function createPlugin(host) {
             continue;
           }
         }
+        // Anonymous (or already past the bound/permanent jump) 403:
+        // a WAF-blocked mirror should not sink a public GET when the
+        // next domestic mirror may serve it. Ticket/paywall 403s are
+        // excluded by isSiteDenied; 429s never hop mirrors.
+        if (method === 'GET' && isSiteDenied(error)) continue;
         throw error;
       }
     }
@@ -780,7 +881,7 @@ export default function createPlugin(host) {
   async function apiAtSite(input, site, path, {
     method = 'GET', body, auth = false, headers = {},
     session: sessionOverride, persistRefresh = true, onSessionRenewed,
-    refreshAllowLoggedOut = false, refreshGeneration,
+    refreshAllowLoggedOut = false, refreshGeneration, refreshState,
   } = {}) {
     let session = sessionOverride;
     const attempt = (access) => requestJson(site + '/api/v1' + path, {
@@ -794,10 +895,16 @@ export default function createPlugin(host) {
       ...(body !== undefined ? {body} : {}),
     });
     let access = session?.access || '';
-    if (auth && session && !access && session.refresh) {
+    const tryRefresh = async () => {
+      if (refreshState?.renewed) return null;
       const renewed = await refreshSession(input, session,
         {persist: persistRefresh, allowLoggedOut: refreshAllowLoggedOut,
           generation: refreshGeneration});
+      if (renewed && refreshState) refreshState.renewed = true;
+      return renewed;
+    };
+    if (auth && session && !access && session.refresh) {
+      const renewed = await tryRefresh();
       if (renewed) {
         session = renewed;
         access = renewed.access;
@@ -813,9 +920,7 @@ export default function createPlugin(host) {
       && isAuthFailure(result)) {
       // Covers HTTP 401 and envelope code:401 alike. Ticket errors are
       // excluded by isAuthFailure so the reader can refetch its ticket.
-      const renewed = await refreshSession(input, session,
-        {persist: persistRefresh, allowLoggedOut: refreshAllowLoggedOut,
-          generation: refreshGeneration});
+      const renewed = await tryRefresh();
       if (renewed) {
         session = renewed;
         access = renewed.access;
@@ -925,7 +1030,9 @@ export default function createPlugin(host) {
     const session = await loadSession(input);
     const accountFp = session
       ? fingerprint(session.access || session.refresh) : 'anon';
-    if (ticketUsable(ticketMemo, site, accountFp)) return ticketMemo.token;
+    if (ticketUsable(ticketMemo, site, accountFp)) {
+      return {token: ticketMemo.token, site};
+    }
     const generation = ticketGeneration;
     const key = `${site}|${accountFp}|${generation}`;
     let flight = ticketFlights.get(key);
@@ -937,7 +1044,7 @@ export default function createPlugin(host) {
           if (ticketUsable(stored, site, accountFp)
             && generation === ticketGeneration) {
             ticketMemo = stored;
-            return stored.token;
+            return {token: stored.token, site};
           }
         } catch { /* fall through to a fresh ticket */ }
         const client = 'web-reader-1';
@@ -1011,7 +1118,7 @@ export default function createPlugin(host) {
             await host.storage?.set(TICKET_KEY, JSON.stringify(memo));
           } catch { /* ignore */ }
         }
-        return token;
+        return {token, site};
       })();
       ticketFlights.set(key, flight);
       const cleanup = () => {
@@ -1634,7 +1741,11 @@ export default function createPlugin(host) {
   async function addBookToShelf(input, itemId) {
     try {
       await api(input, `/bookshelf/books/${encodeURIComponent(itemId)}`, {
+        // Adding is idempotent (already-on-shelf counts as success
+        // below), so an ambiguous connection failure may replay on
+        // the next mirror instead of failing the add outright.
         method: 'POST', body: {}, auth: true,
+        replayOnConnectionFailure: true,
       });
     } catch (error) {
       // Idempotent: already on the shelf counts as success.
@@ -1694,7 +1805,7 @@ export default function createPlugin(host) {
           },
           {
             key: 'customSite', title: '自定义域名', type: 'text',
-            description: '可选，填了优先。如 alicesw7.homes',
+            description: '可选，填了优先且不回退。如 alicesw7.homes',
             placeholder: 'alicesw7.homes',
           },
           {
@@ -1821,9 +1932,11 @@ export default function createPlugin(host) {
           notePersistedRenewed();
         }
         let renewedDuringValidate = null;
+        let validatedSite = '';
         const raw = await api(input, '/users/me', {
           auth: true,
           session,
+          onSiteUsed: (site) => { validatedSite = site; },
           persistRefresh: true,
           refreshAllowLoggedOut: true,
           refreshGeneration: generationAtStart,
@@ -1844,6 +1957,10 @@ export default function createPlugin(host) {
           throw error;
         }
         if (renewedDuringValidate) session = renewedDuringValidate;
+        // Bind the session to the site that actually validated the
+        // token (it may be the bound/permanent fallback, not the
+        // domestic mirror the paste was aimed at).
+        if (validatedSite) session = {...session, site: validatedSite};
         loggedOutState = null;
         await saveSession(session, baseSettingsHash, generationAtStart);
         await clearTicket(); // ticket is account-bound
@@ -2240,7 +2357,7 @@ export default function createPlugin(host) {
         return /UNAUTHORIZED|AUTH|TOKEN|LOGIN/i.test(code)
           || /登录|登陆|令牌|token|unauthorized/i.test(message);
       }
-      let ticket = await readerTicket(input);
+      let {token: ticket, site: ticketSite} = await readerTicket(input);
       let useAuth = Boolean(session?.access || session?.refresh);
       let ticketRetried = false;
       let data;
@@ -2248,6 +2365,10 @@ export default function createPlugin(host) {
         try {
           data = await api(input, chapterPath, {
             ...(useAuth ? {auth: true} : {}),
+            // The ticket may be bound to its issuing site: start the
+            // chapter request there instead of on a mirror that
+            // would reject the ticket (or never minted it).
+            preferredSite: ticketSite,
             headers: {
               'X-Reader-Client': 'web-reader-1',
               'X-Reader-Token': ticket,
@@ -2261,7 +2382,7 @@ export default function createPlugin(host) {
             // refetch exactly once, then judge the retry on its merits.
             ticketRetried = true;
             await clearTicket(ticket);
-            ticket = await readerTicket(input);
+            ({token: ticket, site: ticketSite} = await readerTicket(input));
             continue;
           }
           if (kind === 'locked') {
@@ -2289,7 +2410,7 @@ export default function createPlugin(host) {
             // the chapter needs login.
             ticketRetried = true;
             await clearTicket(ticket);
-            ticket = await readerTicket(input);
+            ({token: ticket, site: ticketSite} = await readerTicket(input));
             continue;
           }
           throw error;

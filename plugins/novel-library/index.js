@@ -28,7 +28,7 @@ export default function createPlugin(host) {
 // the 1000 cap matches the SDK per-page item limit and keeps nextPage
 // semantics for larger libraries.
   const PAGE_SIZE = 1000;
-  const PLUGIN_VERSION = '0.3.14';
+  const PLUGIN_VERSION = '0.3.15';
   const TOKEN_KEY = 'novel-library.githubToken';
   const LOGGED_OUT_KEY = 'novel-library.loggedOutToken';
   const MEMO_TTL_MS = 600_000; // 10 minutes, same as the host-cache TTL below
@@ -263,12 +263,12 @@ export default function createPlugin(host) {
   function config(input, storedToken = '') {
     const settings = settingsOf(input);
     const repo = scalarText(settings.repo);
-    if (!validRepoSlug(repo)) {
+    if (repo.length > 200 || !validRepoSlug(repo)) {
       throw host.error('BAD_INPUT', '请在插件设置里填写私有书库仓库（owner/repo 格式）');
     }
     // A blank / whitespace-only branch means the default branch.
     const branch = scalarText(settings.branch) || 'main';
-    if (!/^[A-Za-z0-9_.\/-]+$/.test(branch) || branch.includes('..') ||
+    if (branch.length > 255 || !/^[A-Za-z0-9_.\/-]+$/.test(branch) || branch.includes('..') ||
         branch.startsWith('/') || branch.endsWith('/') || branch.includes('//') ||
         hasDotSegment(branch)) {
       throw host.error('BAD_INPUT', '分支名无效');
@@ -279,7 +279,8 @@ export default function createPlugin(host) {
       || scalarText(storedToken).replace(/\s+/g, '');
     let coverRepo = scalarText(settings.coverRepo);
     if (coverRepo.toLowerCase() === 'none') coverRepo = 'none';
-    if (coverRepo && coverRepo !== 'none' && !validRepoSlug(coverRepo)) {
+    if (coverRepo && coverRepo !== 'none' &&
+        (coverRepo.length > 200 || !validRepoSlug(coverRepo))) {
       throw host.error('BAD_INPUT', '封面仓库无效（owner/repo 格式，留空用默认规则，填 none 关闭封面）');
     }
     return { repo, branch, token, coverRepo };
@@ -474,7 +475,7 @@ export default function createPlugin(host) {
   async function githubWebRaw(input, path) {
     const { repo, branch } = await configAsync(input);
     const response = await hostRequest({
-      url: `https://github.com/${repo}/raw/${encodeURIComponent(branch)}/${encodePath(path)}`,
+      url: `https://github.com/${repo}/raw/${encodePath(branch)}/${encodePath(path)}`,
       method: 'GET',
       headers: { Accept: 'text/plain' },
     });
@@ -834,18 +835,43 @@ export default function createPlugin(host) {
     const { repo, coverRepo } = cfg;
     if (coverRepo === 'none') return '';
     const explicit = String(book.cover || '').trim();
-    if (explicit) {
+    if (explicit && explicit.length <= 2048) {
       const url = parseHttpUrl(explicit);
-      if (url && url.protocol === 'https:' && DECLARED_HOSTS.has(url.hostname)) {
-        // Domestic first: a cover hosted on GitHub itself is served
-        // through the gh-proxy mirror, same as the mirror covers.
-        if (url.hostname === 'raw.githubusercontent.com'
-          || url.hostname === 'github.com') {
-          return 'https://gh-proxy.org/' + explicit;
+      if (url && DECLARED_HOSTS.has(url.hostname)) {
+        // An api.github.com cover needs an Authorization header the
+        // image loader never sends; it can only show as a broken
+        // image, so fall through to the mirror instead.
+        if (url.hostname !== 'api.github.com') {
+          // Domestic first: a cover hosted on GitHub itself is served
+          // through the gh-proxy mirror, same as the mirror covers --
+          // but only a plain public URL may be handed to the proxy.
+          // Embedded userinfo, a non-default port, or a credential-
+          // bearing query (signed/token URL) stays direct, exactly as
+          // before the proxy rewrite: the proxy must never receive a
+          // credential. The proxied form is rebuilt from parsed parts
+          // (scheme/host normalized, fragment dropped, http upgraded)
+          // so case/whitespace variants proxy the same as canonical
+          // ones; a github.com /blob/ page URL (HTML, never an image)
+          // becomes its /raw/ form first.
+          const credentialQuery = /(?:^|[?&])(?:token|access_token|auth|signature|sig|key|password|secret)=/i
+            .test(url.search);
+          if ((url.hostname === 'raw.githubusercontent.com'
+              || url.hostname === 'github.com')
+              && !url.username && !url.password && !url.port
+              && !credentialQuery) {
+            let pathname = url.pathname;
+            if (url.hostname === 'github.com') {
+              pathname = pathname.replace(
+                /^(\/[^/]+\/[^/]+)\/blob\//, '$1/raw/');
+            }
+            return 'https://gh-proxy.org/https://' + url.hostname
+              + pathname + url.search;
+          }
+          if (url.protocol === 'https:') return explicit;
         }
-        return explicit;
       }
-      // Relative path or junk: fall through to mirror.
+      // Relative path, junk, http on a non-GitHub host, or an
+      // api.github.com URL: fall through to mirror.
     }
     let mirror = coverRepo;
     if (!mirror) {
@@ -883,7 +909,7 @@ export default function createPlugin(host) {
     return {
       id: book.id,
       title: capText(String(book.title || ''), 1024),
-      url: `https://github.com/${repo}/blob/${encodeURIComponent(branch)}/${encodePath(book.editions[0]?.path || '')}`,
+      url: `https://github.com/${repo}/blob/${encodePath(branch)}/${encodePath(book.editions[0]?.path || '')}`,
       ...(cover ? { cover: { url: cover } } : {}),
       authors,
       // Opaque author identity for scoped search (SDK: 1-1024 chars);
@@ -1105,6 +1131,17 @@ export default function createPlugin(host) {
             return { loggedIn: false,
               message: 'GitHub 令牌无效或已过期：请点「登录」换新的只读令牌，或网页登录 GitHub' };
           }
+          // The token is valid but cannot see this repo (404 hides
+          // private repos) or is denied (403, e.g. SSO/scope): for
+          // this plugin that is not a working login, so report
+          // logged-out with guidance instead of throwing. Rate-limit
+          // and network errors still surface as themselves below, so
+          // a transient failure is never misreported as logged-out.
+          if (error?.code === 'NOT_FOUND' || error?.code === 'ACCESS_DENIED') {
+            return { loggedIn: false,
+              message: '只读令牌看不到这个书库仓库：请检查设置里的仓库名，'
+                + '并确认令牌已授权该仓库 Contents 只读，或改用网页登录 GitHub' };
+          }
           throw error;
         }
         return { loggedIn: true, nickname: `只读令牌 · ${repo}`,
@@ -1130,7 +1167,7 @@ export default function createPlugin(host) {
       const state = await plugin.profile(input);
       if (!state.loggedIn) return { signedIn: false };
       return { signedIn: true,
-        displayName: String(state.nickname || '').slice(0, 512) };
+        displayName: capText(String(state.nickname || ''), 512) };
     },
 
     // Clears the stored token, the in-memory memo and the host-cached
@@ -1147,9 +1184,19 @@ export default function createPlugin(host) {
       if (prints.size) await saveLoggedOut([...prints]);
       booksMemo = null;
       try {
-        const cacheKey = cacheKeyOf(await configAsync(input));
+        // The catalog may be cached under the settings-token, stored-
+        // token, or web identity depending on how it was fetched
+        // (configAsync after the tombstone above would only name one
+        // of them); clear every variant so logout really drops it.
         // HostCache contract: remove(key), there is no delete().
-        if (typeof host.cache?.remove === 'function') await host.cache.remove(cacheKey);
+        if (typeof host.cache?.remove === 'function') {
+          const { repo, branch } = config(input);
+          const keys = new Set([settingsToken, storedToken, '']
+            .map((token) => cacheKeyOf({repo, branch, token})));
+          for (const key of keys) {
+            try { await host.cache.remove(key); } catch { /* best effort */ }
+          }
+        }
       } catch { /* unconfigured or cache unavailable: memo already cleared */ }
       storedTokenMemo = '';
       try {
@@ -1309,7 +1356,7 @@ export default function createPlugin(host) {
         return {
           kind: 'ebook',
           format,
-          resource: { url: `https://github.com/${repo}/raw/${encodeURIComponent(branch)}/${encodePath(edition.path)}` },
+          resource: { url: `https://github.com/${repo}/raw/${encodePath(branch)}/${encodePath(edition.path)}` },
           filename,
         };
       }

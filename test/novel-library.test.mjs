@@ -108,8 +108,8 @@ function defaultHandler(state = {}) {
 
 const tokenSettings = { repo: 'someone/novel-library', branch: 'main', githubToken: 'mock-token-1' };
 
-test('manifest is 0.3.14 and declares the LFS media origin', () => {
-  assert.equal(manifest.version, '0.3.14');
+test('manifest is 0.3.15 and declares the LFS media origin', () => {
+  assert.equal(manifest.version, '0.3.15');
   assert.ok(manifest.permissions.network.origins.includes('https://media.githubusercontent.com'));
 });
 
@@ -258,7 +258,7 @@ test('switching tokens does not serve the previous identity cache', async () => 
   assert.equal(keys.length, 2);
   assert.notEqual(keys[0], keys[1]);
   for (const key of keys) {
-    assert.match(key, /:v0.3.14:/);
+    assert.match(key, /:v0.3.15:/);
     assert.doesNotMatch(key, /mock-token/);
   }
   const catalogCalls = host.calls.filter((call) => call.url.includes('/contents/catalog.json'));
@@ -480,19 +480,19 @@ test('unfilled repo: profile logged-out with hint, loginUi prompts first', async
   }
 });
 
-test('branch with slash is URL-encoded in web mode; blank branch is main', async () => {
+test('branch with slash keeps slashes in web mode (0.3.15); blank branch is main', async () => {
   const host = mockHost(defaultHandler());
   const plugin = createPlugin(host);
   const slashSettings = { repo: 'someone/novel-library', branch: 'feature/foo' };
   const { items } = await plugin.latest({ page: 1, settings: slashSettings });
   const catalogCall = host.calls.find((call) => call.url.includes('/raw/'));
-  assert.ok(catalogCall.url.includes('/raw/feature%2Ffoo/catalog.json'), catalogCall.url);
-  assert.ok(items[0].url.includes('/blob/feature%2Ffoo/'), items[0].url);
+  assert.ok(catalogCall.url.includes('/raw/feature/foo/catalog.json'), catalogCall.url);
+  assert.ok(items[0].url.includes('/blob/feature/foo/'), items[0].url);
   const { items: chapters } = await plugin.chapters(
     { page: 1, itemId: items[0].id, settings: slashSettings });
   const read = await plugin.read(
     { itemId: items[0].id, chapterId: chapters[0].id, settings: slashSettings });
-  assert.ok(read.resource.url.includes('/raw/feature%2Ffoo/'), read.resource.url);
+  assert.ok(read.resource.url.includes('/raw/feature/foo/'), read.resource.url);
 
   const blankHost = mockHost(defaultHandler());
   const blank = createPlugin(blankHost);

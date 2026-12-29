@@ -7,7 +7,7 @@
       "id": "cn.zhang.orbis.alicesw",
       "name": "爱丽丝书屋",
       "mediaType": "novel",
-      "version": "0.1.15",
+      "version": "0.1.16",
       "apiVersion": "0.1",
       "author": "Ziyu",
       "description": "爱丽丝书屋全站插件：热度周榜发现、浏览、搜索、分类与标签、章节阅读。点「登录」按引导粘贴令牌后可看书架、读登录后章节。默认国内镜像 alicesw5.homes，连不上自动换国内镜像、最后回退永久地址 alicesw.com；设置可切镜像或填自定义域名（仅已声明模式，自定义不回退）。令牌绑定复制它的站点，换站书架不丢、可能要重新复制令牌。",
@@ -75,10 +75,10 @@
           "https://cdn.jsdelivr.net/gh/zzh-ziyu/orbis-plugins@main/dist/cn.zhang.orbis.alicesw.zip",
           "https://zzh-ziyu.github.io/orbis-plugins/dist/cn.zhang.orbis.alicesw.zip"
         ],
-        "sha256": "5782b505410f5447f1450415955f5e8b0b0d5a74ffbc6b007fae685f3afbf011",
-        "size": 119927
+        "sha256": "f50dca2405bd16837fa8841b47228650818f699b3fabcdfb356ae1fcad727a67",
+        "size": 126126
       },
-      "updatedAt": "2026-12-29T13:08:27Z"
+      "updatedAt": "2026-12-29T14:12:58Z"
     },
     {
       "id": "cn.zhang.orbis.emby",
@@ -151,7 +151,7 @@
       "id": "cn.zhang.orbis.novel-library",
       "name": "我的小说库",
       "mediaType": "novel",
-      "version": "0.3.14",
+      "version": "0.3.15",
       "apiVersion": "0.1",
       "author": "Ziyu",
       "description": "直连 GitHub 私有小说库仓库（catalog.json + 整本 TXT），插件内网页登录 GitHub 或填只读令牌，无需自建服务器。封面走国内 gh-proxy 镜像优先；私有目录与正文没有国内镜像（令牌不经第三方代理），api.github.com 连不上时目录回退网页登录会话。",
@@ -177,10 +177,10 @@
           "https://cdn.jsdelivr.net/gh/zzh-ziyu/orbis-plugins@main/dist/cn.zhang.orbis.novel-library.zip",
           "https://zzh-ziyu.github.io/orbis-plugins/dist/cn.zhang.orbis.novel-library.zip"
         ],
-        "sha256": "eb9f55b8a31f7b6bdb52381b47ddd7d9cf3d2521f86b7fa707a6fd2150c0dc47",
-        "size": 63529
+        "sha256": "3bb8fbe817420ec271bc877434efdde48cebc466d831daeeabfb0ebbc8e58db0",
+        "size": 66277
       },
-      "updatedAt": "2026-12-29T13:08:27Z"
+      "updatedAt": "2026-12-29T14:12:58Z"
     },
     {
       "id": "cn.zhang.orbis.qidian",
@@ -222,7 +222,7 @@
       "id": "cn.zhang.orbis.qqmusic",
       "name": "QQ音乐",
       "mediaType": "audio",
-      "version": "0.1.10",
+      "version": "0.1.11",
       "apiVersion": "0.1",
       "author": "Ziyu",
       "description": "QQ音乐插件：发现页默认每日30首（登录后为账号日推，未登录为飙升榜前30），可切推荐歌单与排行榜，搜索歌曲/专辑/歌单/歌手，歌单/专辑/榜单曲目，歌词。免费歌曲未登录可播 128k/AAC 完整版；320k、无损与 VIP 歌曲需在插件内网页登录自己的 QQ音乐账号（VIP 需绿钻），拿不到播放地址会明确报错、不做假播放。登录 cookie 只存本机插件会话，不进仓库。",
@@ -255,11 +255,11 @@
           "https://cdn.jsdelivr.net/gh/zzh-ziyu/orbis-plugins@main/dist/cn.zhang.orbis.qqmusic.zip",
           "https://zzh-ziyu.github.io/orbis-plugins/dist/cn.zhang.orbis.qqmusic.zip"
         ],
-        "sha256": "fd7090ea5007b856470206dc19ac41db7bc05513e07ad00e3c05a546ac75835a",
-        "size": 46348
+        "sha256": "bc0d5a14a583b840f6123197b0c125d5ec4941edf31e4d50399038e569740604",
+        "size": 49426
       },
-      "updatedAt": "2026-12-29T13:08:27Z"
+      "updatedAt": "2026-12-29T14:12:58Z"
     }
   ],
-  "updatedAt": "2026-12-29T13:08:27Z"
+  "updatedAt": "2026-12-29T14:12:58Z"
 }

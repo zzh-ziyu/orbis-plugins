@@ -1,4 +1,4 @@
-// QQ音乐 (y.qq.com) connector for Orbis. Version 0.1.10.
+// QQ音乐 (y.qq.com) connector for Orbis. Version 0.1.11.
 // Domestic-first: every endpoint/CDN here is already domestic
 // (qq.com / gtimg.cn / tc.qq.com); resolve hands the host several
 // sip CDN hosts as fallback sources.
@@ -72,12 +72,13 @@ export default function createPlugin(host) {
   // profile, library, daily-30 or vkey playback URLs: those are
   // account-bound or expiring, and a cached copy would outlive logout.
   // Any cache failure falls through to a live fetch.
-  async function cachedJson(key, ttlMs, load) {
+  async function cachedJson(key, ttlMs, load, cacheIf) {
     try {
       const hit = await host.cache?.get(key);
       if (typeof hit === 'string' && hit) return JSON.parse(hit);
     } catch { /* cache unavailable: fetch live */ }
     const value = await load();
+    if (cacheIf && !cacheIf(value)) return value;
     try {
       const raw = JSON.stringify(value);
       if (raw && raw.length <= 1024 * 1024) {
@@ -99,6 +100,10 @@ export default function createPlugin(host) {
   // or a new paste via login()) is honoured again.
   const LOGGED_OUT_KEY = 'qqmusic.loggedOut';
   let loggedOutPrints = null; // null = not loaded yet
+  let loggedOutLoad = null; // in-flight load; concurrent callers share it
+  // (a bare [] sentinel would let a concurrent caller read an empty
+  // tombstone while storage is still loading and resurrect the
+  // logged-out cookie for that one call).
   function fingerprint(value) {
     let hash = 0x811c9dc5;
     for (let i = 0; i < value.length; i++) {
@@ -109,18 +114,28 @@ export default function createPlugin(host) {
   }
   async function loadLoggedOut() {
     if (loggedOutPrints !== null) return loggedOutPrints;
-    loggedOutPrints = [];
-    try {
-      const raw = await host.storage?.get(LOGGED_OUT_KEY);
-      const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
-      if (Array.isArray(parsed?.prints)) {
-        loggedOutPrints = parsed.prints.filter((p) => typeof p === 'string');
-      }
-    } catch { /* in-memory tombstone still applies */ }
-    return loggedOutPrints;
+    if (!loggedOutLoad) {
+      loggedOutLoad = (async () => {
+        let prints = [];
+        try {
+          const raw = await host.storage?.get(LOGGED_OUT_KEY);
+          const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
+          if (Array.isArray(parsed?.prints)) {
+            prints = parsed.prints.filter((p) => typeof p === 'string');
+          }
+        } catch { /* in-memory tombstone still applies */ }
+        if (loggedOutPrints === null) loggedOutPrints = prints;
+        return loggedOutPrints;
+      })();
+    }
+    return loggedOutLoad;
   }
   async function saveLoggedOut(prints) {
+    // Cap the tombstone list: it only needs to cover cookies still
+    // readable from settings/jar, and an explicit login clears it.
+    prints = prints.slice(-50);
     loggedOutPrints = prints;
+    loggedOutLoad = null;
     try {
       if (prints.length) {
         await host.storage?.set(LOGGED_OUT_KEY, JSON.stringify({prints}));
@@ -200,6 +215,9 @@ export default function createPlugin(host) {
     if (cookie) headers.Cookie = cookie;
     if (body) headers['Content-Type'] = 'application/json';
     const reply = await host.request({url, method, headers, body});
+    if (!reply || typeof reply.status !== 'number') {
+      throw host.error('NETWORK_ERROR', '连不上 QQ音乐，请稍后重试');
+    }
     if (reply.status === 429) throw host.error('RATE_LIMITED', 'QQ音乐请求过于频繁，请稍后重试', {retryAfterMs: 30000});
     if (reply.status < 200 || reply.status >= 300) {
       throw host.error('HTTP_ERROR', 'QQ音乐暂不可用（HTTP ' + reply.status + '）');
@@ -241,8 +259,17 @@ export default function createPlugin(host) {
     if (u.startsWith('http://')) u = 'https://' + u.slice(7);
     if (!u.startsWith('https://')) return '';
     // Only return covers on declared origins; an undeclared host makes the
-    // host reject the whole page.
-    const hostPart = u.slice(8).split('/')[0].split(':')[0].toLowerCase();
+    // host reject the whole page. Parse the authority strictly: a
+    // backslash is a path separator to URL parsers, so
+    // https://evil.com\@y.gtimg.cn/ would otherwise pass a naive
+    // suffix check while actually pointing at evil.com; userinfo (@)
+    // and non-443 ports are likewise not declared origins.
+    if (/[\s\\]/.test(u)) return '';
+    const authority = u.slice(8).split(/[/?#]/)[0];
+    if (!authority || authority.includes('@')) return '';
+    const [hostPart, port] = authority.toLowerCase().split(':');
+    if (port !== undefined && port !== '443') return '';
+    if (!/^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/.test(hostPart)) return '';
     const allowed = ['y.qq.com', 'y.gtimg.cn', 'p.qpic.cn'].includes(hostPart) ||
       hostPart.endsWith('.y.qq.com') || hostPart.endsWith('.gtimg.cn') ||
       hostPart.endsWith('.qpic.cn');
@@ -286,7 +313,7 @@ export default function createPlugin(host) {
       url: 'https://y.qq.com/n/ryqq/songDetail/' + mid,
       authors: artists,
       ...(artists.length ? {artist: artists.join(' / ')} : {}),
-      subtitle: trackAlbumName(song),
+      ...(trackAlbumName(song) ? {subtitle: trackAlbumName(song)} : {}),
       description: '',
       // Track-shaped fields so the host builds a playback queue from
       // discovery/search song lists (like playlist chapters) instead of
@@ -294,7 +321,7 @@ export default function createPlugin(host) {
       // square) on the lock-screen media card.
       playable: true,
       ...(trackAlbumName(song) ? {album: trackAlbumName(song)} : {}),
-      ...(albumMid ? {albumId: 'album:' + albumMid} : {}),
+      ...(ID_RE.test(albumMid) ? {albumId: 'album:' + albumMid} : {}),
       ...(Number.isFinite(Number(song?.interval)) && Number(song.interval) > 0
         ? {durationMs: Math.round(Number(song.interval) * 1000)} : {}),
       ...albumCover(albumMid),
@@ -313,7 +340,7 @@ export default function createPlugin(host) {
       title,
       ...(artists.length ? {artist: artists.join(' / ')} : {}),
       ...(trackAlbumName(song) ? {album: trackAlbumName(song)} : {}),
-      ...(trackAlbumMid(song) ? {albumId: 'album:' + trackAlbumMid(song)} : {}),
+      ...(ID_RE.test(trackAlbumMid(song)) ? {albumId: 'album:' + trackAlbumMid(song)} : {}),
       ...(Number.isFinite(interval) && interval > 0 ? {durationMs: Math.round(interval * 1000)} : {}),
       ...(vip ? {vip: true} : {}),
       playable: true,
@@ -369,7 +396,7 @@ export default function createPlugin(host) {
       title,
       url: 'https://y.qq.com/n/ryqq/toplist/' + topId,
       authors: ['QQ音乐'],
-      subtitle: groupName || '',
+      ...(groupName ? {subtitle: groupName} : {}),
       description: text(t?.intro).replace(/<br\s*\/?>/gi, '\n').slice(0, 500),
       ...(Number.isSafeInteger(count) && count >= 0 ? {trackCount: count} : {}),
       ...(cover ? {cover: {url: cover}} : {}),
@@ -381,7 +408,14 @@ export default function createPlugin(host) {
   function itemKey(itemId) {
     const m = /^(song|album|playlist|toplist|singer|daily):(.+)$/.exec(text(itemId));
     if (!m) throw host.error('BAD_INPUT', '作品标识无效');
-    return [m[1], m[2]];
+    // Validate the id shape per kind (the shapes this plugin itself
+    // emits) instead of sending NaN/garbage upstream or into cache keys.
+    const [, kind, id] = m;
+    const ok = kind === 'daily' ? id === '30'
+      : (kind === 'playlist' || kind === 'toplist') ? /^\d{1,20}$/.test(id)
+      : ID_RE.test(id);
+    if (!ok) throw host.error('BAD_INPUT', '作品标识无效');
+    return [kind, id];
   }
 
   async function toplists(input) {
@@ -676,7 +710,7 @@ export default function createPlugin(host) {
       if (kind === 'album') {
         const data = await albumDetail(input, id);
         const basic = data.basicInfo;
-        const item = albumItem({...basic, singerList: data.singer?.singerList || data.singerList});
+        const item = albumItem({...basic, albumMid: basic.albumMid || basic.mid || id, singerList: data.singer?.singerList || data.singerList});
         if (!item) throw host.error('PARSE_ERROR', 'QQ音乐专辑信息不完整');
         const count = Number(data.totalNum ?? basic.songNum ?? basic.totalNum);
         return {
@@ -689,13 +723,13 @@ export default function createPlugin(host) {
       if (kind === 'playlist') {
         const data = await playlistDetail(input, id, 0, 1);
         const dir = data.dirinfo;
-        const item = playlistItem({...dir, tid: dir.id, title: dir.title, songnum: dir.songnum});
+        const item = playlistItem({...dir, tid: dir.id ?? id, title: dir.title, songnum: dir.songnum});
         if (!item) throw host.error('PARSE_ERROR', 'QQ音乐歌单信息不完整');
         return {...item, description: text(dir.desc).slice(0, 4000), authors: item.authors.length ? item.authors : ['QQ音乐']};
       }
       if (kind === 'toplist') {
         const data = await toplistDetail(input, id, 0, 1);
-        const item = toplistItem({...data.data, song: rows(data.songInfoList).map((s) => ({cover: ''}))}, '');
+        const item = toplistItem({...data.data, topId: data.data.topId ?? id, song: rows(data.songInfoList).map((s) => ({cover: ''}))}, '');
         if (!item) throw host.error('PARSE_ERROR', 'QQ音乐榜单信息不完整');
         const cover = albumCover(text(rows(data.songInfoList)[0]?.album?.mid));
         return {
@@ -707,6 +741,7 @@ export default function createPlugin(host) {
       }
       const singer = await singerDetail(input, id);
       const basic = singer.basic_info;
+      if (!text(basic.name)) throw host.error('PARSE_ERROR', 'QQ音乐歌手信息不完整');
       const pic = ID_RE.test(text(basic.singer_pmid))
         ? 'https://y.gtimg.cn/music/photo_new/T001R300x300M000' + text(basic.singer_pmid) + '.jpg'
         : '';
@@ -786,7 +821,8 @@ export default function createPlugin(host) {
       const mid = resolveTrackMid(input);
       if (!/^[A-Za-z0-9]{10,20}$/.test(mid)) throw host.error('BAD_INPUT', '曲目标识无效');
       const {track} = await songDetail(input, mid);
-      const mediaMid = text(track.file?.media_mid) || mid;
+      const mediaMid = ID_RE.test(text(track.file?.media_mid))
+        ? text(track.file.media_mid) : mid;
       const quality = Object.hasOwn(QUALITY_ORDER, input?.settings?.quality)
         ? input.settings.quality : 'auto';
       const order = QUALITY_ORDER[quality];
@@ -806,7 +842,14 @@ export default function createPlugin(host) {
       for (const info of rows(data.midurlinfo)) {
         const filename = text(info?.filename);
         const prefix = filename.slice(0, 4);
-        if (text(info?.purl)) byPrefix[prefix] = text(info.purl);
+        // A usable purl is a signed path+query: no whitespace/control/
+        // backslash (those would be %-encoded in a real signed URL).
+        // A malformed top-quality purl must fall through to the next
+        // quality instead of becoming a dead primary source.
+        const purl = text(info?.purl).replace(/^\/+/, '');
+        if (purl && !/[\s\\]/.test(purl) && !byPrefix[prefix]) {
+          byPrefix[prefix] = purl;
+        }
       }
       const chosen = order.find((prefix) => byPrefix[prefix]);
       if (!chosen) {
@@ -826,17 +869,31 @@ export default function createPlugin(host) {
       // All QQ endpoints/CDNs are domestic already; hand the host
       // every distinct sip CDN host as its own source (same signed
       // purl) so one dead CDN falls back to the next instead of
-      // failing playback. Default host first when upstream lists none.
+      // failing playback. Hosts are lower-cased and label-validated
+      // (empty/hyphen-edge labels would be dead primaries shadowing
+      // good fallbacks); the known default host is appended as the
+      // last fallback when a slot remains. No cookie header is sent
+      // to any CDN — only the signed purl and a Referer.
       const sipHosts = [];
       for (const sip of rows(data.sip)) {
         const m = /^https?:\/\/([a-z0-9.-]+)\//i.exec(text(sip));
-        if (m && (m[1].endsWith('.tc.qq.com') || m[1].endsWith('.stream.qqmusic.qq.com'))
-          && !sipHosts.includes(m[1])) {
-          sipHosts.push(m[1]);
+        if (!m) continue;
+        const sipHost = m[1].toLowerCase();
+        if ((sipHost.endsWith('.tc.qq.com') || sipHost.endsWith('.stream.qqmusic.qq.com'))
+          && /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/.test(sipHost)
+          && !sipHosts.includes(sipHost)) {
+          sipHosts.push(sipHost);
         }
       }
-      if (!sipHosts.length) sipHosts.push('aqqmusic.tc.qq.com');
+      if (sipHosts.length < 3 && !sipHosts.includes('aqqmusic.tc.qq.com')) {
+        sipHosts.push('aqqmusic.tc.qq.com');
+      }
       const [label, mimeType] = FORMATS[chosen];
+      // vkey validity is not stated upstream; a conservative finite
+      // expiry (shared by every fallback source) makes the host
+      // re-resolve instead of replaying a dead signed URL (null =
+      // unknown risks the host caching it indefinitely).
+      const expiresAt = Date.now() + 30 * 60 * 1000;
       return {
         kind: 'audio',
         sources: sipHosts.slice(0, 3).map((sipHost, index) => ({
@@ -845,11 +902,7 @@ export default function createPlugin(host) {
           mimeType,
           url: 'https://' + sipHost + '/' + byPrefix[chosen],
           headers: {Referer: 'https://y.qq.com/'},
-          // vkey validity is not stated upstream; a conservative
-          // finite expiry makes the host re-resolve instead of
-          // replaying a dead signed URL (null = unknown risks the
-          // host caching it indefinitely).
-          expiresAt: Date.now() + 30 * 60 * 1000,
+          expiresAt,
         })),
       };
     },
@@ -890,7 +943,7 @@ export default function createPlugin(host) {
           ...(!timed && plain ? {plainText: plain.slice(0, 262144)} : {}),
           instrumental: false,
         };
-      });
+      }, (v) => Boolean(v?.text || v?.plainText));
     },
     async loginUi() {
       return {
@@ -948,7 +1001,7 @@ export default function createPlugin(host) {
     async accountProfile(input) {
       const p = await checkProfileWithFallback(input);
       return p.loggedIn
-        ? {signedIn: true, displayName: p.nickname, handle: p.uin ? 'QQ ' + p.uin : undefined}
+        ? {signedIn: true, displayName: p.nickname, ...(p.uin ? {handle: 'QQ ' + p.uin} : {})}
         : {signedIn: false};
     },
     async library(input) {
@@ -972,7 +1025,7 @@ export default function createPlugin(host) {
       if (!items.length && page === 1) {
         throw host.error('AUTH_REQUIRED', '没有读到我的歌单：登录可能已失效，请重新网页登录 QQ音乐');
       }
-      return {items, nextPage: mine.length >= PAGE_SIZE ? page + 1 : null};
+      return {items, nextPage: mine.length >= PAGE_SIZE && items.length ? page + 1 : null};
     },
     async logout(input) {
       // Suppress the exact cookie(s) being logged out (settings paste
