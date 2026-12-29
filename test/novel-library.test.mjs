@@ -108,8 +108,8 @@ function defaultHandler(state = {}) {
 
 const tokenSettings = { repo: 'someone/novel-library', branch: 'main', githubToken: 'mock-token-1' };
 
-test('manifest is 0.3.13 and declares the LFS media origin', () => {
-  assert.equal(manifest.version, '0.3.13');
+test('manifest is 0.3.14 and declares the LFS media origin', () => {
+  assert.equal(manifest.version, '0.3.14');
   assert.ok(manifest.permissions.network.origins.includes('https://media.githubusercontent.com'));
 });
 
@@ -213,9 +213,9 @@ test('covers: explicit declared URL wins, no cross-library mirror', async () => 
   const plugin = createPlugin(mockHost(defaultHandler()));
   const { items } = await plugin.latest({ page: 1, settings: tokenSettings });
   const byTitle = Object.fromEntries(items.map((item) => [item.title, item]));
-  // Explicit https cover on a declared origin is honoured.
+  // Explicit GitHub cover is served domestic-first via gh-proxy.
   assert.equal(byTitle['另一本'].cover.url,
-    'https://raw.githubusercontent.com/someone/covers/main/x.jpg');
+    'https://gh-proxy.org/https://raw.githubusercontent.com/someone/covers/main/x.jpg');
   // Undeclared explicit cover + someone else's library + no coverRepo:
   // no cover at all rather than the default owner's mirror or a broken URL.
   assert.equal(byTitle['未完之书'].cover, undefined);
@@ -258,7 +258,7 @@ test('switching tokens does not serve the previous identity cache', async () => 
   assert.equal(keys.length, 2);
   assert.notEqual(keys[0], keys[1]);
   for (const key of keys) {
-    assert.match(key, /:v0.3.13:/);
+    assert.match(key, /:v0.3.14:/);
     assert.doesNotMatch(key, /mock-token/);
   }
   const catalogCalls = host.calls.filter((call) => call.url.includes('/contents/catalog.json'));
@@ -908,4 +908,27 @@ test('catalog over one page still paginates with nextPage', async () => {
   const page2 = await plugin.latest({ page: 2, settings: tokenSettings });
   assert.equal(page2.items.length, 1);
   assert.equal(page2.nextPage, null);
+});
+
+test('catalog: api.github.com unreachable falls back to web session', async () => {
+  const fallback = createPlugin(mockHost(({ url }) => {
+    if (url.includes('api.github.com')) throw new Error('dns failed');
+    if (url.includes('/raw/') && url.endsWith('catalog.json')) {
+      return json(catalogA);
+    }
+    throw new Error('unexpected url ' + url);
+  }));
+  const page = await fallback.latest({ page: 1, settings: tokenSettings });
+  assert.ok(page.items.some((item) => item.title === '同名书'));
+
+  // No web session either: the original connection error surfaces,
+  // not a misleading "not logged in".
+  const noSession = createPlugin(mockHost(({ url }) => {
+    if (url.includes('api.github.com')) throw new Error('dns failed');
+    if (url.includes('/raw/')) return json('<html>login</html>', 401);
+    throw new Error('unexpected url ' + url);
+  }));
+  await assert.rejects(
+    () => noSession.latest({ page: 1, settings: tokenSettings }),
+    (error) => error.code === 'NETWORK_ERROR');
 });

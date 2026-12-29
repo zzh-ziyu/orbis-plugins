@@ -219,7 +219,7 @@ const emptyBooksPage = () => jsonResp(
   {total: 0, page: 1, page_size: 24, total_pages: 0, books: []});
 
 test('alicesw 0.1.7: custom domain whitelist, tokens never leave declared hosts', async () => {
-  assert.equal(manifest.version, '0.1.14');
+  assert.equal(manifest.version, '0.1.15');
   const host = hostWith(() => emptyBooksPage());
   const plugin = createPlugin(host);
   for (const bad of [
@@ -258,7 +258,8 @@ test('alicesw 0.1.7: custom domain whitelist, tokens never leave declared hosts'
   // Undeclared activeOrigin is never adopted.
   await plugin.latest({page: 1, activeOrigin: 'https://evil.example.com',
     settings: {discover: 'latest'}});
-  assert.ok(host.calls.at(-1).url.startsWith('https://www.alicesw.com/api/v1/books'));
+  assert.ok(host.calls.at(-1).url.startsWith('https://www.alicesw5.homes/api/v1/books'),
+    'undeclared activeOrigin falls back to the domestic default');
 });
 
 test('alicesw 0.1.7: reader ticket refetched once on chapter 401 and 403 ticket code', async () => {
@@ -493,7 +494,7 @@ test('alicesw 0.1.7: shape-tolerant mapping, flat shelf rows, pagination by tota
   assert.ok(search.items[1].tags.includes('玄幻'));
   assert.equal(search.items[2].cover, undefined, 'undeclared CDN cover dropped');
   assert.equal(search.items[3].cover.url, 'https://www.alicesw.com/covers/y.jpg');
-  assert.ok(search.items[0].cover.headers.Referer.startsWith('https://www.alicesw.com'));
+  assert.ok(search.items[0].cover.headers.Referer.startsWith('https://www.alicesw5.homes'));
   assert.equal(search.nextPage, 2);
   assert.equal((await plugin.search({query: 'full', page: 1})).nextPage, null,
     'total=24 means no next page even though heuristic might guess');
@@ -594,11 +595,11 @@ test('alicesw 0.1.7: body HTML entities, script/style, image attrs and placehold
   assert.ok(!texts.join('').includes('color'));
   const images = read.blocks.filter((b) => b.type === 'image');
   assert.deepEqual(images.map((b) => b.resource.url), [
-    'https://www.alicesw.com/img/a.jpg',
+    'https://www.alicesw5.homes/img/a.jpg',
     'https://img.321cdn.com/c.jpg',
     'https://www.alicesw.com/img/d.jpg',
   ]);
-  assert.ok(images[0].resource.headers.Referer.startsWith('https://www.alicesw.com'));
+  assert.ok(images[0].resource.headers.Referer.startsWith('https://www.alicesw5.homes'));
   assert.equal(texts.filter((t) => t === '（图片无法显示）').length, 1,
     'undeclared image dropped with a placeholder');
   await assert.rejects(() => plugin.read({itemId: '1', chapterId: '2'}),
@@ -675,7 +676,7 @@ test('alicesw rescan: image nested in p keeps order, block tags separate', async
   validateResult('read', read, manifest, {itemId: '1', chapterId: '1'});
   assert.deepEqual(read.blocks.map((b) => b.type === 'image' ? '[img]' : b.text),
     ['甲', '乙', '[img]', '丙', '丁', '戊', '标题', '引文', '己', '庚']);
-  assert.equal(read.blocks[2].resource.url, 'https://www.alicesw.com/img/a.jpg');
+  assert.equal(read.blocks[2].resource.url, 'https://www.alicesw5.homes/img/a.jpg');
 });
 
 test('alicesw rescan: preview plain text does not truncate encoded full text', async () => {
@@ -1233,7 +1234,8 @@ test('alicesw 0.1.8: read distinguishes ticket, token and locked-chapter 401s', 
     const read = await plugin.read({
       itemId: '1', chapterId: '1', settings: {accessToken: 'stale-token'}});
     assert.equal(read.blocks[0].text, '免费正文', JSON.stringify(payload));
-    assert.equal(chapterCalls, 2, 'auth attempt then anonymous retry');
+    assert.equal(chapterCalls, 3,
+      'domestic auth, permanent-address auth retry, then anonymous');
     assert.equal(ticketCount, 1, 'token 401 does not refetch the ticket');
   }
 
@@ -1379,7 +1381,8 @@ test('alicesw 0.1.13: settings are short, no token fields, session survives toke
   assert.deepEqual(items.map((i) => i.key),
     ['site', 'customSite', 'discover', 'splitParagraphs']);
   assert.deepEqual(Object.values(items[0].options),
-    ['永久地址', 'alicesw.homes', 'alicesw5.homes']);
+    ['国内镜像（默认）', '国内镜像 4', '国内镜像 8', '永久地址（回退）']);
+  assert.equal(items[0].defaultValue, 'https://www.alicesw5.homes');
   assert.ok(items.every((i) => !i.description || i.description.length <= 30));
   assert.deepEqual(Object.values(items[3].options), ['适中', '拆细', '不拆']);
 });
@@ -1409,7 +1412,7 @@ test('alicesw 0.1.11: loginUi guided paste shape follows the chosen domain', asy
   const plugin = createPlugin(mockHost());
   const ui = await plugin.loginUi({});
   validateResult('loginUi', ui, manifest);
-  assert.equal(ui.webLoginUrl, 'https://www.alicesw.com/login');
+  assert.equal(ui.webLoginUrl, 'https://www.alicesw5.homes/login');
   // No fake web login: cookie capture off, no required cookies/probes.
   assert.equal(ui.captureWebCookies, false);
   assert.equal(ui.requiredCookies, undefined);
@@ -1572,4 +1575,66 @@ test('alicesw 0.1.12: login state + shelf detection surface', async () => {
     {event: 'bookshelf', media: 'novel', itemId: '51291', active: false});
   assert.deepEqual([unsynced.ok, unsynced.synced], [false, false]);
   assert.match(unsynced.message, /网站上移除/);
+});
+
+// --- 0.1.15: domestic-first mirrors, permanent address as fallback ---
+test('alicesw 0.1.15: connection failure walks domestic mirrors before permanent', async () => {
+  const hosts = [];
+  const host = hostWith(({url}) => {
+    hosts.push(new URL(url).hostname);
+    if (url.includes('alicesw5.homes')) throw new Error('dns failed');
+    if (url.includes('alicesw4.homes')) return rawResp(503, {});
+    return emptyBooksPage();
+  });
+  const plugin = createPlugin(host);
+  const page = await plugin.latest({page: 1, settings: {discover: 'latest'}});
+  assert.deepEqual(page.items, []);
+  assert.deepEqual(hosts,
+    ['www.alicesw5.homes', 'www.alicesw4.homes', 'www.alicesw8.homes'],
+    'domestic mirrors in order, permanent address not reached');
+
+  // All domestic mirrors down -> permanent address answers.
+  const hosts2 = [];
+  const host2 = hostWith(({url}) => {
+    hosts2.push(new URL(url).hostname);
+    if (url.includes('.homes')) throw new Error('dns failed');
+    return emptyBooksPage();
+  });
+  await createPlugin(host2).latest({page: 1, settings: {discover: 'latest'}});
+  assert.equal(hosts2.at(-1), 'www.alicesw.com');
+
+  // Custom domain is user-forced: no fallback at all.
+  const host3 = hostWith(() => { throw new Error('dns failed'); });
+  await assert.rejects(
+    () => createPlugin(host3).latest(
+      {page: 1, settings: {discover: 'latest', customSite: 'alicesw7.homes'}}),
+    (error) => error.code === 'NETWORK_ERROR');
+  assert.equal(host3.calls.length, 1);
+  assert.ok(host3.calls[0].url.startsWith('https://alicesw7.homes/'));
+});
+
+test('alicesw 0.1.15: token bound to permanent address still reaches shelf via fallback', async () => {
+  const host = hostWith(({url}) => {
+    if (url.includes('/users/me')) {
+      return url.includes('www.alicesw.com')
+        ? jsonResp({id: 1, nickname: '主人', username: 'zhang'})
+        : rawResp(401, {code: 'INVALID_TOKEN', message: '令牌已过期'});
+    }
+    return rawResp(404, {});
+  });
+  const plugin = createPlugin(host);
+  // Token copied from the permanent address (forced via custom domain
+  // at login time so the binding records that site).
+  const login = await plugin.login({
+    accessToken: 'bound-token',
+    settings: {customSite: 'www.alicesw.com'},
+  });
+  assert.equal(login.loggedIn, true);
+  assert.equal(JSON.parse(host.store.get('alicesw.session')).site,
+    'https://www.alicesw.com', 'session records its bound site');
+  // Default domestic mirror rejects the bound token; profile retries
+  // the bound permanent address instead of declaring the token dead.
+  const profile = await plugin.profile({});
+  assert.equal(profile.loggedIn, true);
+  assert.equal(profile.nickname, '主人');
 });

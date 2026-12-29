@@ -5,6 +5,15 @@
 // or fill a fine-grained PAT limited to this one repository, Contents: Read-only.
 // The PAT is the narrower credential; the web session is the simpler login.
 //
+// Domestic-first (主人规矩 2026-12-29): covers already go through the
+// domestic gh-proxy mirror first (explicit raw.githubusercontent /
+// github.com cover URLs are rewritten onto it too). The private catalog
+// and book files have no domestic mirror: sending the read-only token
+// or the web-login cookie through a third-party proxy would hand the
+// credential to that proxy, so private content stays on GitHub itself;
+// if api.github.com cannot connect, catalog fetch falls back to the
+// github.com web session when one exists.
+//
 // UNVERIFIED (web-login mode): catalog fetch goes through host.request, but
 // whether the host ebook downloader attaches the web-login cookies when it
 // fetches the raw github.com URL returned by read() has NOT been verified on
@@ -19,7 +28,7 @@ export default function createPlugin(host) {
 // the 1000 cap matches the SDK per-page item limit and keeps nextPage
 // semantics for larger libraries.
   const PAGE_SIZE = 1000;
-  const PLUGIN_VERSION = '0.3.13';
+  const PLUGIN_VERSION = '0.3.14';
   const TOKEN_KEY = 'novel-library.githubToken';
   const LOGGED_OUT_KEY = 'novel-library.loggedOutToken';
   const MEMO_TTL_MS = 600_000; // 10 minutes, same as the host-cache TTL below
@@ -765,11 +774,29 @@ export default function createPlugin(host) {
       }
     }
 
-    const body = token
-      ? await github(input,
+    let body;
+    if (!token) {
+      body = await githubWebRaw(input, 'catalog.json');
+    } else {
+      try {
+        body = await github(input,
           `/repos/${repo}/contents/catalog.json?ref=${encodeURIComponent(branch)}`,
-          'application/vnd.github.raw+json')
-      : await githubWebRaw(input, 'catalog.json');
+          'application/vnd.github.raw+json');
+      } catch (error) {
+        // api.github.com unreachable: fall back to the github.com web
+        // session if the user also web-logged-in. If that fails on
+        // auth grounds there is no session to fall back to, so the
+        // original connection error is the honest one to surface.
+        if (error?.code !== 'NETWORK_ERROR' && error?.code !== 'TIMEOUT'
+          && !(error?.code === 'HTTP_ERROR')) throw error;
+        try {
+          body = await githubWebRaw(input, 'catalog.json');
+        } catch (fallbackError) {
+          if (fallbackError?.code === 'AUTH_REQUIRED') throw error;
+          throw fallbackError;
+        }
+      }
+    }
     if (/^\s*version https:\/\/git-lfs\.github\.com\/spec\//.test(body)) {
       throw host.error('PARSE_ERROR',
         'catalog.json 是 Git LFS 指针文件，读不到目录内容：请把 catalog.json 改为普通文件提交（不要走 LFS）');
@@ -810,6 +837,12 @@ export default function createPlugin(host) {
     if (explicit) {
       const url = parseHttpUrl(explicit);
       if (url && url.protocol === 'https:' && DECLARED_HOSTS.has(url.hostname)) {
+        // Domestic first: a cover hosted on GitHub itself is served
+        // through the gh-proxy mirror, same as the mirror covers.
+        if (url.hostname === 'raw.githubusercontent.com'
+          || url.hostname === 'github.com') {
+          return 'https://gh-proxy.org/' + explicit;
+        }
         return explicit;
       }
       // Relative path or junk: fall through to mirror.

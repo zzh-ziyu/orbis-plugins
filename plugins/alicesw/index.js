@@ -1,4 +1,16 @@
-// 爱丽丝书屋 (alicesw) Orbis plugin. Version 0.1.14.
+// 爱丽丝书屋 (alicesw) Orbis plugin. Version 0.1.15.
+//
+// Domestic-first (主人规矩 2026-12-29: 默认先使用国内，无法连接再使用
+// 国外): the default site is a domestic mirror (www.alicesw5.homes,
+// alicesw4/8.homes verified reachable), connection failures fall back
+// through the other domestic mirrors and only then to the permanent
+// www.alicesw.com. A custom domain is user-forced and never falls back.
+// Tokens live in one site's browser localStorage and do not carry over
+// between sites, so a pasted session records the site it was copied
+// from (session.site); auth requests that fail on a mirror retry the
+// bound site before concluding the token is invalid, and the shelf
+// itself is account-side, so switching sites never loses it — at most
+// the user re-copies a token from the new site.
 //
 // Site API (verified 2026-12-25 against www.alicesw.homes):
 //   GET  /api/v1/books?page&page_size&sort&keyword&category_id&tag&status
@@ -40,13 +52,25 @@
 // explicitly since the wildcard does not cover them.
 /** @param {import('../../../orbis-connector-starter/sdk/fanfan.d.ts').Host} host */
 export default function createPlugin(host) {
-  // Preset mirrors kept short (permanent + two); any other declared
-  // mirror still works via the custom-domain field or a previously
-  // saved site value, base() does not restrict to this list.
+  // Preset mirrors, domestic first; any other declared mirror still
+  // works via the custom-domain field or a previously saved site value,
+  // base() does not restrict to this list. The permanent address stays
+  // selectable, but as the foreign fallback: choosing it (or carrying
+  // the pre-0.1.15 saved default) still starts on a domestic mirror and
+  // only falls back to it when the mirrors cannot connect. Forcing the
+  // permanent address exactly is what the custom-domain field is for.
+  const DOMESTIC_SITES = [
+    'https://www.alicesw5.homes',
+    'https://www.alicesw4.homes',
+    'https://www.alicesw8.homes',
+  ];
+  const PERMANENT_SITE = 'https://www.alicesw.com';
+  const DEFAULT_SITE = DOMESTIC_SITES[0];
   const SITES = {
-    'https://www.alicesw.com': '永久地址',
-    'https://www.alicesw.homes': 'alicesw.homes',
-    'https://www.alicesw5.homes': 'alicesw5.homes',
+    'https://www.alicesw5.homes': '国内镜像（默认）',
+    'https://www.alicesw4.homes': '国内镜像 4',
+    'https://www.alicesw8.homes': '国内镜像 8',
+    'https://www.alicesw.com': '永久地址（回退）',
   };
   const PAGE_SIZE = 24;
   const CHAPTER_PAGE = 200;
@@ -56,7 +80,7 @@ export default function createPlugin(host) {
   const FILTERS_TTL_MS = 10 * 60_000;
   const BLOCK_TTL_MS = 5 * 60_000;
   const SHELF_TTL_MS = 60_000;
-  const PLUGIN_VERSION = '0.1.14';
+  const PLUGIN_VERSION = '0.1.15';
 
   function text(value, max) {
     const s = String(value ?? '').trim();
@@ -145,42 +169,67 @@ export default function createPlugin(host) {
     return hostname;
   }
 
+  function customSiteOf(input) {
+    const custom = text(input?.settings?.customSite ?? input?.customSite);
+    if (!custom) return '';
+    const hostname = parseHostname(custom);
+    if (!hostname || !isDeclaredHost(hostname)) {
+      throw makeError('BAD_INPUT',
+        `自定义域名「${custom.slice(0, 80)}」未声明/不支持：只支持已声明的 alicesw.com、*.alicesw.com、alicesw.homes、*.alicesw.homes、alicesw1~20.homes（含 www），令牌不会发往未声明域名`);
+    }
+    return 'https://' + hostname;
+  }
+
   function base(input) {
     // Custom domain wins over the preset radio, but only when it matches a
     // declared pattern. An undeclared custom domain is a hard BAD_INPUT:
     // silently falling back (or worse, using it) would either confuse the
     // user or leak tokens to an undeclared host.
-    const custom = text(input?.settings?.customSite ?? input?.customSite);
-    if (custom) {
-      const hostname = parseHostname(custom);
-      if (!hostname || !isDeclaredHost(hostname)) {
-        throw makeError('BAD_INPUT',
-          `自定义域名「${custom.slice(0, 80)}」未声明/不支持：只支持已声明的 alicesw.com、*.alicesw.com、alicesw.homes、*.alicesw.homes、alicesw1~20.homes（含 www），令牌不会发往未声明域名`);
-      }
-      return 'https://' + hostname;
-    }
-    // Priority: an explicitly chosen non-default preset site wins; the
-    // settings default (www.alicesw.com) must not shadow the host's
-    // activeOrigin, so a declared activeOrigin wins over the default.
-    // Undeclared candidates are never adopted.
+    const custom = customSiteOf(input);
+    if (custom) return custom;
     const declared = (candidate) => {
       const hostname = parseHostname(candidate);
       return hostname && isDeclaredHost(hostname) ? hostname : null;
     };
-    const preset = declared(input?.settings?.site);
-    if (preset && preset !== 'www.alicesw.com' && preset !== 'alicesw.com') {
-      return 'https://' + preset;
+    const isPermanent = (hostname) => hostname === 'www.alicesw.com'
+      || hostname === 'alicesw.com';
+    // An explicitly chosen domestic mirror wins. The permanent address
+    // (including the pre-0.1.15 saved default and a host activeOrigin
+    // pointing at it) is the foreign fallback, never the starting point:
+    // domestic first, permanent only when mirrors cannot connect.
+    for (const candidate of [input?.settings?.site, input?.site,
+      input?.activeOrigin, input?.origin]) {
+      const hostname = declared(candidate);
+      if (hostname && !isPermanent(hostname)) return 'https://' + hostname;
     }
-    const passthrough = declared(input?.site);
-    if (passthrough && passthrough !== 'www.alicesw.com'
-      && passthrough !== 'alicesw.com') {
-      return 'https://' + passthrough;
+    return DEFAULT_SITE;
+  }
+
+  // Ordered sites to try for one request: the chosen/default domestic
+  // mirror, the other domestic mirrors, then the permanent address.
+  // A custom domain is user-forced: single site, no fallback. For auth
+  // requests the session's bound site (where its token was copied from)
+  // is inserted right after the primary, so a token that only works on
+  // its home site still reaches the shelf instead of being judged dead.
+  function siteCandidates(input, session, auth) {
+    if (customSiteOf(input)) return [base(input)];
+    const ordered = [base(input), ...DOMESTIC_SITES, PERMANENT_SITE];
+    if (auth && session?.site) {
+      const boundHostname = parseHostname(session.site);
+      if (boundHostname && isDeclaredHost(boundHostname)) {
+        ordered.splice(1, 0, 'https://' + boundHostname);
+      }
     }
-    const active = declared(input?.activeOrigin) || declared(input?.origin);
-    if (active) return 'https://' + active;
-    if (passthrough) return 'https://' + passthrough;
-    if (preset) return 'https://' + preset;
-    return 'https://www.alicesw.com';
+    return [...new Set(ordered)];
+  }
+
+  function isConnectionFailure(error) {
+    if (!error) return false;
+    if (error.code === 'NETWORK_ERROR' || error.code === 'TIMEOUT') {
+      return true;
+    }
+    return error.code === 'HTTP_ERROR'
+      && Number(error.status) >= 500 && Number(error.status) < 600;
   }
 
   // ---- session (access/refresh tokens) --------------------------------------
@@ -577,42 +626,83 @@ export default function createPlugin(host) {
     {persist = true, allowLoggedOut = false, generation} = {}) {
     if (!session?.refresh) return null;
     const generationAtStart = sessionGeneration;
-    const site = base(input);
-    const key = `${site}|${fingerprint(session.refresh)}`;
+    // Refresh on the bound site first, then the domestic chain, then
+    // the permanent address: an invalid-token answer rotates nothing,
+    // so trying the next site is safe; a connection failure may have
+    // rotated server-side, but not trying leaves the user logged out
+    // anyway, and the renewed session records the site that answered.
+    const sites = siteCandidates(input, session, true);
+    const key = `${sites.join(',')}|${fingerprint(session.refresh)}`;
     let flight = refreshFlights.get(key);
     if (!flight) {
       flight = (async () => {
-        const result = await requestJson(site + '/api/v1/auth/refresh', {
-          method: 'POST',
-          headers: {'Content-Type': 'application/json', Accept: 'application/json'},
-          body: {refresh_token: session.refresh},
-        });
-        const data = (result.data && typeof result.data === 'object')
-          ? result.data : result.parsed;
-        const access = text(data?.access_token || data?.accessToken || data?.token);
-        if (isSuccessResult(result) && access) {
-          return {
-            ...session,
-            access,
-            refresh: text(data.refresh_token || data.refreshToken) || session.refresh,
-          };
-        }
-        const code = Number(result.envelopeCode);
-        if ([400, 401, 403].includes(result.status) || [400, 401, 403].includes(code)) {
-          return null; // refresh token invalid / revoked
-        }
-        // 429 / 5xx / malformed success: distinct from an invalid token.
-        try {
-          throwForResult(result, 'refresh_token 无效或已过期，请重新从浏览器复制');
-        } catch (error) {
-          if (error.code === 'NOT_FOUND') {
-            // A 404 here is the refresh endpoint, not a missing book.
-            error.message = '令牌续期失败：站点续期接口返回 404，稍后再试或重新复制令牌';
-          } else if (error.code === 'HTTP_ERROR' || error.code === 'PARSE_ERROR') {
-            error.message = `令牌续期失败：${error.message}`;
+        let sawInvalid = false;
+        let lastConnectionError = null;
+        for (let index = 0; index < sites.length; index++) {
+          const site = sites[index];
+          let result;
+          try {
+            result = await requestJson(site + '/api/v1/auth/refresh', {
+              method: 'POST',
+              headers: {'Content-Type': 'application/json', Accept: 'application/json'},
+              body: {refresh_token: session.refresh},
+            });
+          } catch (error) {
+            if (isConnectionFailure(error)) {
+              lastConnectionError = error;
+              continue;
+            }
+            throw error;
           }
-          throw error;
+          const data = (result.data && typeof result.data === 'object')
+            ? result.data : result.parsed;
+          const access = text(data?.access_token || data?.accessToken || data?.token);
+          if (isSuccessResult(result) && access) {
+            return {
+              ...session,
+              site,
+              access,
+              refresh: text(data.refresh_token || data.refreshToken) || session.refresh,
+            };
+          }
+          const code = Number(result.envelopeCode);
+          if ([400, 401, 403].includes(result.status) || [400, 401, 403].includes(code)) {
+            sawInvalid = true;
+            // Invalid on a mirror proves little (the token may be
+            // bound to the permanent address), but invalid on every
+            // mirror is just hammering: jump straight to permanent.
+            const permanentIndex = sites.indexOf(PERMANENT_SITE);
+            if (site !== PERMANENT_SITE && permanentIndex > index) {
+              index = permanentIndex - 1;
+            }
+            continue;
+          }
+          if (result.status >= 500 && result.status < 600) {
+            try {
+              throwForResult(result, 'refresh_token 无效或已过期，请重新从浏览器复制');
+            } catch (error) {
+              lastConnectionError = error;
+            }
+            continue;
+          }
+          // 429 / malformed success: distinct from an invalid token.
+          try {
+            throwForResult(result, 'refresh_token 无效或已过期，请重新从浏览器复制');
+          } catch (error) {
+            if (error.code === 'NOT_FOUND') {
+              // A 404 here is the refresh endpoint, not a missing book.
+              error.message = '令牌续期失败：站点续期接口返回 404，稍后再试或重新复制令牌';
+            } else if (error.code === 'HTTP_ERROR' || error.code === 'PARSE_ERROR') {
+              error.message = `令牌续期失败：${error.message}`;
+            }
+            throw error;
+          }
         }
+        // Every site that answered said the token is invalid -> dead.
+        // Sites that never answered prove nothing: surface the
+        // connection failure instead of logging the user out.
+        if (sawInvalid && !lastConnectionError) return null;
+        if (lastConnectionError) throw lastConnectionError;
         return null;
       })();
       refreshFlights.set(key, flight);
@@ -640,14 +730,59 @@ export default function createPlugin(host) {
   // auth: false = anonymous; true = send session if any (401 -> AUTH_REQUIRED);
   // 'optional' = send session if any, fall back to anonymous on auth failure
   // (public detail/chapters stay readable with a stale token).
-  async function api(input, path, {
+  async function api(input, path, options = {}) {
+    const {method = 'GET', auth = false} = options;
+    base(input); // validates custom domain before any token is sent
+    let session = options.session
+      ?? (auth ? await loadSession(input) : null);
+    const candidates = siteCandidates(input, session, auth);
+    let lastError = null;
+    for (let index = 0; index < candidates.length; index++) {
+      try {
+        return await apiAtSite(input, candidates[index], path, {
+          ...options, session,
+          onSessionRenewed: (renewed) => {
+            session = renewed;
+            options.onSessionRenewed?.(renewed);
+          },
+        });
+      } catch (error) {
+        lastError = error;
+        const hasNext = index < candidates.length - 1;
+        if (!hasNext) throw error;
+        // Domestic first, foreign last: a connection failure moves to
+        // the next site (GETs only — a POST whose outcome is unknown
+        // must not replay). An auth refusal was rejected before
+        // executing, so retrying it on the session's bound site (or
+        // the permanent address) cannot double-apply anything.
+        if (method === 'GET' && isConnectionFailure(error)) continue;
+        if (auth && error?.code === 'AUTH_REQUIRED') {
+          // A token rejected on a mirror may still be valid on its
+          // bound site or the permanent address; other mirrors would
+          // only repeat the rejection, so jump to those directly.
+          const boundHostname = session?.site
+            ? parseHostname(session.site) : null;
+          const boundSite = boundHostname && isDeclaredHost(boundHostname)
+            ? 'https://' + boundHostname : '';
+          const jump = candidates.findIndex((candidate, at) => at > index
+            && (candidate === boundSite || candidate === PERMANENT_SITE));
+          if (jump > index) {
+            index = jump - 1;
+            continue;
+          }
+        }
+        throw error;
+      }
+    }
+    throw lastError;
+  }
+
+  async function apiAtSite(input, site, path, {
     method = 'GET', body, auth = false, headers = {},
     session: sessionOverride, persistRefresh = true, onSessionRenewed,
     refreshAllowLoggedOut = false, refreshGeneration,
   } = {}) {
-    const site = base(input); // validates custom domain before any token is sent
-    let session = sessionOverride
-      ?? (auth ? await loadSession(input) : null);
+    let session = sessionOverride;
     const attempt = (access) => requestJson(site + '/api/v1' + path, {
       method,
       headers: {
@@ -770,7 +905,23 @@ export default function createPlugin(host) {
   }
 
   async function readerTicket(input) {
-    const site = base(input);
+    // Ticket POST is idempotent (it only mints a short-lived reader
+    // token), so a connection failure falls through the domestic
+    // mirrors to the permanent address like a GET would.
+    const candidates = siteCandidates(input, null, false);
+    let lastError = null;
+    for (const site of candidates) {
+      try {
+        return await readerTicketAtSite(input, site);
+      } catch (error) {
+        lastError = error;
+        if (!isConnectionFailure(error)) throw error;
+      }
+    }
+    throw lastError;
+  }
+
+  async function readerTicketAtSite(input, site) {
     const session = await loadSession(input);
     const accountFp = session
       ? fingerprint(session.access || session.refresh) : 'anon';
@@ -1538,7 +1689,8 @@ export default function createPlugin(host) {
         items: [
           {
             key: 'site', title: '站点', type: 'radio', role: 'mirror',
-            options: SITES, defaultValue: 'https://www.alicesw.com',
+            options: SITES, defaultValue: DEFAULT_SITE,
+            description: '国内优先，连不上自动回退永久地址',
           },
           {
             key: 'customSite', title: '自定义域名', type: 'text',
@@ -1588,6 +1740,7 @@ export default function createPlugin(host) {
           '3. 回到已登录的站点页面，点浏览器地址栏，输入 alice，点带星号的那条书签，弹窗里全选复制。',
           '4. 回到这里，把复制内容整段粘贴到 access_token 框（两个令牌一起粘，插件会自动拆分），点登录。',
           '电脑更简单：浏览器登录后按 F12，应用/存储 → localStorage，复制 access_token 和 refresh_token 分别填。令牌等同账号凭证，不要发给任何人。',
+          `令牌只存在复制它的那个站点（当前 ${site}）的浏览器里、站点之间不互通；插件会记住绑定站点，连不上镜像时自动回退到它。以后换站点书架不会丢，最多从新站点重新复制一次令牌。`,
         ].join('\n'),
       };
     },
@@ -1633,7 +1786,7 @@ export default function createPlugin(host) {
       }
       const baseSettingsHash = settingsHashOf(input);
       let session = {
-        access, refresh, origin: 'login',
+        access, refresh, origin: 'login', site: base(input),
         settingsHash: `${fingerprint(access)}:${fingerprint(refresh)}`,
         baseSettingsHash,
       };

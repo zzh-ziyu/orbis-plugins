@@ -330,3 +330,18 @@ test('qqmusic: p_uin-only cookie and creator uin format mismatch', async () => {
   assert.equal(profile.loggedIn, true);
   assert.equal(profile.nickname, '测试用户');
 });
+
+test('qqmusic 0.1.10: resolve hands host every domestic CDN as fallback source', async () => {
+  assert.equal(manifest.version, '0.1.10');
+  const plugin = createPlugin(mockHost());
+  const resolved = await plugin.resolve(
+    {itemId: 'song:' + song.mid, chapterId: song.mid});
+  assert.equal(resolved.sources.length, 2);
+  assert.match(resolved.sources[0].url, /^https:\/\/aqqmusic\.tc\.qq\.com\//);
+  assert.match(resolved.sources[1].url,
+    /^https:\/\/sjy6\.stream\.qqmusic\.qq\.com\//);
+  assert.notEqual(resolved.sources[0].id, resolved.sources[1].id);
+  // Same signed purl on both lines.
+  assert.equal(resolved.sources[0].url.split('/').at(-1),
+    resolved.sources[1].url.split('/').at(-1));
+});

@@ -2,7 +2,7 @@
   "apiVersion": "0.1",
   "author": "Ziyu",
   "baseUrl": "https://api.github.com",
-  "description": "直连 GitHub 私有小说库仓库（catalog.json + 整本 TXT），插件内网页登录 GitHub 或填只读令牌，无需自建服务器。",
+  "description": "直连 GitHub 私有小说库仓库（catalog.json + 整本 TXT），插件内网页登录 GitHub 或填只读令牌，无需自建服务器。封面走国内 gh-proxy 镜像优先；私有目录与正文没有国内镜像（令牌不经第三方代理），api.github.com 连不上时目录回退网页登录会话。",
   "entry": "index.js",
   "features": [
     "browse",
@@ -30,5 +30,5 @@
       ]
     }
   },
-  "version": "0.3.13"
+  "version": "0.3.14"
 }

@@ -1,4 +1,7 @@
-// QQ音乐 (y.qq.com) connector for Orbis.
+// QQ音乐 (y.qq.com) connector for Orbis. Version 0.1.10.
+// Domestic-first: every endpoint/CDN here is already domestic
+// (qq.com / gtimg.cn / tc.qq.com); resolve hands the host several
+// sip CDN hosts as fallback sources.
 //
 // Verified against the live public endpoints on 2026-12-28 (unauthenticated):
 // - musicu.fcg: toplist GetAll/GetDetail, playlist plaza + CgiGetDiss,
@@ -820,20 +823,25 @@ export default function createPlugin(host) {
           'QQ音乐未返回这首歌的播放地址（可能因版权或地区限制，或登录已失效）。'
           + '可先在插件里重新网页登录 QQ音乐再试；仍不行就是这首歌当前不可播。');
       }
-      let sipHost = 'aqqmusic.tc.qq.com';
+      // All QQ endpoints/CDNs are domestic already; hand the host
+      // every distinct sip CDN host as its own source (same signed
+      // purl) so one dead CDN falls back to the next instead of
+      // failing playback. Default host first when upstream lists none.
+      const sipHosts = [];
       for (const sip of rows(data.sip)) {
         const m = /^https?:\/\/([a-z0-9.-]+)\//i.exec(text(sip));
-        if (m && (m[1].endsWith('.tc.qq.com') || m[1].endsWith('.stream.qqmusic.qq.com'))) {
-          sipHost = m[1];
-          break;
+        if (m && (m[1].endsWith('.tc.qq.com') || m[1].endsWith('.stream.qqmusic.qq.com'))
+          && !sipHosts.includes(m[1])) {
+          sipHosts.push(m[1]);
         }
       }
+      if (!sipHosts.length) sipHosts.push('aqqmusic.tc.qq.com');
       const [label, mimeType] = FORMATS[chosen];
       return {
         kind: 'audio',
-        sources: [{
-          id: chosen.toLowerCase(),
-          label,
+        sources: sipHosts.slice(0, 3).map((sipHost, index) => ({
+          id: chosen.toLowerCase() + (index ? '-' + (index + 1) : ''),
+          label: index ? label + '（备用线路' + index + '）' : label,
           mimeType,
           url: 'https://' + sipHost + '/' + byPrefix[chosen],
           headers: {Referer: 'https://y.qq.com/'},
@@ -842,7 +850,7 @@ export default function createPlugin(host) {
           // replaying a dead signed URL (null = unknown risks the
           // host caching it indefinitely).
           expiresAt: Date.now() + 30 * 60 * 1000,
-        }],
+        })),
       };
     },
     async lyrics(input) {

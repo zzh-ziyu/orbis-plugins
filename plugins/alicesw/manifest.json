@@ -1,8 +1,8 @@
 {
   "apiVersion": "0.1",
   "author": "Ziyu",
-  "baseUrl": "https://www.alicesw.com",
-  "description": "爱丽丝书屋全站插件：热度周榜发现、浏览、搜索、分类与标签、章节阅读。点「登录」按引导粘贴令牌后可看书架、读登录后章节。默认永久地址 alicesw.com，可切镜像或填自定义域名（仅已声明模式）。",
+  "baseUrl": "https://www.alicesw5.homes",
+  "description": "爱丽丝书屋全站插件：热度周榜发现、浏览、搜索、分类与标签、章节阅读。点「登录」按引导粘贴令牌后可看书架、读登录后章节。默认国内镜像 alicesw5.homes，连不上自动换国内镜像、最后回退永久地址 alicesw.com；设置可切镜像或填自定义域名（仅已声明模式，自定义不回退）。令牌绑定复制它的站点，换站书架不丢、可能要重新复制令牌。",
   "entry": "index.js",
   "features": [
     "browse",
@@ -23,16 +23,20 @@
   "mediaType": "novel",
   "mirrors": [
     {
-      "label": "永久地址",
-      "url": "https://www.alicesw.com"
-    },
-    {
-      "label": "alicesw.homes",
-      "url": "https://www.alicesw.homes"
-    },
-    {
-      "label": "alicesw5.homes",
+      "label": "国内镜像（默认）",
       "url": "https://www.alicesw5.homes"
+    },
+    {
+      "label": "国内镜像 4",
+      "url": "https://www.alicesw4.homes"
+    },
+    {
+      "label": "国内镜像 8",
+      "url": "https://www.alicesw8.homes"
+    },
+    {
+      "label": "永久地址（回退）",
+      "url": "https://www.alicesw.com"
     }
   ],
   "name": "爱丽丝书屋",
@@ -89,5 +93,5 @@
       ]
     }
   },
-  "version": "0.1.14"
+  "version": "0.1.15"
 }
