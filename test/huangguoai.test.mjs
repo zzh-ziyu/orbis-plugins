@@ -604,6 +604,10 @@ test('男同-tagged rows never surface in listings or tag filter', async () => {
           {...LIST_ITEM, id: 4002, title: '普通剧', tags: ['男同', '都市']},
           {...LIST_ITEM, id: 4003, title: '另一部', description: '男同出品'},
           {...LIST_ITEM, id: 4004, title: '蓝果剧', tags: ['蓝果', '都市']},
+          {...LIST_ITEM, id: 4005, title: '耽美剧', tags: ['现代']},
+          {...LIST_ITEM, id: 4006, title: 'BL 剧场', tags: ['现代']},
+          {...LIST_ITEM, id: 4007, title: '双男主逆袭', tags: ['大男主']},
+          {...LIST_ITEM, id: 4008, title: 'Black 剧', tags: ['现代']},
         ],
         pagination: {page: 1, pages: 2, size: 20, total: 21},
       })};
@@ -612,10 +616,12 @@ test('男同-tagged rows never surface in listings or tag filter', async () => {
   };
   const plugin = createPlugin(host);
   const latest = await plugin.latest({page: 1});
-  assert.deepEqual(latest.items.map((i) => i.id), ['2833', '4004']);
+  assert.deepEqual(latest.items.map((i) => i.id),
+    ['2833', '4004', '4007', '4008']);
   assert.equal(latest.nextPage, 2);
   const search = await plugin.search({query: '剧', page: 1});
-  assert.deepEqual(search.items.map((i) => i.id), ['2833', '4004']);
+  assert.deepEqual(search.items.map((i) => i.id),
+    ['2833', '4004', '4007', '4008']);
   const byTag = await plugin.latest({page: 1, filter: {tag: ['男同']}});
   assert.deepEqual(byTag, {items: [], nextPage: null});
   const filters = await plugin.filters();

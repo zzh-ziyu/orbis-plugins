@@ -1,4 +1,4 @@
-// 黄果短剧 (huangguoai) Orbis plugin. Version 0.1.14.
+// 黄果短剧 (huangguoai) Orbis plugin. Version 0.1.15.
 //
 // Site surface (verified 2026-12-28 against huangguoai.com, logged out):
 //   GET  /api/home/latest?page=N        最新 (20/页, data.total)
@@ -326,16 +326,28 @@ export default function createPlugin(host) {
   // (discover/charts/category/search/collections), and the 男同 tag
   // itself is kept out of the hot-tag filter. Detail of an
   // already-saved item still opens; it just never surfaces.
-  const BLOCKED = '男同';
+  // Tag census 2026-12-29 (~2900 rows scanned + tag endpoint probes):
+  // the site taxonomy has exactly one such tag, 男同 (322 videos);
+  // 耽美/BL/同性/双男主/纯爱/男男/gay are not tags (tag endpoint 0)
+  // and only leak via title/description, so block those spellings
+  // too. 双男主/纯爱 stay allowed: search samples are mostly normal
+  // 大男主/甜宠 rows. BL/gay match as standalone tokens only, so
+  // English words containing those letters are not dropped.
+  const BLOCKED_WORDS = ['男同', '耽美', '同性恋', '男男', '基情', '攻受'];
+  const BLOCKED_TOKEN = /(^|[^a-z])(bl|gay)([^a-z]|$)/i;
+  function blockedText(value) {
+    const s = text(value);
+    return BLOCKED_WORDS.some((w) => s.includes(w))
+      || BLOCKED_TOKEN.test(s);
+  }
   function isBlocked(row) {
     if (!row || typeof row !== 'object') return false;
     const fields = [row.title, row.cate_name, row.author?.name,
       row.description, row.desc];
-    if (fields.some((f) => text(f).includes(BLOCKED))) return true;
+    if (fields.some((f) => blockedText(f))) return true;
     const tags = Array.isArray(row.tags) ? row.tags : [];
-    return tags.some((t) => text(
-      t && typeof t === 'object' ? (t.name ?? t.title) : t)
-      .includes(BLOCKED));
+    return tags.some((t) => blockedText(
+      t && typeof t === 'object' ? (t.name ?? t.title) : t));
   }
   function toItem(row) {
     const id = text(row?.id ?? row?.video_id);
@@ -423,7 +435,7 @@ export default function createPlugin(host) {
       return pageResult(data, page);
     }
     if (tag) {
-      if (tag.includes(BLOCKED)) return {items: [], nextPage: null};
+      if (blockedText(tag)) return {items: [], nextPage: null};
       const {data} = await api(
         '/api/videos/tag/' + encodeURIComponent(tag) + '?page=' + page);
       return pageResult(data, page);
@@ -813,7 +825,7 @@ export default function createPlugin(host) {
       if (cachedTags?.tags && typeof cachedTags.tags === 'object'
         && !Array.isArray(cachedTags.tags)) {
         for (const name of Object.keys(cachedTags.tags)) {
-          if (name && name.length <= 128 && !name.includes(BLOCKED)) tags[name] = name;
+          if (name && name.length <= 128 && !blockedText(name)) tags[name] = name;
           if (Object.keys(tags).length >= 100) break;
         }
       }
@@ -822,7 +834,7 @@ export default function createPlugin(host) {
           const {data} = await api('/api/search/tags/hot');
           for (const row of Array.isArray(data?.items) ? data.items : []) {
             const name = text(row?.name);
-            if (name && name.length <= 128 && !name.includes(BLOCKED)) tags[name] = name;
+            if (name && name.length <= 128 && !blockedText(name)) tags[name] = name;
             if (Object.keys(tags).length >= 100) break;
           }
           if (Object.keys(tags).length) {
