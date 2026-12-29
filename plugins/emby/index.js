@@ -48,7 +48,7 @@
 //   POST|DELETE /emby/Users/{userId}/FavoriteItems/{itemId}
 /** @param {import('../../../orbis-connector-starter/sdk/fanfan.d.ts').Host} host */
 export default function createPlugin(host) {
-  const VERSION = '0.1.18';
+  const VERSION = '0.1.19';
   const DEFAULT_SERVER = 'https://c2.zdz.plus';
   const PAGE_SIZE = 24;
   const CHAPTER_PAGE = 200;

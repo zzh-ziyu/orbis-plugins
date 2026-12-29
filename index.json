@@ -7,7 +7,7 @@
       "id": "cn.zhang.orbis.alicesw",
       "name": "爱丽丝书屋",
       "mediaType": "novel",
-      "version": "0.1.17",
+      "version": "0.1.18",
       "apiVersion": "0.1",
       "author": "Ziyu",
       "description": "爱丽丝书屋全站插件：热度周榜发现、浏览、搜索、分类与标签、章节阅读。点「登录」按引导粘贴令牌后可看书架、读登录后章节。默认国内镜像 alicesw5.homes，连不上自动换国内镜像、最后回退永久地址 alicesw.com；设置可切镜像或填自定义域名（仅已声明模式，自定义不回退）。令牌绑定复制它的站点，换站书架不丢、可能要重新复制令牌。",
@@ -75,16 +75,16 @@
           "https://cdn.jsdelivr.net/gh/zzh-ziyu/orbis-plugins@main/dist/cn.zhang.orbis.alicesw.zip",
           "https://zzh-ziyu.github.io/orbis-plugins/dist/cn.zhang.orbis.alicesw.zip"
         ],
-        "sha256": "18be78a2210f36da338da65957c84b7a2a5cf56af1c3b1b8d01b66420bdd0ca5",
-        "size": 131508
+        "sha256": "bf648cb851ac6afb300269c0980b0eca6cae93b8b61ec95f9bb4c1187a5b4e63",
+        "size": 130863
       },
-      "updatedAt": "2026-12-29T14:36:02Z"
+      "updatedAt": "2026-12-29T17:01:02Z"
     },
     {
       "id": "cn.zhang.orbis.emby",
       "name": "Emby",
       "mediaType": "video",
-      "version": "0.1.18",
+      "version": "0.1.19",
       "apiVersion": "0.1",
       "author": "Ziyu",
       "description": "连接 Emby 服务器（默认 c2.zdz.plus 仅登录时回退，登录时明示将连接的地址；登录后未在设置填写地址时浏览自动使用会话绑定的服务器，未登录不会自动连接默认服务器）：发现页默认显示最近上映的电影，分类按媒体库划分，可切换类型与排序；浏览/搜索电影与剧集，按季选集播放（直连优先，可转码 HLS），收藏同步到 Emby，支持相关推荐与按类型标签搜索。非默认地址（自己的公网 HTTPS、局域网或 http）不在声明域名内，需在插件详情开启信任模式（宽松网络）；http 为明文传输。改地址后旧登录会话失效；API 密钥模式下密钥会出现在媒体 URL 中，建议账号登录。",
@@ -106,10 +106,10 @@
           "https://cdn.jsdelivr.net/gh/zzh-ziyu/orbis-plugins@main/dist/cn.zhang.orbis.emby.zip",
           "https://zzh-ziyu.github.io/orbis-plugins/dist/cn.zhang.orbis.emby.zip"
         ],
-        "sha256": "1815a2307fc3926bed8a69fe76ab8e6af7e7e40c1eb2119368be00955660d66e",
-        "size": 89150
+        "sha256": "571abae7769773752cd6425fdc77bd094401ec1339f3894d30b26b9402c28ff0",
+        "size": 89023
       },
-      "updatedAt": "2026-12-29T14:36:02Z"
+      "updatedAt": "2026-12-29T17:01:02Z"
     },
     {
       "id": "cn.zhang.orbis.huangguoai",
@@ -151,7 +151,7 @@
       "id": "cn.zhang.orbis.novel-library",
       "name": "我的小说库",
       "mediaType": "novel",
-      "version": "0.3.16",
+      "version": "0.3.17",
       "apiVersion": "0.1",
       "author": "Ziyu",
       "description": "直连 GitHub 私有小说库仓库（catalog.json + 整本 TXT），插件内网页登录 GitHub 或填只读令牌，无需自建服务器。封面走国内 gh-proxy 镜像优先；私有目录与正文没有国内镜像（令牌不经第三方代理），api.github.com 连不上时目录回退网页登录会话。",
@@ -177,10 +177,10 @@
           "https://cdn.jsdelivr.net/gh/zzh-ziyu/orbis-plugins@main/dist/cn.zhang.orbis.novel-library.zip",
           "https://zzh-ziyu.github.io/orbis-plugins/dist/cn.zhang.orbis.novel-library.zip"
         ],
-        "sha256": "ea350265a96525a2e663218566760b4035a623eb09b16d5e624e77883d670f01",
-        "size": 70906
+        "sha256": "3115ee5cf744f3fb3f63566af793993c3ac924e73ba51d57075ca1610ac85625",
+        "size": 70765
       },
-      "updatedAt": "2026-12-29T14:36:02Z"
+      "updatedAt": "2026-12-29T17:01:02Z"
     },
     {
       "id": "cn.zhang.orbis.qidian",
@@ -222,7 +222,7 @@
       "id": "cn.zhang.orbis.qqmusic",
       "name": "QQ音乐",
       "mediaType": "audio",
-      "version": "0.1.12",
+      "version": "0.1.13",
       "apiVersion": "0.1",
       "author": "Ziyu",
       "description": "QQ音乐插件：发现页默认每日30首（登录后为账号日推，未登录为飙升榜前30），可切推荐歌单与排行榜，搜索歌曲/专辑/歌单/歌手，歌单/专辑/榜单曲目，歌词。免费歌曲未登录可播 128k/AAC 完整版；320k、无损与 VIP 歌曲需在插件内网页登录自己的 QQ音乐账号（VIP 需绿钻），拿不到播放地址会明确报错、不做假播放。登录 cookie 只存本机插件会话，不进仓库。",
@@ -255,11 +255,11 @@
           "https://cdn.jsdelivr.net/gh/zzh-ziyu/orbis-plugins@main/dist/cn.zhang.orbis.qqmusic.zip",
           "https://zzh-ziyu.github.io/orbis-plugins/dist/cn.zhang.orbis.qqmusic.zip"
         ],
-        "sha256": "bf408f996c51a1efca6cdd7bf06c01d75fc75553d97cb11bf1518a7bf1ba4e05",
-        "size": 61911
+        "sha256": "2d60f5bad3bfe315128f0c9d4243a32bdc6e7af6ca1e1cd919f5ff9979a86618",
+        "size": 61695
       },
-      "updatedAt": "2026-12-29T14:36:02Z"
+      "updatedAt": "2026-12-29T17:01:02Z"
     }
   ],
-  "updatedAt": "2026-12-29T14:36:02Z"
+  "updatedAt": "2026-12-29T17:01:02Z"
 }

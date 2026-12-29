@@ -219,7 +219,7 @@ const emptyBooksPage = () => jsonResp(
   {total: 0, page: 1, page_size: 24, total_pages: 0, books: []});
 
 test('alicesw 0.1.7: custom domain whitelist, tokens never leave declared hosts', async () => {
-  assert.equal(manifest.version, '0.1.17');
+  assert.equal(manifest.version, '0.1.18');
   const host = hostWith(() => emptyBooksPage());
   const plugin = createPlugin(host);
   for (const bad of [

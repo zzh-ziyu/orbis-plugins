@@ -162,7 +162,7 @@ function mockHost({
 
 test('emby plugin manifest and methods validate', () => {
   validateManifest(manifest, {unrestricted: true});
-  assert.equal(manifest.version, '0.1.18');
+  assert.equal(manifest.version, '0.1.19');
   assert.deepEqual(manifest.permissions.network.origins, ['https://c2.zdz.plus']);
   assert.match(manifest.description, /信任模式/);
   assert.match(manifest.description, /仅登录时回退/);
@@ -190,7 +190,7 @@ test('emby login, browse, detail, chapters, resolve, favorites', async () => {
     'http://192.168.1.10:8096/emby/Users/AuthenticateByName'));
   // Per-install random DeviceId, Version matches the manifest.
   assert.match(host.calls[0].headers['X-Emby-Authorization'],
-    /DeviceId="orbis-[^"]+", Version="0\.1\.18"/);
+    /DeviceId="orbis-[^"]+", Version="0\.1\.19"/);
   assert.doesNotMatch(host.calls[0].headers['X-Emby-Authorization'],
     /orbis-emby-plugin/);
 

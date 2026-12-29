@@ -1,4 +1,4 @@
-// 爱丽丝书屋 (alicesw) Orbis plugin. Version 0.1.17.
+// 爱丽丝书屋 (alicesw) Orbis plugin. Version 0.1.18.
 //
 // Domestic-first (主人规矩 2026-12-29: 默认先使用国内，无法连接再使用
 // 国外): the default site is a domestic mirror (www.alicesw5.homes,
@@ -80,7 +80,7 @@ export default function createPlugin(host) {
   const FILTERS_TTL_MS = 10 * 60_000;
   const BLOCK_TTL_MS = 5 * 60_000;
   const SHELF_TTL_MS = 60_000;
-  const PLUGIN_VERSION = '0.1.17';
+  const PLUGIN_VERSION = '0.1.18';
 
   function text(value, max) {
     // Objects/arrays are never display text: String({}) would leak

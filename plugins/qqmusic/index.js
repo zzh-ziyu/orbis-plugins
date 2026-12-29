@@ -1,4 +1,4 @@
-// QQ音乐 (y.qq.com) connector for Orbis. Version 0.1.12.
+// QQ音乐 (y.qq.com) connector for Orbis. Version 0.1.13.
 // Domestic-first: every endpoint/CDN here is already domestic
 // (qq.com / gtimg.cn / tc.qq.com); resolve hands the host several
 // sip CDN hosts as fallback sources.
