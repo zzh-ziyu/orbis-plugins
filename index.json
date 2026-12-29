@@ -7,7 +7,7 @@
       "id": "cn.zhang.orbis.alicesw",
       "name": "爱丽丝书屋",
       "mediaType": "novel",
-      "version": "0.1.16",
+      "version": "0.1.17",
       "apiVersion": "0.1",
       "author": "Ziyu",
       "description": "爱丽丝书屋全站插件：热度周榜发现、浏览、搜索、分类与标签、章节阅读。点「登录」按引导粘贴令牌后可看书架、读登录后章节。默认国内镜像 alicesw5.homes，连不上自动换国内镜像、最后回退永久地址 alicesw.com；设置可切镜像或填自定义域名（仅已声明模式，自定义不回退）。令牌绑定复制它的站点，换站书架不丢、可能要重新复制令牌。",
@@ -75,16 +75,16 @@
           "https://cdn.jsdelivr.net/gh/zzh-ziyu/orbis-plugins@main/dist/cn.zhang.orbis.alicesw.zip",
           "https://zzh-ziyu.github.io/orbis-plugins/dist/cn.zhang.orbis.alicesw.zip"
         ],
-        "sha256": "f50dca2405bd16837fa8841b47228650818f699b3fabcdfb356ae1fcad727a67",
-        "size": 126126
+        "sha256": "18be78a2210f36da338da65957c84b7a2a5cf56af1c3b1b8d01b66420bdd0ca5",
+        "size": 131508
       },
-      "updatedAt": "2026-12-29T14:12:58Z"
+      "updatedAt": "2026-12-29T14:36:02Z"
     },
     {
       "id": "cn.zhang.orbis.emby",
       "name": "Emby",
       "mediaType": "video",
-      "version": "0.1.17",
+      "version": "0.1.18",
       "apiVersion": "0.1",
       "author": "Ziyu",
       "description": "连接 Emby 服务器（默认 c2.zdz.plus 仅登录时回退，登录时明示将连接的地址；登录后未在设置填写地址时浏览自动使用会话绑定的服务器，未登录不会自动连接默认服务器）：发现页默认显示最近上映的电影，分类按媒体库划分，可切换类型与排序；浏览/搜索电影与剧集，按季选集播放（直连优先，可转码 HLS），收藏同步到 Emby，支持相关推荐与按类型标签搜索。非默认地址（自己的公网 HTTPS、局域网或 http）不在声明域名内，需在插件详情开启信任模式（宽松网络）；http 为明文传输。改地址后旧登录会话失效；API 密钥模式下密钥会出现在媒体 URL 中，建议账号登录。",
@@ -106,16 +106,16 @@
           "https://cdn.jsdelivr.net/gh/zzh-ziyu/orbis-plugins@main/dist/cn.zhang.orbis.emby.zip",
           "https://zzh-ziyu.github.io/orbis-plugins/dist/cn.zhang.orbis.emby.zip"
         ],
-        "sha256": "f74397f07663a6b9985c0d1b4d6956f2b00709b86b454994f944a392f4a69534",
-        "size": 83981
+        "sha256": "1815a2307fc3926bed8a69fe76ab8e6af7e7e40c1eb2119368be00955660d66e",
+        "size": 89150
       },
-      "updatedAt": "2026-12-29T03:55:45Z"
+      "updatedAt": "2026-12-29T14:36:02Z"
     },
     {
       "id": "cn.zhang.orbis.huangguoai",
       "name": "黄果短剧",
       "mediaType": "video",
-      "version": "0.1.15",
+      "version": "0.1.16",
       "apiVersion": "0.1",
       "author": "Ziyu",
       "description": "黄果短剧插件：最新、推荐、热播榜与分类/标签筛选，搜索、详情、选集，未登录即可播放（HLS）；点「登录」填黄果账号密码（Cookie 粘贴备选），建议先在扩展设置开启信任模式（宽松网络）——不开也会发往 huangguoai.com 尝试，只是宿主大概率不给登录会话。登录后可看收藏与历史、检测登录状态。",
@@ -142,16 +142,16 @@
           "https://cdn.jsdelivr.net/gh/zzh-ziyu/orbis-plugins@main/dist/cn.zhang.orbis.huangguoai.zip",
           "https://zzh-ziyu.github.io/orbis-plugins/dist/cn.zhang.orbis.huangguoai.zip"
         ],
-        "sha256": "8336dc23c53077dfc7d4542d118363806171d7a83c8cab058a4e3d9792510259",
-        "size": 52104
+        "sha256": "e0c5b67a12443ac3fe09e35a139ea0aa1b2d71e459523172cc7a63eb23a04e22",
+        "size": 57430
       },
-      "updatedAt": "2026-12-29T10:54:14Z"
+      "updatedAt": "2026-12-29T14:36:02Z"
     },
     {
       "id": "cn.zhang.orbis.novel-library",
       "name": "我的小说库",
       "mediaType": "novel",
-      "version": "0.3.15",
+      "version": "0.3.16",
       "apiVersion": "0.1",
       "author": "Ziyu",
       "description": "直连 GitHub 私有小说库仓库（catalog.json + 整本 TXT），插件内网页登录 GitHub 或填只读令牌，无需自建服务器。封面走国内 gh-proxy 镜像优先；私有目录与正文没有国内镜像（令牌不经第三方代理），api.github.com 连不上时目录回退网页登录会话。",
@@ -177,16 +177,16 @@
           "https://cdn.jsdelivr.net/gh/zzh-ziyu/orbis-plugins@main/dist/cn.zhang.orbis.novel-library.zip",
           "https://zzh-ziyu.github.io/orbis-plugins/dist/cn.zhang.orbis.novel-library.zip"
         ],
-        "sha256": "3bb8fbe817420ec271bc877434efdde48cebc466d831daeeabfb0ebbc8e58db0",
-        "size": 66277
+        "sha256": "ea350265a96525a2e663218566760b4035a623eb09b16d5e624e77883d670f01",
+        "size": 70906
       },
-      "updatedAt": "2026-12-29T14:12:58Z"
+      "updatedAt": "2026-12-29T14:36:02Z"
     },
     {
       "id": "cn.zhang.orbis.qidian",
       "name": "起点中文网",
       "mediaType": "novel",
-      "version": "0.1.5",
+      "version": "0.1.6",
       "apiVersion": "0.1",
       "author": "Ziyu",
       "description": "起点中文网插件（移动站 m.qidian.com）：发现页为月票榜等榜单，支持搜索、分类筛选、书籍详情、全量目录与免费章节阅读；点「登录」在插件内网页登录起点账号（cookie 自动捕获）后可读已订阅章节、看书架与登录状态，cookie 粘贴为备选。VIP 章未订阅时明确提示去起点订阅，不绕过付费。www.qidian.com 反爬较强，本插件只走移动站。",
@@ -213,16 +213,16 @@
           "https://cdn.jsdelivr.net/gh/zzh-ziyu/orbis-plugins@main/dist/cn.zhang.orbis.qidian.zip",
           "https://zzh-ziyu.github.io/orbis-plugins/dist/cn.zhang.orbis.qidian.zip"
         ],
-        "sha256": "a3472c76ffae125e7edb59f7a64404bc75f6b356ea3a828e7418ceaa1b7d7d35",
-        "size": 33079
+        "sha256": "cc261514c8bec932e85accf1e415ea11afdd455da5a9149dead521117be6c4af",
+        "size": 40292
       },
-      "updatedAt": "2026-12-29T03:55:45Z"
+      "updatedAt": "2026-12-29T14:36:02Z"
     },
     {
       "id": "cn.zhang.orbis.qqmusic",
       "name": "QQ音乐",
       "mediaType": "audio",
-      "version": "0.1.11",
+      "version": "0.1.12",
       "apiVersion": "0.1",
       "author": "Ziyu",
       "description": "QQ音乐插件：发现页默认每日30首（登录后为账号日推，未登录为飙升榜前30），可切推荐歌单与排行榜，搜索歌曲/专辑/歌单/歌手，歌单/专辑/榜单曲目，歌词。免费歌曲未登录可播 128k/AAC 完整版；320k、无损与 VIP 歌曲需在插件内网页登录自己的 QQ音乐账号（VIP 需绿钻），拿不到播放地址会明确报错、不做假播放。登录 cookie 只存本机插件会话，不进仓库。",
@@ -255,11 +255,11 @@
           "https://cdn.jsdelivr.net/gh/zzh-ziyu/orbis-plugins@main/dist/cn.zhang.orbis.qqmusic.zip",
           "https://zzh-ziyu.github.io/orbis-plugins/dist/cn.zhang.orbis.qqmusic.zip"
         ],
-        "sha256": "bc0d5a14a583b840f6123197b0c125d5ec4941edf31e4d50399038e569740604",
-        "size": 49426
+        "sha256": "bf408f996c51a1efca6cdd7bf06c01d75fc75553d97cb11bf1518a7bf1ba4e05",
+        "size": 61911
       },
-      "updatedAt": "2026-12-29T14:12:58Z"
+      "updatedAt": "2026-12-29T14:36:02Z"
     }
   ],
-  "updatedAt": "2026-12-29T14:12:58Z"
+  "updatedAt": "2026-12-29T14:36:02Z"
 }

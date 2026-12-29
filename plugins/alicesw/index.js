@@ -1,4 +1,4 @@
-// 爱丽丝书屋 (alicesw) Orbis plugin. Version 0.1.16.
+// 爱丽丝书屋 (alicesw) Orbis plugin. Version 0.1.17.
 //
 // Domestic-first (主人规矩 2026-12-29: 默认先使用国内，无法连接再使用
 // 国外): the default site is a domestic mirror (www.alicesw5.homes,
@@ -80,9 +80,12 @@ export default function createPlugin(host) {
   const FILTERS_TTL_MS = 10 * 60_000;
   const BLOCK_TTL_MS = 5 * 60_000;
   const SHELF_TTL_MS = 60_000;
-  const PLUGIN_VERSION = '0.1.16';
+  const PLUGIN_VERSION = '0.1.17';
 
   function text(value, max) {
+    // Objects/arrays are never display text: String({}) would leak
+    // "[object Object]" into queries, ids and error messages.
+    if (value !== null && typeof value === 'object') return '';
     const s = String(value ?? '').trim();
     if (!max || s.length <= max) return s;
     let cut = s.slice(0, max);
@@ -174,8 +177,10 @@ export default function createPlugin(host) {
     if (!custom) return '';
     const hostname = parseHostname(custom);
     if (!hostname || !isDeclaredHost(hostname)) {
+      // Do not echo the rejected value: a token pasted into this
+      // field by mistake must not be reflected into the error UI.
       throw makeError('BAD_INPUT',
-        `自定义域名「${custom.slice(0, 80)}」未声明/不支持：只支持已声明的 alicesw.com、*.alicesw.com、alicesw.homes、*.alicesw.homes、alicesw1~20.homes（含 www），令牌不会发往未声明域名`);
+        '自定义域名未声明/不支持：只支持已声明的 alicesw.com、*.alicesw.com、alicesw.homes、*.alicesw.homes、alicesw1~20.homes（含 www），令牌不会发往未声明域名');
     }
     return 'https://' + hostname;
   }
@@ -302,7 +307,9 @@ export default function createPlugin(host) {
     };
     const json = fromJson(access) || fromJson(refresh);
     if (json && (json.access || json.refresh)) {
-      access = json.access || access;
+      // A JSON paste with only refresh_token must not leave the raw
+      // JSON text in access (it would be sent as a Bearer token).
+      access = json.access;
       refresh = refresh && !refresh.startsWith('{') ? refresh : json.refresh;
     }
     const parts = access.split(/[\s,;]+/).filter(Boolean)
@@ -546,16 +553,30 @@ export default function createPlugin(host) {
     // string; treat it as the JSON it is instead of an empty success.
     const rawBody = typeof response?.body === 'string' ? response.body
       : (response?.body && typeof response.body === 'object'
-        ? JSON.stringify(response.body) : '');
+        ? JSON.stringify(response.body)
+        : (typeof response?.body === 'number'
+            || typeof response?.body === 'boolean'
+          ? String(response.body) : ''));
     if (rawBody.trim()) {
       try { parsed = JSON.parse(rawBody); } catch { parsed = null; }
     }
     const isEnvelope = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
       && ('code' in parsed || 'data' in parsed || 'error' in parsed || 'message' in parsed);
-    const serverMessage = isEnvelope
+    let serverMessage = isEnvelope
       ? text(parsed.message || parsed.msg
-        || (typeof parsed.error === 'string' ? parsed.error : parsed.error?.message))
+        || (typeof parsed.error === 'string' ? parsed.error : parsed.error?.message), 300)
       : '';
+    // A server/WAF error page must not reflect our own credential
+    // back into the error UI: scrub the exact secrets we sent.
+    const sentSecrets = [
+      String(headers?.Authorization || '').replace(/^Bearer\s+/i, ''),
+      body && typeof body === 'object' ? text(body.refresh_token) : '',
+    ].filter((secret) => secret.length >= 8);
+    for (const secret of sentSecrets) {
+      if (serverMessage.includes(secret)) {
+        serverMessage = serverMessage.split(secret).join('***');
+      }
+    }
     const serverCode = isEnvelope
       ? (parsed.code ?? parsed.error_code ?? parsed.errorCode
         ?? (parsed.error && typeof parsed.error === 'object' ? parsed.error.code : undefined))
@@ -599,8 +620,25 @@ export default function createPlugin(host) {
       || /READER_TICKET|阅读票据|浏览器正常访问/.test(result.serverMessage || '');
   }
 
+  // A paywall refusal, however it is status-coded (401 or 403):
+  // never a stale-token signal, so it must not trigger a refresh
+  // rotation or a mirror hop to retry the paid chapter elsewhere.
+  function isLockedResult(result) {
+    return /VIP|PAYMENT|PAID|UNLOCK|SUBSCRIPTION|PREMIUM/i
+        .test(String(result?.serverCode ?? ''))
+      || /付费章节|需要解锁|解锁后|会员专享|VIP章节/
+        .test(result?.serverMessage || '');
+  }
+
+  function isLockedError(error) {
+    return /VIP|PAYMENT|PAID|UNLOCK|SUBSCRIPTION|PREMIUM/i
+        .test(String(error?.serverCode ?? ''))
+      || /付费章节|需要解锁|解锁后|会员专享|VIP章节/
+        .test(error?.serverMessage || '');
+  }
+
   function isAuthFailure(result) {
-    if (isTicketResult(result)) return false;
+    if (isTicketResult(result) || isLockedResult(result)) return false;
     if (result.status === 401 || Number(result.envelopeCode) === 401) return true;
     return /^(UNAUTHORIZED|AUTH_REQUIRED|TOKEN_EXPIRED|ACCESS_TOKEN_EXPIRED|INVALID_TOKEN)$/i
       .test(String(result.serverCode ?? ''));
@@ -648,7 +686,8 @@ export default function createPlugin(host) {
       || [400, 422].includes(Number(result.envelopeCode))) {
       throw makeError('BAD_INPUT', message || '请求参数有误，请刷新后重试', extra);
     }
-    if ([408, 504].includes(result.status)) {
+    if ([408, 504].includes(result.status)
+      || [408, 504].includes(Number(result.envelopeCode))) {
       throw makeError('TIMEOUT', message || '站点响应超时，请稍后再试', extra);
     }
     throw makeError('HTTP_ERROR',
@@ -707,7 +746,7 @@ export default function createPlugin(host) {
           const data = (result.data && typeof result.data === 'object')
             ? result.data : result.parsed;
           const access = text(data?.access_token || data?.accessToken || data?.token);
-          if (isSuccessResult(result) && access) {
+          if (isSuccessResult(result) && access && access.length <= 16384) {
             return {
               ...session,
               site,
@@ -854,7 +893,8 @@ export default function createPlugin(host) {
         // address) cannot double-apply anything.
         if ((method === 'GET' || options.replayOnConnectionFailure)
           && isConnectionFailure(error)) continue;
-        if (auth && (error?.code === 'AUTH_REQUIRED'
+        if (auth && !isLockedError(error)
+          && (error?.code === 'AUTH_REQUIRED'
           || isSiteDenied(error))) {
           // A token rejected on a mirror may still be valid on its
           // bound site or the permanent address; other mirrors would
@@ -889,8 +929,9 @@ export default function createPlugin(host) {
       headers: {
         Accept: 'application/json',
         ...(body !== undefined ? {'Content-Type': 'application/json'} : {}),
-        ...(access ? {Authorization: 'Bearer ' + access} : {}),
         ...headers,
+        // Authorization last: caller headers can never override it.
+        ...(access ? {Authorization: 'Bearer ' + access} : {}),
       },
       ...(body !== undefined ? {body} : {}),
     });
@@ -1020,7 +1061,11 @@ export default function createPlugin(host) {
         return await readerTicketAtSite(input, site);
       } catch (error) {
         lastError = error;
-        if (!isConnectionFailure(error)) throw error;
+        // Ticket minting is idempotent: a WAF 403 or a missing
+        // endpoint (404) on one mirror may still mint on the next.
+        // 429 never hops (not a connection/site-denied failure).
+        if (!isConnectionFailure(error) && !isSiteDenied(error)
+          && error?.code !== 'NOT_FOUND') throw error;
       }
     }
     throw lastError;
@@ -1107,7 +1152,9 @@ export default function createPlugin(host) {
         }
         const data = result.data;
         const token = text(data?.token || data?.reader_token || data?.ticket);
-        if (!token) throw makeError('HTTP_ERROR', '站点没有发阅读票据，稍后再试');
+        if (!token || token.length > 16384) {
+          throw makeError('HTTP_ERROR', '站点没有发阅读票据，稍后再试');
+        }
         const memo = {
           site, accountFp, token,
           issuedAt: Date.now(), expiresAt: ticketExpiryMs(data),
@@ -1133,7 +1180,8 @@ export default function createPlugin(host) {
   function validId(value) {
     if (value === null || value === undefined) return '';
     const s = String(value).trim();
-    if (!s || s === '0' || /^(undefined|null|nan)$/i.test(s)) return '';
+    if (!s || s.length > 512 || s === '0'
+      || /^(undefined|null|nan)$/i.test(s)) return '';
     return s;
   }
 
@@ -1199,8 +1247,11 @@ export default function createPlugin(host) {
       entries.push({name, id});
     };
     for (const source of [raw?.tags, raw?.matched_tags, raw?.tag_names, raw?.book_tags]) {
-      if (Array.isArray(source)) source.forEach(push);
-      else if (typeof source === 'string') source.split(/[,，、|]/).forEach(push);
+      if (entries.length >= 64) break;
+      if (Array.isArray(source)) source.slice(0, 64).forEach(push);
+      else if (typeof source === 'string') {
+        source.split(/[,，、|]/).slice(0, 64).forEach(push);
+      }
     }
     // Already-normalized books (pageResult -> toItem) carry tagIds.
     if (raw?.tagIds && typeof raw.tagIds === 'object') {
@@ -1226,6 +1277,8 @@ export default function createPlugin(host) {
     }
     if (typeof raw?.isComplete === 'boolean') return raw.isComplete;
     const status = firstText(raw?.status, raw?.book_status, raw?.state).toLowerCase();
+    // 未完结 contains 完结: check the negative forms first.
+    if (/未完|连载|更新中|ongoing|serial/.test(status)) return false;
     return /^(completed|complete|finished|finish|ended|end)$/.test(status)
       || status.includes('完结') || status.includes('完本');
   }
@@ -1267,7 +1320,7 @@ export default function createPlugin(host) {
     const authors = [...new Set([
       author,
       ...(Array.isArray(merged.authors)
-        ? merged.authors.map((entry) => firstText(entry)) : []),
+        ? merged.authors.slice(0, 64).map((entry) => firstText(entry)) : []),
     ].filter(Boolean))].slice(0, 16);
     const category = firstText(
       merged.category, merged.category_name, merged.book_category_name,
@@ -1296,14 +1349,14 @@ export default function createPlugin(host) {
       missingTitle: !title,
       author,
       authors,
-      category,
+      category: text(category, 128),
       categoryId,
       tags: tagEntries.map((entry) => entry.name),
       tagIds: Object.fromEntries(
         tagEntries.map((entry) => [entry.name, entry.id])),
-      coverRaw,
-      synopsis: firstText(merged.synopsis, merged.book_synopsis,
-        merged.description, merged.intro, merged.book_description),
+      coverRaw: coverRaw.length <= 2048 ? coverRaw : '',
+      synopsis: text(firstText(merged.synopsis, merged.book_synopsis,
+        merged.description, merged.intro, merged.book_description), 8000),
       isComplete: isCompleteBook(merged),
       chapterCount: firstCount(merged.chapter_count, merged.book_chapter_count,
         merged.chapters_count, merged.total_chapters, merged.chapterCount),
@@ -1380,7 +1433,8 @@ export default function createPlugin(host) {
   // undeclared CDN URLs are dropped instead of producing a broken chain.
   function normalizeImageUrl(input, rawValue, {thumbnail = false} = {}) {
     let raw = text(rawValue);
-    if (!raw || /^data:/i.test(raw)) return undefined;
+    if (!raw || raw.length > 2048 || /^data:/i.test(raw)
+      || /[\s\u0000-\u001f\u007f\\]/.test(raw)) return undefined;
     if (raw.startsWith('//')) raw = 'https:' + raw;
     let hostname = null;
     let pathPart = raw;
@@ -1470,7 +1524,7 @@ export default function createPlugin(host) {
     const {rows, total, totalPages, pageSize, totalKnown} = unwrapPage(data);
     const seen = new Set();
     const books = [];
-    for (const row of rows) {
+    for (const row of rows.slice(0, 1000)) {
       const book = normalizeBook(row, {shelfRow: shelfRows});
       if (!book || seen.has(book.id)) continue;
       seen.add(book.id);
@@ -1535,12 +1589,18 @@ export default function createPlugin(host) {
         if (hit && Date.now() < hit.expiresAt) return hit.promise;
         const promise = Promise.resolve().then(loader);
         entries.set(key, {promise, expiresAt: Date.now() + ttlMs});
+        // Bound growth: expired entries are otherwise only evicted
+        // when the same key is revisited.
+        while (entries.size > 200) {
+          entries.delete(entries.keys().next().value);
+        }
         promise.catch(() => {
           if (entries.get(key)?.promise === promise) entries.delete(key);
         });
         return promise;
       },
       clear() { entries.clear(); },
+      delete(key) { entries.delete(key); },
     };
   }
   const chaptersCache = memoCache();
@@ -1585,21 +1645,21 @@ export default function createPlugin(host) {
     const rows = unwrapList(data);
     if (!rows.length && data && typeof data === 'object' && !Array.isArray(data)) {
       // Map shape {id: name}.
-      for (const [key, value] of Object.entries(data)) {
-        const name = firstText(value);
+      for (const [key, value] of Object.entries(data).slice(0, 1000)) {
+        const name = text(firstText(value), 128);
         // id 0 is a real option (e.g. 全部), not a missing id.
         if (name && (key === '0' || validId(key))) options[key] = name;
       }
       return options;
     }
-    for (const row of rows) {
+    for (const row of rows.slice(0, 1000)) {
       if (typeof row === 'string') {
-        if (text(row)) options[text(row)] = text(row);
+        if (text(row)) options[text(row, 512)] = text(row, 128);
         continue;
       }
       if (!row || typeof row !== 'object') continue;
-      const name = firstText(row.name, row.title, row.label, row.tag_name,
-        row.category_name);
+      const name = text(firstText(row.name, row.title, row.label, row.tag_name,
+        row.category_name), 128);
       if (!name) continue;
       const rawId = row.id ?? row.category_id ?? row.tag_id;
       const id = (rawId === 0 || rawId === '0')
@@ -1691,6 +1751,7 @@ export default function createPlugin(host) {
       return {count: cached.count, ids: cached.ids, key};
     }
     let count = null;
+    let complete = false;
     const ids = [];
     const seen = new Set();
     for (let pageNumber = 1; pageNumber <= 50; pageNumber += 1) {
@@ -1707,11 +1768,12 @@ export default function createPlugin(host) {
       const more = totalPages ? pageNumber < totalPages
         : totalKnown ? pageNumber * 100 < total
         : rows.length >= 100;
-      if (!more) break;
+      if (!more) { complete = true; break; }
     }
-    // Only cache a complete scan (count known or shelf exhausted);
-    // ids are capped so a huge shelf cannot bloat the volatile cache.
-    if (ids.length <= 5000) {
+    // Only cache a complete scan: a scan stopped at the 50-page bound
+    // with more pages unread would otherwise serve a partial id set
+    // as authoritative containsItem for the whole TTL.
+    if (complete && ids.length <= 5000) {
       await hostCacheSetJson(key, {count, ids}, SHELF_TTL_MS);
     }
     return {count, ids, key};
@@ -1787,8 +1849,10 @@ export default function createPlugin(host) {
       return {loggedIn: false,
         message: `爱丽丝书屋登录已失效（站点没返回账号信息）：重新${LOGIN_GUIDE}`};
     }
-    const nickname = text(me.nickname || me.username || me.email || me.id, 512);
-    const name = text(me.username || me.nickname || me.email || me.id, 512);
+    // Email is identity evidence, not a display name: never surface
+    // it as the nickname when an id fallback exists.
+    const nickname = text(me.nickname || me.username || me.id, 512);
+    const name = text(me.username || me.nickname || me.id, 512);
     return {loggedIn: true, nickname, name, me};
   }
 
@@ -1800,7 +1864,7 @@ export default function createPlugin(host) {
         items: [
           {
             key: 'site', title: '站点', type: 'radio', role: 'mirror',
-            options: SITES, defaultValue: DEFAULT_SITE,
+            options: {...SITES}, defaultValue: DEFAULT_SITE,
             description: '国内优先，连不上自动回退永久地址',
           },
           {
@@ -1895,6 +1959,9 @@ export default function createPlugin(host) {
       if (!access && !refresh) {
         throw makeError('BAD_INPUT', '请填入 access_token');
       }
+      if (access.length > 16384 || refresh.length > 16384) {
+        throw makeError('BAD_INPUT', '令牌过长，请确认只粘贴了令牌本身');
+      }
       const baseSettingsHash = settingsHashOf(input);
       let session = {
         access, refresh, origin: 'login', site: base(input),
@@ -1967,7 +2034,7 @@ export default function createPlugin(host) {
         chaptersCache.clear();
         // Never hand the token back to the host; the contract makes
         // session optional and the plugin keeps it in its own storage.
-        const nickname = me.nickname || me.username || me.email || me.id;
+        const nickname = text(me.nickname || me.username || me.id, 512);
         return {
           loggedIn: true,
           ...(nickname ? {nickname} : {}),
@@ -2078,11 +2145,22 @@ export default function createPlugin(host) {
       const site = base(input);
       const cacheKey = hostCacheKey('filters', site);
       const cachedFilters = await hostCacheGetJson(cacheKey);
+      const validGroup = (group) => group
+        && typeof group === 'object' && !Array.isArray(group)
+        && group.options && typeof group.options === 'object'
+        && !Array.isArray(group.options)
+        && Object.keys(group.options).length <= 1000
+        && Object.entries(group.options).every(([key, value]) =>
+          key.length <= 512 && typeof value === 'string'
+          && value.length <= 128);
       if (cachedFilters?.items
           && typeof cachedFilters.items === 'object'
-          && !Array.isArray(cachedFilters.items)) {
+          && !Array.isArray(cachedFilters.items)
+          && ['category', 'tag', 'status', 'sort']
+            .every((key) => validGroup(cachedFilters.items[key]))) {
         return JSON.parse(JSON.stringify(cachedFilters));
       }
+      let partialFilters = false;
       const result = await filtersCache.get(site, FILTERS_TTL_MS, async () => {
         const [categories, tags] = await Promise.allSettled([
           api(input, '/categories'),
@@ -2098,6 +2176,10 @@ export default function createPlugin(host) {
         if (categories.status === 'rejected' && tags.status === 'rejected') {
           throw categories.reason;
         }
+        // One side failed: the empty options are a degradation, not
+        // truth; do not persist them into host.cache for 10 minutes.
+        partialFilters = categories.status === 'rejected'
+          || tags.status === 'rejected';
         return {
           items: {
             category: {
@@ -2123,7 +2205,9 @@ export default function createPlugin(host) {
           },
         };
       });
-      await hostCacheSetJson(cacheKey, result, FILTERS_TTL_MS);
+      if (!partialFilters) {
+        await hostCacheSetJson(cacheKey, result, FILTERS_TTL_MS);
+      }
       return JSON.parse(JSON.stringify(result));
     },
 
@@ -2146,7 +2230,7 @@ export default function createPlugin(host) {
         return pageResult(input, await api(input, '/books' + queryString({
           page: pageNumber, page_size: PAGE_SIZE,
           ...sortParams(input),
-          keyword: text(input?.query),
+          keyword: text(input?.query, 200),
           category_id: filterCategory,
           tag: filterTag,
           status: filterStatus,
@@ -2206,21 +2290,31 @@ export default function createPlugin(host) {
         if (['RATE_LIMITED', 'BAD_INPUT', 'AUTH_REQUIRED'].includes(error?.code)) {
           throw error;
         }
-        return recentBooks(); // stale block id: do not hard-fail discover
+        // Stale block id: drop it so the next discover re-resolves
+        // instead of paying a doomed block request every time.
+        blockCache.delete(site);
+        await hostCacheRemove(blockKey);
+        return recentBooks();
       }
     },
 
     async search(input) {
       const pageNumber = page(input?.page);
-      const query = text(input?.query);
+      const query = text(input?.query, 200);
       const tag = firstFilter(input, 'tag')
-        || text(input?.tagId)
+        || text(input?.tagId, 512)
         || (input?.field === 'tag' ? query : '');
       // Scoped author lookup (SDK field/authorId): the site keyword
       // search covers author names, and authorId here IS the author
       // name toItem emitted, so search by it instead of ignoring it.
-      const author = text(input?.authorId)
+      const author = text(input?.authorId, 512)
         || (input?.field === 'author' ? query : '');
+      // A scoped lookup with no identity is an empty result, not
+      // the whole catalogue sorted by recency.
+      if ((input?.field === 'tag' && !tag)
+        || (input?.field === 'author' && !author)) {
+        return {items: [], nextPage: null};
+      }
       const keyword = author || (tag && query === tag ? '' : query);
       const data = await api(input, '/books' + queryString({
         page: pageNumber,
@@ -2271,7 +2365,16 @@ export default function createPlugin(host) {
           && cachedChapters.items.length <= 30000
           && cachedChapters.items.every((chapter) => chapter
             && typeof chapter.id === 'string' && chapter.id
-            && typeof chapter.title === 'string' && chapter.title)) {
+            && chapter.id.length <= 512
+            && typeof chapter.title === 'string' && chapter.title
+            && chapter.title.length <= 200
+            && (chapter.vip === undefined
+              || typeof chapter.vip === 'boolean')
+            && (chapter.airDate === undefined
+              || (typeof chapter.airDate === 'string'
+                && chapter.airDate.length <= 64)))
+          && new Set(cachedChapters.items.map((c) => c.id)).size
+            === cachedChapters.items.length) {
         const start = (pageNumber - 1) * CHAPTER_PAGE;
         return {
           items: cachedChapters.items.slice(start, start + CHAPTER_PAGE),
@@ -2294,16 +2397,17 @@ export default function createPlugin(host) {
             ?? row.is_free ?? row.free);
           const paid = toBool(row.is_vip ?? row.vip ?? row.is_paid ?? row.paid)
             || toCount(row.unlock_price ?? row.price) > 0;
+          if (mapped.length >= 30000) break;
+          const airDate = text(
+            firstText(row.published_at, row.created_at, row.date), 64);
           mapped.push({
             id,
             title: text(row.display_title || row.title || row.chapter_title
               || row.name, 200)
               || (number !== undefined && number !== null && text(number)
-                ? `第${text(number)}章` : '未命名章节'),
+                ? `第${text(number, 32)}章` : '未命名章节'),
             vip: Boolean(paid) && unlocked !== true,
-            ...(firstText(row.published_at, row.created_at, row.date)
-              ? {airDate: firstText(row.published_at, row.created_at, row.date)}
-              : {}),
+            ...(airDate ? {airDate} : {}),
           });
         }
         return mapped;
@@ -2464,7 +2568,10 @@ export default function createPlugin(host) {
         }
       }
       if (!text(content)) {
-        throw makeError('AUTH_REQUIRED',
+        // Empty body with a session present is a locked chapter, not
+        // proof the login died; anonymous still points at login.
+        throw makeError(session?.access || session?.refresh
+            ? 'PAYMENT_REQUIRED' : 'AUTH_REQUIRED',
           '这一章需要登录或解锁：点「登录」粘贴 access_token，付费章还要在站点上解锁');
       }
       return {kind: 'novel', blocks: htmlBlocks(input, String(content))};

@@ -28,7 +28,7 @@ export default function createPlugin(host) {
 // the 1000 cap matches the SDK per-page item limit and keeps nextPage
 // semantics for larger libraries.
   const PAGE_SIZE = 1000;
-  const PLUGIN_VERSION = '0.3.15';
+  const PLUGIN_VERSION = '0.3.16';
   const TOKEN_KEY = 'novel-library.githubToken';
   const LOGGED_OUT_KEY = 'novel-library.loggedOutToken';
   const MEMO_TTL_MS = 600_000; // 10 minutes, same as the host-cache TTL below
@@ -158,9 +158,9 @@ export default function createPlugin(host) {
   }
   function authorList(value) {
     const list = Array.isArray(value)
-      ? value.map(normalizeText).filter(Boolean)
+      ? value.slice(0, 64).map(normalizeText).filter(Boolean)
       : [normalizeText(value)].filter(Boolean);
-    return [...new Set(list)];
+    return [...new Set(list.map((name) => capText(name, 128)))].slice(0, 16);
   }
   // Path normalization: NFC, trim, backslashes to slashes, percent-decode
   // each segment (catalog paths may already be URL-encoded; decoding here
@@ -210,7 +210,8 @@ export default function createPlugin(host) {
       const single = scalarText(value);
       list = single ? [single] : [];
     }
-    return [...new Set(list.filter(Boolean))].slice(0, 32);
+    return [...new Set(list.filter(Boolean)
+      .map((tag) => capText(tag, 256)))].slice(0, 32);
   }
   function isCompleteStatus(status) {
     const s = String(status || '').trim();
@@ -419,6 +420,12 @@ export default function createPlugin(host) {
     // polite retry (host.sleep backoff) on a transport failure or a
     // transient 502/503/504 is safe. Coded host errors and 429s are
     // never retried here; rate limits surface with retryAfterMs.
+    const politeSleep = async () => {
+      try { await host.sleep(600); } catch (error) {
+        if (error?.code === 'CANCELLED') throw error;
+        // A broken sleep must not mask the failure being retried.
+      }
+    };
     for (let attempt = 0; ; attempt++) {
       let response;
       try {
@@ -426,7 +433,7 @@ export default function createPlugin(host) {
       } catch (error) {
         if (error && typeof error.code === 'string' && error.code) throw error;
         if (attempt === 0 && typeof host.sleep === 'function') {
-          await host.sleep(600);
+          await politeSleep();
           continue;
         }
         throw host.error('NETWORK_ERROR', '网络请求失败，请检查网络后重试');
@@ -436,7 +443,7 @@ export default function createPlugin(host) {
       }
       if (attempt === 0 && [502, 503, 504].includes(response.status)
           && typeof host.sleep === 'function') {
-        await host.sleep(600);
+        await politeSleep();
         continue;
       }
       return response;
@@ -552,7 +559,7 @@ export default function createPlugin(host) {
     if (!suffix || /^(完本|全本|全册|正文|全文|完结|已完结|complete|full)$/i.test(suffix)) {
       return `全本 · ${label}`;
     }
-    return `${suffix} · ${label}`.slice(0, 512);
+    return capText(`${suffix} · ${label}`, 512);
   }
 
   // Synchronous 64-bit hash for stable IDs. Do NOT use host.crypto here:
@@ -632,23 +639,26 @@ export default function createPlugin(host) {
         a.path.localeCompare(b.path, 'zh-CN', { numeric: true, sensitivity: 'base' }));
       books.push({
         id,
-        title,
+        // Stored caps (id above already hashed the full title/author):
+        // toItem caps title at 1024 anyway, and unbounded category/
+        // status/author would bloat subtitle, filters and the cache.
+        title: capText(title, 1024),
         // Explicit catalog cover, kept verbatim; honoured in coverUrl()
         // only when it is an https URL on a declared origin. A relative
         // path (e.g. 已完结/《x》/cover.jpg in the private repo) cannot be
         // loaded by the host image loader without auth, so it falls
         // through to the cover mirror instead.
-        cover: scalarText(raw.cover),
-        author,
+        cover: scalarText(raw.cover).length <= 2048 ? scalarText(raw.cover) : '',
+        author: capText(author, 512),
         authors: authorList(raw.author),
-        category: scalarText(raw.category),
-        status: scalarText(raw.status),
+        category: capText(scalarText(raw.category), 256),
+        status: capText(scalarText(raw.status), 256),
         tags: normalizeTags(raw.tags),
-        note: scalarText(raw.note).slice(0, 8000),
+        note: capText(scalarText(raw.note), 8000),
         chars: normalizeChars(raw.chars),
-        chapters: scalarText(raw.chapters).slice(0, 512),
-        last: scalarText(raw.last).slice(0, 512),
-        archived_on: scalarText(raw.archived_on),
+        chapters: capText(scalarText(raw.chapters), 512),
+        last: capText(scalarText(raw.last), 512),
+        archived_on: capText(scalarText(raw.archived_on), 64),
         editions,
       });
     }
@@ -683,7 +693,9 @@ export default function createPlugin(host) {
   // written from a catalog with duplicate entries still serves instead of
   // forcing a cold refetch. Returns the deduped books, or null.
   function validCachedBooks(parsed) {
-    if (!Array.isArray(parsed) || !parsed.length) return null;
+    if (!Array.isArray(parsed) || !parsed.length || parsed.length > 20000) {
+      return null;
+    }
     const books = [];
     const bookIds = new Set();
     for (const book of parsed) {
@@ -692,21 +704,25 @@ export default function createPlugin(host) {
       if (!isRecord(book)) return null;
       if (!/^b_[0-9a-f]{16}$/.test(book.id || '')) return null;
       bookIds.add(book.id);
-      if (typeof book.title !== 'string' || !book.title) return null;
-      for (const field of ['cover', 'author', 'category', 'status', 'note',
-        'chapters', 'last', 'archived_on']) {
-        if (typeof book[field] !== 'string') return null;
+      if (typeof book.title !== 'string' || !book.title
+        || book.title.length > 1024) return null;
+      const fieldCaps = {cover: 2048, author: 512, category: 256,
+        status: 256, note: 8000, chapters: 512, last: 512, archived_on: 64};
+      for (const [field, cap] of Object.entries(fieldCaps)) {
+        if (typeof book[field] !== 'string' || book[field].length > cap) {
+          return null;
+        }
       }
-      if (book.note.length > 8000) return null;
-      if (!Array.isArray(book.authors) ||
-          !book.authors.every((a) => typeof a === 'string')) return null;
-      if (!Array.isArray(book.tags) ||
-          !book.tags.every((t) => typeof t === 'string')) return null;
+      if (!Array.isArray(book.authors) || book.authors.length > 16 ||
+          !book.authors.every((a) => typeof a === 'string' && a.length <= 128)) return null;
+      if (!Array.isArray(book.tags) || book.tags.length > 32 ||
+          !book.tags.every((t) => typeof t === 'string' && t.length <= 256)) return null;
       if (book.chars !== undefined &&
           !(typeof book.chars === 'number' && Number.isFinite(book.chars) && book.chars >= 0)) {
         return null;
       }
-      if (!Array.isArray(book.editions) || !book.editions.length) return null;
+      if (!Array.isArray(book.editions) || !book.editions.length
+        || book.editions.length > 30000) return null;
       const editionIds = new Set();
       const editions = [];
       for (const edition of book.editions) {
@@ -715,11 +731,16 @@ export default function createPlugin(host) {
         if (!isRecord(edition)) return null;
         if (!/^e_[0-9a-f]{16}$/.test(edition.id || '')) return null;
         editionIds.add(edition.id);
-        if (typeof edition.title !== 'string' || !edition.title) return null;
-        if (typeof edition.filename !== 'string' || !edition.filename) return null;
-        if (typeof edition.path !== 'string' || !edition.path ||
+        if (typeof edition.title !== 'string' || !edition.title
+          || edition.title.length > 512) return null;
+        if (typeof edition.filename !== 'string' || !edition.filename
+          || edition.filename.length > 4096) return null;
+        if (typeof edition.path !== 'string' || !edition.path
+          || edition.path.length > 8192 ||
             normalizePath(edition.path) !== edition.path) return null;
-        if (edition.format !== undefined && typeof edition.format !== 'string') return null;
+        if (edition.format !== undefined
+          && (typeof edition.format !== 'string'
+            || edition.format.length > 16)) return null;
         editions.push(edition);
       }
       if (!editions.length) return null;
@@ -816,7 +837,7 @@ export default function createPlugin(host) {
     const matches = String(book.chapters || '').match(/(\d+)\s*(?:章|节)/g);
     if (!matches) return undefined;
     const count = Math.max(...matches.map((s) => Number(s.match(/\d+/)[0])));
-    return Number.isSafeInteger(count) ? count : undefined;
+    return Number.isSafeInteger(count) && count > 0 ? count : undefined;
   }
 
   // Cover resolution, in order:
@@ -835,9 +856,46 @@ export default function createPlugin(host) {
     const { repo, coverRepo } = cfg;
     if (coverRepo === 'none') return '';
     const explicit = String(book.cover || '').trim();
-    if (explicit && explicit.length <= 2048) {
+    // Whitespace/control/backslash inside the URL: host URL parsers
+    // normalize these differently than parseHttpUrl, so never honour
+    // such a cover verbatim; fall through to the mirror.
+    if (explicit && explicit.length <= 2048
+      && !/[\s\u0000-\u001f\u007f\\]/.test(explicit)) {
       const url = parseHttpUrl(explicit);
       if (url && DECLARED_HOSTS.has(url.hostname)) {
+        // Userinfo aimed at the proxy/CDN, or an already-proxied URL
+        // wrapping a credential-bearing (or undeclared-host) inner
+        // URL, would hand that credential to gh-proxy: fall through
+        // to the mirror instead of honouring it verbatim.
+        const credentialNames = new Set(['token', 'access_token',
+          'access-token', 'auth', 'auth_token', 'authorization',
+          'signature', 'sig', 'key', 'api_key', 'apikey', 'password',
+          'secret', 'jwt', 'x-amz-signature', 'x-amz-credential']);
+        const hasCredentialQuery = (search) => String(search || '')
+          .replace(/^\?/, '').split('&').some((pair) => {
+            let name = pair.split('=')[0].toLowerCase();
+            try { name = decodeURIComponent(name); } catch { /* keep raw */ }
+            return credentialNames.has(name);
+          });
+        if (((url.hostname === 'gh-proxy.org'
+              || url.hostname === 'media.githubusercontent.com')
+            && (url.username || url.password))
+          || (url.hostname === 'gh-proxy.org'
+            && hasCredentialQuery(url.search))) {
+          // fall through to mirror
+        } else if (url.hostname === 'gh-proxy.org'
+          && /^\/(?:https?:\/\/)/i.test(url.pathname)) {
+          const inner = parseHttpUrl(
+            url.pathname.slice(1) + url.search);
+          if (!inner || inner.username || inner.password || inner.port
+            || hasCredentialQuery(inner.search)
+            || !['raw.githubusercontent.com', 'github.com',
+              'media.githubusercontent.com'].includes(inner.hostname)) {
+            // fall through to mirror
+          } else {
+            return explicit;
+          }
+        } else {
         // An api.github.com cover needs an Authorization header the
         // image loader never sends; it can only show as a broken
         // image, so fall through to the mirror instead.
@@ -853,8 +911,7 @@ export default function createPlugin(host) {
           // so case/whitespace variants proxy the same as canonical
           // ones; a github.com /blob/ page URL (HTML, never an image)
           // becomes its /raw/ form first.
-          const credentialQuery = /(?:^|[?&])(?:token|access_token|auth|signature|sig|key|password|secret)=/i
-            .test(url.search);
+          const credentialQuery = hasCredentialQuery(url.search);
           if ((url.hostname === 'raw.githubusercontent.com'
               || url.hostname === 'github.com')
               && !url.username && !url.password && !url.port
@@ -868,6 +925,7 @@ export default function createPlugin(host) {
               + pathname + url.search;
           }
           if (url.protocol === 'https:') return explicit;
+        }
         }
       }
       // Relative path, junk, http on a non-GitHub host, or an
@@ -978,7 +1036,11 @@ export default function createPlugin(host) {
           ...(Array.isArray(book.tags) ? book.tags : []),
           book.note, book.last, book.chapters,
         ].join(' ')).replace(/ /g, '');
-        if (!terms.every((term) => haystack.includes(term))) return null;
+        if (scope.titleOnly) {
+          if (!terms.every((term) => title.includes(term))) return null;
+        } else if (!terms.every((term) => haystack.includes(term))) {
+          return null;
+        }
         const score = title === joined ? 100
           : title.startsWith(joined) ? 80
           : title.includes(joined) ? 60
@@ -1078,11 +1140,12 @@ export default function createPlugin(host) {
         // session is really there instead of claiming success blindly.
         const state = await webLoginState();
         if (state.state === 'in') {
-          return {loggedIn: true, nickname: state.nickname,
-            message: `已网页登录 GitHub（${state.nickname}）`};
+          return {loggedIn: true, nickname: capText(state.nickname, 512),
+            message: `已网页登录 GitHub（${capText(state.nickname, 512)}）`};
         }
-        throw host.error('AUTH_REQUIRED',
-          '还没有登录 GitHub：请完成网页登录，或填只读令牌');
+        throw host.error('AUTH_REQUIRED', state.state === 'out'
+          ? '还没有登录 GitHub：请完成网页登录，或填只读令牌'
+          : '未能确认网页登录状态：请在插件里完成网页登录后重试，或填只读令牌');
       }
       const settings = {};
       for (const layer of [...layers].reverse()) {
@@ -1092,13 +1155,28 @@ export default function createPlugin(host) {
         throw host.error('BAD_INPUT',
           '请先在设置里填书库仓库（owner/repo），再填令牌登录');
       }
+      if (token.length > 512) {
+        throw host.error('BAD_INPUT', '令牌过长，请确认只粘贴了令牌本身');
+      }
       const input = {...root, settings};
       const {repo} = config(input);
       // Validate before storing: a wrong token must not replace a
       // working one (tokenOverride keeps configAsync from migrating
       // the unvalidated token into storage first).
-      await github(input, `/repos/${repo}`,
-        'application/vnd.github+json', token);
+      try {
+        await github(input, `/repos/${repo}`,
+          'application/vnd.github+json', token);
+      } catch (error) {
+        // A token that cannot see the repo is a login problem with
+        // guidance, not a bare NOT_FOUND/ACCESS_DENIED; rate-limit
+        // and network errors keep their own codes.
+        if (['AUTH_REQUIRED', 'NOT_FOUND', 'ACCESS_DENIED']
+          .includes(error?.code)) {
+          throw host.error('AUTH_REQUIRED',
+            '令牌无效，或看不到这个书库仓库：请检查仓库名，并确认令牌已授权该仓库 Contents 只读');
+        }
+        throw error;
+      }
       await saveLoggedOut([]); // explicit re-entry lifts the tombstone
       await saveStoredToken(token);
       booksMemo = null;
@@ -1155,9 +1233,10 @@ export default function createPlugin(host) {
       // The nickname carries the repo so the account row identifies which
       // library this login serves (cross-plugin convention).
       return login.state === 'in'
-        ? { loggedIn: true, nickname: `${login.nickname} · ${repo}`,
-            name: `${login.nickname} · ${repo}`,
-            message: `已网页登录 GitHub（${login.nickname} · ${repo}）` }
+        ? { loggedIn: true,
+            nickname: capText(`${login.nickname} · ${repo}`, 512),
+            name: capText(`${login.nickname} · ${repo}`, 512),
+            message: `已网页登录 GitHub（${capText(login.nickname, 512)} · ${repo}）` }
         : { loggedIn: false,
             message: '还没登录 GitHub：点插件「登录」网页登录，'
               + '或在登录页填只读令牌' };
@@ -1181,7 +1260,7 @@ export default function createPlugin(host) {
       const prints = new Set(await loadLoggedOut());
       if (settingsToken) prints.add(stableHex(settingsToken));
       if (storedToken) prints.add(stableHex(storedToken));
-      if (prints.size) await saveLoggedOut([...prints]);
+      if (prints.size) await saveLoggedOut([...prints].slice(-20));
       booksMemo = null;
       try {
         // The catalog may be cached under the settings-token, stored-
@@ -1225,7 +1304,7 @@ export default function createPlugin(host) {
         // The default '' is itself an option （全部）, so the host can
         // always render and reselect the default state.
         return Object.fromEntries([['', '全部'], ...[...counts]
-          .sort((a, b) => b[1] - a[1])
+          .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], 'zh-CN'))
           .map(([name, count]) => [name, `${name}（${count}）`])]);
       };
       return { items: {
@@ -1244,13 +1323,22 @@ export default function createPlugin(host) {
           && typeof src.query !== 'string') {
         throw host.error('BAD_INPUT', '搜索词必须是文字');
       }
-      const query = typeof src.query === 'string' ? src.query : '';
+      const query = (typeof src.query === 'string' ? src.query : '')
+        .slice(0, 512);
       const scope = {};
       const tagId = scalarText(src.tagId);
       const authorId = scalarText(src.authorId);
       if (src.field === 'tag' || tagId) scope.tag = tagId || query.trim();
       if (src.field === 'author' || authorId) {
         scope.author = authorId || query.trim();
+      }
+      if (src.field === 'title') scope.titleOnly = true;
+      // A scoped lookup with no identity at all is an empty result,
+      // not the whole catalog.
+      if ((src.field === 'tag' && !scope.tag)
+        || (src.field === 'author' && !scope.author)) {
+        pageOf(src);
+        return {items: [], nextPage: null};
       }
       // A scoped lookup whose identity is the query itself must not
       // also run as free text (it would re-filter on notes etc.).
@@ -1332,7 +1420,8 @@ export default function createPlugin(host) {
       const book = await findBook(src, src.itemId);
       const edition = book.editions.find((row) => row.id === src.chapterId);
       if (!edition) throw host.error('NOT_FOUND', '这个版本不存在，请重新打开目录');
-      const rawFormat = edition.format || extensionOf(edition.filename) || 'txt';
+      const rawFormat = String(edition.format
+        || extensionOf(edition.filename) || 'txt').trim().toLowerCase();
       // EbookContent.format is only 'epub' | 'txt' in the SDK; handing
       // back e.g. 'mobi'/'pdf' risks OUTPUT_INVALID for the whole read.
       if (rawFormat !== 'epub' && rawFormat !== 'txt') {
@@ -1374,7 +1463,9 @@ export default function createPlugin(host) {
       const rawDownload = typeof data?.download_url === 'string'
         ? data.download_url.trim() : '';
       const parsed = parseHttpUrl(rawDownload);
-      if (parsed && parsed.protocol === 'https:' &&
+      if (parsed && parsed.protocol === 'https:'
+          && !parsed.username && !parsed.password && !parsed.port
+          && !/[\s\u0000-\u001f\u007f\\]/.test(rawDownload) &&
           (parsed.hostname === 'raw.githubusercontent.com' ||
            parsed.hostname === 'media.githubusercontent.com')) {
         return {

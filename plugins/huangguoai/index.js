@@ -1,4 +1,4 @@
-// 黄果短剧 (huangguoai) Orbis plugin. Version 0.1.15.
+// 黄果短剧 (huangguoai) Orbis plugin. Version 0.1.16.
 //
 // Site surface (verified 2026-12-28 against huangguoai.com, logged out):
 //   GET  /api/home/latest?page=N        最新 (20/页, data.total)
@@ -72,7 +72,8 @@ export default function createPlugin(host) {
   }
   function pageOf(input) {
     const page = Number(input?.page ?? 1);
-    return Number.isSafeInteger(page) && page >= 1 ? page : 1;
+    return Number.isSafeInteger(page) && page >= 1
+      ? Math.min(page, 10000) : 1;
   }
   function filterValue(input, key) {
     const value = input?.filter?.[key];
@@ -169,8 +170,12 @@ export default function createPlugin(host) {
   // declared in the manifest. Manual parse: sandbox has no URL global.
   // Host part is anchored so userinfo/port tricks cannot slip through.
   function hostOf(url) {
+    const raw = text(url);
+    // Whitespace/backslash can make the player's URL parser see a
+    // different authority than this anchored parse; reject outright.
+    if (/[\s\\]/.test(raw)) return '';
     const m = /^https:\/\/([a-z0-9-]+(?:\.[a-z0-9-]+)+)(?::443)?(?:[/?#]|$)/i
-      .exec(text(url));
+      .exec(raw);
     return m ? m[1].toLowerCase() : '';
   }
   function isCoverUrl(url) {
@@ -180,7 +185,9 @@ export default function createPlugin(host) {
   }
   function isStreamUrl(url) {
     const host = hostOf(url);
-    return host === 'huangguoai.com' || host.endsWith('.huangguoai.com')
+    // Exactly the manifest origins: huangguoai.com is declared
+    // without a wildcard, so subdomains are not allowed here.
+    return host === 'huangguoai.com'
       || host.endsWith('.bustvg.cn') || host.endsWith('.bnghgs.cn');
   }
   // ---------- HTTP ----------
@@ -201,6 +208,19 @@ export default function createPlugin(host) {
       if (error?.code !== 'AUTH_REQUIRED') throw error;
       return apiOnce(path, {...options, cookie: 'jar'});
     }
+  }
+  function retryAfterMsOf(response) {
+    const raw = response?.headers?.['retry-after'];
+    const cap = 5 * 60 * 1000;
+    const seconds = Number(raw);
+    if (Number.isFinite(seconds) && seconds > 0) {
+      return Math.min(Math.round(seconds * 1000), cap);
+    }
+    const when = Date.parse(String(raw || ''));
+    if (Number.isFinite(when) && when > Date.now()) {
+      return Math.min(when - Date.now(), cap);
+    }
+    return null;
   }
   async function apiOnce(path, {method = 'GET', body, cookie, cookieMode} = {}) {
     const session = (typeof cookie === 'string' && cookie !== 'jar')
@@ -238,10 +258,8 @@ export default function createPlugin(host) {
     if (method === 'GET' && attempt === 0
       && (response?.status === 429 || response?.status === 503)
       && typeof host.sleep === 'function') {
-      const seconds = Number(response?.headers?.['retry-after']);
       const wait = Math.min(Math.max(
-        Number.isFinite(seconds) && seconds > 0 ? seconds * 1000 : 1000,
-        250), 3000);
+        retryAfterMsOf(response) || 1000, 250), 3000);
       try { await host.sleep(wait); } catch { /* retry anyway */ }
       continue;
     }
@@ -254,6 +272,26 @@ export default function createPlugin(host) {
         '未登录黄果账号，点插件「登录」网页登录后可看收藏与历史');
     }
     if (!payload || typeof payload !== 'object') {
+      // A non-JSON body (WAF/HTML error page) still carries an HTTP
+      // status: map it instead of flattening everything to
+      // PARSE_ERROR, which hides retry/denied/gone from the host.
+      const status = Number(response?.status) || 0;
+      if (status === 429) {
+        const retryAfterMs = retryAfterMsOf(response);
+        throw host.error('RATE_LIMITED', '黄果短剧请求太频繁，稍后再试',
+          retryAfterMs ? {retryAfterMs} : undefined);
+      }
+      if (status === 403) {
+        throw host.error('ACCESS_DENIED',
+          '黄果短剧拒绝访问（HTTP 403），站点可能触发了验证');
+      }
+      if (status === 404) {
+        throw host.error('NOT_FOUND', '黄果短剧上找不到这个内容');
+      }
+      if (status >= 500) {
+        throw host.error('HTTP_ERROR',
+          '黄果短剧服务器异常（HTTP ' + status + '），稍后再试');
+      }
       throw host.error('PARSE_ERROR',
         '黄果短剧接口返回异常（HTTP ' + (response?.status ?? '?')
         + '），站点可能改版或触发了验证');
@@ -264,10 +302,9 @@ export default function createPlugin(host) {
       // everything to SOURCE_ERROR: 429/403/404/5xx mean different
       // things to the host (retry, denied, gone, server fault).
       if (response?.status === 429) {
-        const seconds = Number(response?.headers?.['retry-after']);
+        const retryAfterMs = retryAfterMsOf(response);
         throw host.error('RATE_LIMITED', '黄果短剧请求太频繁，稍后再试',
-          Number.isFinite(seconds) && seconds > 0
-            ? {retryAfterMs: Math.round(seconds * 1000)} : undefined);
+          retryAfterMs ? {retryAfterMs} : undefined);
       }
       if (response?.status === 403) {
         throw host.error('ACCESS_DENIED', '黄果短剧拒绝访问：' + msg);
@@ -286,11 +323,15 @@ export default function createPlugin(host) {
 
   // ---------- items ----------
   function coverOf(raw) {
-    const cover = text(raw);
-    if (!cover) return undefined;
-    let url = cover.startsWith('//') ? 'https:' + cover
-      : cover.startsWith('http') ? cover
-        : PIC + (cover.startsWith('/') ? cover : '/' + cover);
+    const cover = text(raw).replace(/ /g, '%20');
+    if (!cover || /[\r\n\\]/.test(cover)) return undefined;
+    let url;
+    if (cover.startsWith('//')) url = 'https:' + cover;
+    else if (/^https?:\/\//i.test(cover)) url = cover;
+    // Any other scheme (data:, javascript:, a bare 'http...' string
+    // with a colon) is not a cover path; never emit it as a cover.
+    else if (/^[a-z][a-z0-9+.-]*:/i.test(cover)) return undefined;
+    else url = PIC + (cover.startsWith('/') ? cover : '/' + cover);
     // Manifest declares https cover origins only; an http cover URL
     // on the same CDN would be blocked by the host image loader.
     if (url.startsWith('http://') && isCoverUrl('https://' + url.slice(7))) {
@@ -298,12 +339,16 @@ export default function createPlugin(host) {
     }
     // Detail payloads carry absolute covers on pic.efzstic.cn while
     // lists use relative paths; same path serves on pic.bnghgs.cn
-    // (verified 2026-12-29). Normalize known cover CDNs onto the
-    // declared PIC origin: an undeclared cover origin made the host
-    // source check report 「来源未提供封面」 on device.
-    const cdn = /^https:\/\/[a-z0-9-]+\.(?:bnghgs|efzstic)\.cn(\/[^?#]*)/i
+    // (verified 2026-12-29). Normalize known cover CDNs (any
+    // subdomain depth, or the bare CDN domain) onto the declared
+    // PIC origin: an undeclared cover origin made the host source
+    // check report 「来源未提供封面」 on device. An absolute cover
+    // on any other origin is dropped rather than emitted: the host
+    // image loader must not fetch arbitrary upstream-supplied URLs.
+    const cdn = /^https:\/\/(?:[a-z0-9-]+\.)*(?:bnghgs|efzstic)\.cn(\/[^?#]*)?(?:[?#]|$)/i
       .exec(url);
-    if (cdn) url = PIC + cdn[1];
+    if (cdn) url = PIC + (cdn[1] || '/');
+    else if (!url.startsWith(PIC + '/')) return undefined;
     // Signed auth_key expires; the unsigned cover URL works (verified).
     // Bytes are AES-128-CBC encrypted (no plain-cover domain or field on
     // the site, verified 2026-12-28); decodeImage below returns the
@@ -313,7 +358,7 @@ export default function createPlugin(host) {
     // 「插件文字字段缺失或超过长度限制」 even though the starter
     // validator accepts it. mimeType/Referer help route it as an image.
     return {
-      url: url.split('?')[0],
+      url: url.split(/[?#]/)[0],
       mimeType: 'image/jpeg',
       headers: {Referer: BASE + '/'},
     };
@@ -359,7 +404,8 @@ export default function createPlugin(host) {
     const author = text(row?.author?.name, 128);
     const tags = [...new Set([
       text(row?.cate_name, 64),
-      ...(Array.isArray(row?.tags) ? row.tags.map((t) => text(t, 64)) : []),
+      ...(Array.isArray(row?.tags) ? row.tags.map((t) => text(
+        t && typeof t === 'object' ? (t.name ?? t.title) : t, 64)) : []),
     ].filter(Boolean))].slice(0, 16);
     const episodeCount = Number(row?.episode_count);
     const episodes = Number.isSafeInteger(episodeCount) && episodeCount > 0
@@ -399,7 +445,22 @@ export default function createPlugin(host) {
     };
   }
   const PAGE_SIZE = 20;
-  function pageResult(data, page, {fullPageNext = true} = {}) {
+  // Repeat-page guard: an upstream that ignores ?page= returns the
+  // same full page forever, and the full-page heuristic below would
+  // page endlessly through duplicates. Remember each route's last
+  // page signature; a page identical to its predecessor terminates.
+  const lastPageSig = new Map();
+  function repeatPage(route, page, rows) {
+    if (!route || !rows.length) return false;
+    const sig = rows.map((row) => text(
+      row?.id ?? row?.video_id ?? row?.video?.id)).join(',');
+    const prev = lastPageSig.get(route);
+    if (lastPageSig.size >= 32) lastPageSig.clear();
+    lastPageSig.set(route, {page, sig});
+    return Boolean(prev && prev.page === page - 1 && prev.sig === sig
+      && sig.replace(/,/g, ''));
+  }
+  function pageResult(data, page, {fullPageNext = true, route = ''} = {}) {
     const rows = Array.isArray(data?.items) ? data.items : [];
     // Blocked rows shrink the page; nextPage still follows the
     // upstream pagination so browsing continues past them.
@@ -422,36 +483,39 @@ export default function createPlugin(host) {
       // a fixed 20 with no paging, so its caller opts out.
       nextPage = page + 1;
     }
+    // An empty upstream page, or a repeat of the previous page,
+    // terminates even when pagination metadata claims more.
+    if (!rows.length || repeatPage(route, page, rows)) nextPage = null;
     return {items, nextPage};
   }
 
   async function listing(input) {
     const page = pageOf(input);
     const category = filterValue(input, 'category');
-    const tag = filterValue(input, 'tag');
+    const tag = text(filterValue(input, 'tag'), 128);
     if (category && CATEGORIES[category]) {
       const {data} = await api(
         '/api/videos/category/' + category + '?page=' + page);
-      return pageResult(data, page);
+      return pageResult(data, page, {route: 'category:' + category});
     }
     if (tag) {
       if (blockedText(tag)) return {items: [], nextPage: null};
       const {data} = await api(
         '/api/videos/tag/' + encodeURIComponent(tag) + '?page=' + page);
-      return pageResult(data, page);
+      return pageResult(data, page, {route: 'tag:' + tag});
     }
     const feed = FEEDS[filterValue(input, 'feed')]
       ? filterValue(input, 'feed') : 'latest';
     if (feed === 'hot') {
       if (page > 1) return {items: [], nextPage: null};
       const {data} = await api('/api/ranks/hot');
-      return pageResult(data, page, {fullPageNext: false});
+      return pageResult(data, page, {fullPageNext: false, route: 'hot'});
     }
     const path = feed === 'latest' ? '/api/home/latest?page=' + page
       : feed === 'recommend' ? '/api/home/recommends?page=' + page
       : '/api/videos/sort/' + feed + '?page=' + page;
     const {data} = await api(path);
-    return pageResult(data, page);
+    return pageResult(data, page, {route: 'feed:' + feed});
   }
 
   // Short in-instance memo: detail(), chapters() and checkUpdate()
@@ -494,7 +558,7 @@ export default function createPlugin(host) {
         : data.account && typeof data.account === 'object' ? data.account
         : data) : {};
     const nickname = text(user.nickname || user.name || user.username
-      || user.user_name || user.nick || user.display_name);
+      || user.user_name || user.nick || user.display_name, 128);
     const hasIdentity = Boolean(nickname || user.id || user.uid
       || user.user_id || user.account_id);
     // status 1 with an empty payload is not positive evidence.
@@ -545,18 +609,35 @@ export default function createPlugin(host) {
       .filter((row) => !isBlocked(row)).map(toItem).filter(Boolean);
     const pagination = data?.pagination;
     const rawTotal = Number(pagination?.total ?? data?.total);
+    // Unknown total stays null: reporting this page's length as the
+    // collection size understates it whenever more pages exist.
     const total = Number.isFinite(rawTotal) && rawTotal >= 0
-      ? rawTotal : items.length;
+      ? rawTotal : null;
     let nextPage = null;
     if (pagination && Number.isFinite(Number(pagination.pages))) {
       if (Number(pagination.pages) > page) nextPage = page + 1;
     } else if (Number.isFinite(rawTotal) && rawTotal > 0) {
-      const size = Number(pagination?.size ?? data?.size) || rows.length;
-      if (size > 0 && rawTotal > page * size) nextPage = page + 1;
+      const size = Number(pagination?.size ?? data?.size) || PAGE_SIZE;
+      if (rawTotal > page * size) nextPage = page + 1;
     } else if (rows.length >= PAGE_SIZE) {
       nextPage = page + 1;
     }
+    if (!rows.length || repeatPage('collection:' + kind, page, rows)) {
+      nextPage = null;
+    }
     return {items, total, nextPage};
+  }
+
+  // A pasted Set-Cookie line carries attributes (Path/HttpOnly/...)
+  // that are not cookie pairs; strip them so the Cookie header sent
+  // back contains only name=value pairs.
+  function normalizeCookieHeader(cookie) {
+    const attrs = new Set(['path', 'domain', 'expires', 'max-age',
+      'httponly', 'secure', 'samesite', 'priority', 'partitioned']);
+    return text(cookie).split(';').map((part) => text(part))
+      .filter((pair) => pair
+        && !attrs.has(pair.split('=')[0].trim().toLowerCase()))
+      .join('; ');
   }
 
   return {
@@ -589,6 +670,9 @@ export default function createPlugin(host) {
     },
 
     async login(input) {
+      // A login attempt may change the session; cached detail
+      // payloads from the previous session must not be served.
+      detailMemo.clear();
       // Host form shapes (real device, 0.1.5): the credential-vault
       // form does not pass fields flat at the top level — they arrive
       // nested (values / fields / data / credentials, possibly under
@@ -638,6 +722,12 @@ export default function createPlugin(host) {
               body: {username, password}, ...options,
             });
           } catch (error) {
+            if (error?.code === 'AUTH_REQUIRED') {
+              // apiOnce's generic 未登录 wording would misreport a
+              // rejected password login.
+              throw host.error('AUTH_REQUIRED',
+                '登录失败：账号或密码不对，或站点拒绝登录，请核对后重试');
+            }
             if (error?.code === 'SOURCE_ERROR' || error?.code === 'NOT_FOUND') {
               throw host.error('AUTH_REQUIRED', '登录失败：' + error.message);
             }
@@ -756,19 +846,20 @@ export default function createPlugin(host) {
             + '，再填账号密码保存；已开仍失败请截图反馈');
       }
       if (cookie) {
-        const profile = await checkProfile(cookie);
+        const normalized = normalizeCookieHeader(cookie);
+        const profile = await checkProfile(normalized);
         if (!profile.loggedIn) {
           throw host.error('AUTH_REQUIRED', profile.reason === 'unauthorized'
             ? 'Cookie 站点判定未登录（401），请重新复制新的 Cookie'
             : 'Cookie 验证没确认到账号信息，请重新复制新的 Cookie');
         }
-        try { await host.storage?.set(COOKIE_KEY, cookie); } catch { /* ignore */ }
+        try { await host.storage?.set(COOKIE_KEY, normalized); } catch { /* ignore */ }
         // Seed the jar too so jar-first checks see the same session.
-        try { await host.cookies?.set(BASE + '/', cookie); } catch { /* ignore */ }
+        try { await host.cookies?.set(BASE + '/', normalized); } catch { /* ignore */ }
         await saveLoggedOut([]);
         return {
           loggedIn: true, success: true, nickname: profile.nickname,
-          message: '已登录黄果账号', session: {cookie},
+          message: '已登录黄果账号', session: {cookie: normalized},
         };
       }
       // Empty form = 读取登录状态: verify whatever the jar holds
@@ -787,6 +878,7 @@ export default function createPlugin(host) {
     },
 
     async logout() {
+      detailMemo.clear();
       const prints = new Set(await loadLoggedOut());
       const stored = await storedCookie();
       if (stored) prints.add(fingerprint(stored));
@@ -797,7 +889,7 @@ export default function createPlugin(host) {
         await api('/api/account/logout', {method: 'POST', body: {}});
       } catch { /* local logout still applies */ }
       try { await host.storage?.remove(COOKIE_KEY); } catch { /* ignore */ }
-      await saveLoggedOut([...prints]);
+      await saveLoggedOut([...prints].slice(-50));
       try { await host.cookies?.clear(BASE + '/'); } catch { /* best effort */ }
       return {ok: true, loggedIn: false, message: '已退出黄果账号登录'};
     },
@@ -856,9 +948,9 @@ export default function createPlugin(host) {
     latest: listing,
 
     async search(input) {
-      const query = text(input?.query);
+      const query = text(input?.query, 200);
       const page = pageOf(input);
-      const tagId = text(input?.tagId);
+      const tagId = text(input?.tagId, 128);
       // Tag search (features: tags + tagSearch): the host may call
       // with field:'tag' + tagId/query instead of a keyword. Route
       // to the tag listing (clearing feed/category, which listing()
@@ -873,7 +965,7 @@ export default function createPlugin(host) {
       if (!query) return listing(input);
       const {data} = await api(
         '/api/search?q=' + encodeURIComponent(query) + '&page=' + page);
-      return pageResult(data, page);
+      return pageResult(data, page, {route: 'search:' + query});
     },
 
     async detail(input) {
@@ -920,14 +1012,20 @@ export default function createPlugin(host) {
         if (!Number.isSafeInteger(num) || num < 1 || seen.has(num)) return null;
         seen.add(num);
         const epTitle = text(ep?.title || ep?.name, 100);
-        const duration = Number(ep?.duration);
+        const durationRaw = Number(ep?.duration);
+        // duration is seconds; a value over 6h is really
+        // milliseconds (short-drama episodes are minutes long).
+        const durationMs = Number.isFinite(durationRaw) && durationRaw > 0
+          ? Math.round(durationRaw > 21600 ? durationRaw : durationRaw * 1000)
+          : 0;
         return {
           id: String(num),
           title: text('第' + num + '集' + (epTitle ? ' · ' + epTitle : ''), 200),
           episodeNumber: num,
-          ...(Number.isFinite(duration) && duration > 0
-            ? {durationMs: Math.round(duration * 1000)} : {}),
-          playable: ep?.status === 1,
+          ...(durationMs && durationMs <= 12 * 60 * 60 * 1000
+            ? {durationMs} : {}),
+          playable: ep?.status === 1 || ep?.status === '1'
+            || ep?.status === true,
         };
       }).filter(Boolean)
         .sort((a, b) => a.episodeNumber - b.episodeNumber);
@@ -945,7 +1043,9 @@ export default function createPlugin(host) {
     async resolve(input) {
       const id = videoIdOf(input);
       const ep = text(input?.chapterId) || '1';
-      if (!/^\d+$/.test(ep)) throw host.error('BAD_INPUT', '集数不正确');
+      if (!/^\d+$/.test(ep) || Number(ep) < 1) {
+        throw host.error('BAD_INPUT', '集数不正确');
+      }
       const {data} = await api(
         '/api/videos/' + id + '/episodes/' + ep + '/playback',
         {method: 'POST', body: {}});
@@ -974,11 +1074,13 @@ export default function createPlugin(host) {
       const expiresAt = tsMs > Date.now()
         ? Math.min(tsMs, Date.now() + 6 * 60 * 60 * 1000)
         : Date.now() + 30 * 60 * 1000;
+      const mimeOf = (url) => (/\.mp4(?:[?#]|$)/i.test(url)
+        ? 'video/mp4' : 'application/vnd.apple.mpegurl');
       const sources = [];
       if (main) {
         sources.push({
           id: 'main', label: '默认', url: main,
-          mimeType: 'application/vnd.apple.mpegurl',
+          mimeType: mimeOf(main),
           headers: {Referer: BASE + '/'},
           expiresAt,
         });
@@ -986,7 +1088,7 @@ export default function createPlugin(host) {
       if (hevc && hevc !== main) {
         sources.push({
           id: 'hevc', label: 'HEVC', url: hevc,
-          mimeType: 'application/vnd.apple.mpegurl',
+          mimeType: mimeOf(hevc),
           headers: {Referer: BASE + '/'},
           expiresAt,
         });
@@ -1006,9 +1108,10 @@ export default function createPlugin(host) {
         // History is not a favorite list; 'custom' is the honest kind.
         ['history', 'huangguoai-history', '观看历史', 'custom'],
       ]) {
-        let total = 0;
+        let total = null;
         let containsItem;
         let signedIn = false;
+        let failure = '';
         try {
           let result = await loadCollection(kind, 1);
           signedIn = true;
@@ -1027,15 +1130,21 @@ export default function createPlugin(host) {
             }
             if (!containsItem && result.nextPage) containsItem = undefined;
           }
-        } catch { /* not logged in / unreachable: count stays 0 */ }
+        } catch (error) {
+          // Only AUTH_REQUIRED means signed out; a network/server
+          // failure must not be reported as 「登录后显示」.
+          if (error?.code !== 'AUTH_REQUIRED') failure = '获取失败，稍后重试';
+        }
         collections.push({
-          id, title, kind: collectionKind, count: total,
+          id, title, kind: collectionKind,
+          ...(total !== null ? {count: total} : {}),
           // writable:false is the contract signal; mutateCollection
           // stays UNSUPPORTED until the site's collect-write API is
           // captured (do not guess endpoints with user credentials).
           writable: false, canCreate: false,
           ...(containsItem !== undefined ? {containsItem} : {}),
-          subtitle: !signedIn ? '登录后显示' : '共 ' + total + ' 部',
+          subtitle: failure || (!signedIn ? '登录后显示'
+            : total === null ? '已登录' : '共 ' + total + ' 部'),
         });
       }
       return {collections, canCreate: false};

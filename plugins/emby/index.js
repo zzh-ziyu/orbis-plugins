@@ -48,7 +48,7 @@
 //   POST|DELETE /emby/Users/{userId}/FavoriteItems/{itemId}
 /** @param {import('../../../orbis-connector-starter/sdk/fanfan.d.ts').Host} host */
 export default function createPlugin(host) {
-  const VERSION = '0.1.17';
+  const VERSION = '0.1.18';
   const DEFAULT_SERVER = 'https://c2.zdz.plus';
   const PAGE_SIZE = 24;
   const CHAPTER_PAGE = 200;
@@ -87,7 +87,7 @@ export default function createPlugin(host) {
 
   function page(value) {
     const n = Number(value);
-    return Number.isSafeInteger(n) && n >= 1 ? n : 1;
+    return Number.isSafeInteger(n) && n >= 1 ? Math.min(n, 10000) : 1;
   }
 
   function badInput(message) {
@@ -136,7 +136,14 @@ export default function createPlugin(host) {
         hostname = authority.toLowerCase();
       }
     }
-    if (!hostname || /[\s\\]/.test(hostname)) return null;
+    if (!hostname || /[\s\\%]/.test(hostname)) return null;
+    if (port) {
+      const portNum = Number(port);
+      if (!Number.isSafeInteger(portNum) || portNum < 1 || portNum > 65535) {
+        return null;
+      }
+      port = String(portNum); // canonical: 0443 is the default port
+    }
     const isDefaultPort = (protocol === 'https:' && port === '443')
       || (protocol === 'http:' && port === '80');
     const origin = protocol + '//' + hostname
@@ -183,6 +190,32 @@ export default function createPlugin(host) {
       const mapped = h.match(/::ffff:(\d+\.\d+\.\d+\.\d+)$/);
       return mapped ? isPrivateHost(mapped[1]) : false;
     }
+    // Alternate IPv4 spellings a URL parser may still resolve
+    // (single integer / hex / octal / short forms): the hand parser
+    // does not normalize them, so recognize them here or a bare
+    // 2130706433 (127.0.0.1) looks like a public hostname and gets
+    // an https:// default instead of http://.
+    const single = h.match(/^(0x[0-9a-f]+|\d+)$/);
+    if (single) {
+      const n = Number(single[1]);
+      if (Number.isSafeInteger(n) && n >= 0 && n <= 0xffffffff) {
+        return isPrivateHost([n >>> 24, (n >>> 16) & 255,
+          (n >>> 8) & 255, n & 255].join('.'));
+      }
+      return false;
+    }
+    const quad = h.split('.');
+    if (quad.length >= 2 && quad.length <= 4
+      && quad.every((p) => /^(0x[0-9a-f]+|\d+)$/.test(p))
+      && (quad.length < 4 || quad.some((p) => p.startsWith('0x')
+        || /^0\d+$/.test(p)))) {
+      const nums = quad.map((p) => (p.startsWith('0x')
+        ? parseInt(p, 16)
+        : /^0[0-7]+$/.test(p) ? parseInt(p, 8) : Number(p)));
+      if (nums.every((n) => Number.isSafeInteger(n) && n >= 0 && n <= 255)) {
+        return isPrivateHost(nums.concat([0, 0, 0]).slice(0, 4).join('.'));
+      }
+    }
     const parts = h.split('.');
     if (parts.length === 4 && parts.every((p) => /^\d+$/.test(p))) {
       const [a, b] = parts.map(Number);
@@ -206,6 +239,9 @@ export default function createPlugin(host) {
     const filled = text(rawValue);
     let raw = filled || (allowDefault ? DEFAULT_SERVER : '');
     if (!raw) throw unconfiguredError();
+    if (raw.length > 2048) {
+      throw badInput('Emby 服务器地址太长，请检查是否粘贴了多余内容');
+    }
     if (/[\s\\\u0000-\u001f\u007f]/.test(raw)) {
       throw badInput(`Emby 服务器地址格式不对：${text(raw, 120)}`);
     }
@@ -233,7 +269,9 @@ export default function createPlugin(host) {
     }
     if (!url.hostname) throw badInput('Emby 服务器地址缺少主机名');
     let path = url.pathname.replace(/\/+$/, '');
-    if (/\/emby$/i.test(path)) path = path.slice(0, -'/emby'.length);
+    if (/\/emby$/i.test(path)) {
+      path = path.slice(0, -'/emby'.length).replace(/\/+$/, '');
+    }
     const base = url.origin + path;
     const declared = url.protocol === 'https:'
       && url.hostname.toLowerCase() === 'c2.zdz.plus' && !url.port;
@@ -624,9 +662,17 @@ export default function createPlugin(host) {
 
   function retryAfterMsOf(response) {
     const raw = response?.headers?.['retry-after'];
+    const cap = 5 * 60 * 1000;
     const seconds = Number(raw);
-    return Number.isFinite(seconds) && seconds > 0
-      ? Math.round(seconds * 1000) : null;
+    if (Number.isFinite(seconds) && seconds > 0) {
+      return Math.min(Math.round(seconds * 1000), cap);
+    }
+    // Retry-After may also be an HTTP-date.
+    const when = Date.parse(String(raw || ''));
+    if (Number.isFinite(when) && when > Date.now()) {
+      return Math.min(when - Date.now(), cap);
+    }
+    return null;
   }
 
   async function request(input, current, path, {method = 'GET', body, authMessage} = {}) {
@@ -646,6 +692,7 @@ export default function createPlugin(host) {
           maxBytes: 8 * 1024 * 1024,
           headers: {
             'Accept': 'application/json',
+            'Accept-Language': 'zh-CN,zh;q=0.9',
             'X-Emby-Authorization': await clientHeader(),
             ...(current?.token ? {'X-Emby-Token': current.token} : {}),
             ...(body !== undefined ? {'Content-Type': 'application/json'} : {}),
@@ -693,7 +740,9 @@ export default function createPlugin(host) {
       throw host.error('AUTH_REQUIRED', `Emby 登录已失效（服务器 ${base}），请重新登录`);
     }
     if (response.status === 403) {
-      throw host.error('ACCESS_DENIED', `Emby 拒绝访问（服务器 ${base}）`);
+      throw host.error('ACCESS_DENIED', authMessage
+        ? `${authMessage}（HTTP 403，账号可能被禁用或受限）`
+        : `Emby 拒绝访问（服务器 ${base}）`);
     }
     if (response.status === 404) {
       throw host.error('NOT_FOUND', `Emby 上找不到这个内容（服务器 ${base}）`);
@@ -706,7 +755,9 @@ export default function createPlugin(host) {
     }
     if (response.status < 200 || response.status >= 300) {
       throw host.error('HTTP_ERROR',
-        `Emby 请求失败（服务器 ${base}，HTTP ${response.status}）`);
+        `Emby 请求失败（服务器 ${base}，HTTP ${response.status}）`
+        + ([502, 503, 504].includes(response.status)
+          ? '，服务器暂时不可用，稍后再试' : ''));
     }
     if (!response.body) return null;
     try {
@@ -755,6 +806,12 @@ export default function createPlugin(host) {
       : `${minutes}分钟`;
   }
 
+  function durationMsOf(ticks) {
+    const ms = Math.round(Number(ticks) / 10000);
+    return Number.isFinite(ms) && ms > 0 && ms <= 48 * 60 * 60 * 1000
+      ? ms : 0;
+  }
+
   function toItem(current, item) {
     if (!item?.Id) return null;
     const rating = Number(item.CommunityRating);
@@ -766,24 +823,31 @@ export default function createPlugin(host) {
       && Number.isSafeInteger(item.IndexNumber)
       ? `S${String(item.ParentIndexNumber).padStart(2, '0')}`
         + `E${String(item.IndexNumber).padStart(2, '0')}` : '';
-    const subtitle = [
-      item.Type === 'Episode' ? text(item.SeriesName, 80) : '',
-      epLabel,
-      item.ProductionYear || '',
-      typeLabel,
-      Number.isFinite(rating) && rating > 0 ? `★ ${rating.toFixed(1)}` : '',
-      runtimeText(item.RunTimeTicks),
-    ].filter(Boolean).join(' · ');
-    const cover = coverUrl(current, item);
+    const yearNum = Number(item.ProductionYear);
+    const year = Number.isSafeInteger(yearNum)
+      && yearNum >= 1800 && yearNum <= 2100 ? yearNum : '';
+    const ratingOk = Number.isFinite(rating) && rating > 0 && rating <= 10;
     // RecursiveItemCount counts seasons + episodes; subtract the direct
     // children (seasons) when the server reports them.
     let chapterCount;
-    if (item.Type === 'Series' && Number(item.RecursiveItemCount) > 0) {
+    if (item.Type === 'Series'
+      && Number.isSafeInteger(Number(item.RecursiveItemCount))
+      && Number(item.RecursiveItemCount) > 0) {
       const recursive = Number(item.RecursiveItemCount);
       const children = Number(item.ChildCount);
-      chapterCount = Number.isFinite(children) && children > 0
+      chapterCount = Number.isSafeInteger(children) && children > 0
         && recursive > children ? recursive - children : recursive;
     }
+    const subtitle = [
+      item.Type === 'Episode' ? text(item.SeriesName, 80) : '',
+      epLabel,
+      year,
+      typeLabel,
+      chapterCount ? `共${chapterCount}集` : '',
+      ratingOk ? `★ ${rating.toFixed(1)}` : '',
+      runtimeText(item.RunTimeTicks),
+    ].filter(Boolean).join(' · ');
+    const cover = coverUrl(current, item);
     const tags = [];
     const tagSeen = new Set();
     for (const genre of Array.isArray(item.Genres) ? item.Genres : []) {
@@ -806,13 +870,14 @@ export default function createPlugin(host) {
       ...(description ? {description} : {}),
       ...(subtitle ? {subtitle: text(subtitle, 160)} : {}),
       ...(typeLabel ? {kind: typeLabel} : {}),
-      ...(Number.isFinite(rating) && rating > 0 ? {rating} : {}),
+      ...(ratingOk ? {rating} : {}),
       ...(tags.length ? {
         tags,
         tagIds: Object.fromEntries(tags.map((tag) => [tag, tag])),
         metadata: {genre: tags[0], genres: tags},
       } : {}),
-      ...(chapterCount ? {chapterCount} : {}),
+      ...(chapterCount
+        ? {chapterCount, latestChapter: `共${chapterCount}集`} : {}),
       ...(lastUpdate ? {lastUpdate} : {}),
     };
   }
@@ -1073,10 +1138,11 @@ export default function createPlugin(host) {
   async function listItems(input, extra, {favoriteOnly = false} = {}) {
     const current = await requireSession(input);
     const pageNumber = page(input?.page);
-    const queryKey = Object.keys(extra).sort()
-      .map((key) => `${key}=${extra[key]}`).join('&');
-    const cacheKey = [current.server, current.userId,
-      fingerprint(current.token), 'items', PAGE_SIZE, queryKey].join('|');
+    // JSON key: a SearchTerm/Genres value containing '&' or '='
+    // must not collide with a different query's cache entry.
+    const cacheKey = JSON.stringify([current.server, current.userId,
+      fingerprint(current.token), 'items', PAGE_SIZE,
+      Object.keys(extra).sort().map((key) => [key, String(extra[key])])]);
     const paged = await fetchPaged(cacheKey, pageNumber, PAGE_SIZE,
       async (startIndex, limit) => {
         const data = await request(input, current,
@@ -1093,12 +1159,13 @@ export default function createPlugin(host) {
         return {raw: data?.Items, total: data?.TotalRecordCount};
       });
     let rawItems = paged.rawItems;
-    if (favoriteOnly && rawItems.some((item) => item?.UserData)) {
+    if (favoriteOnly && rawItems.length
+      && rawItems.every((item) => item?.UserData)) {
       // Some servers ignore Filters=IsFavorite (the same class of server
       // that ignores paging/Ids), which would flood the host favorites
-      // page with the whole library. When UserData came back, trust it
-      // over the server filter; when no item carries UserData at all,
-      // fall back to trusting the server-side filter.
+      // page with the whole library. When every row carries UserData,
+      // trust it over the server filter; a mixed/absent UserData page
+      // trusts the server filter instead of dropping unknown rows.
       rawItems = rawItems.filter((item) => item?.UserData?.IsFavorite === true);
     }
     return pageResult(
@@ -1190,6 +1257,7 @@ export default function createPlugin(host) {
   function requireItemId(input, key = 'itemId') {
     const id = text(input?.[key]);
     if (!id) throw badInput('缺少内容 ID');
+    if (id.length > 256) throw badInput('内容 ID 不正确');
     return id;
   }
 
@@ -1319,8 +1387,10 @@ export default function createPlugin(host) {
       const parsed = loginServer(input);
       const base = parsed.base;
       // A filled API key with no password is a key login even when a
-      // username was autofilled; username+password still wins.
-      if (apiKey && !password) {
+      // username was autofilled; a key with no username is a key
+      // login even when a password was autofilled. Only a complete
+      // username+password pair takes the account route.
+      if (apiKey && (!password || !username)) {
         // API-key login: validate against the server and resolve the
         // user before storing anything.
         const users = await request(input,
@@ -1361,6 +1431,22 @@ export default function createPlugin(host) {
           `登录 ${base} 失败：Emby 没有返回登录令牌，请检查用户名和密码`);
       }
       pageCache.clear();
+      // Account login takes over from any stored login-page API key
+      // (mirroring key login clearing the account session):
+      // otherwise the key silently resurrects when the account
+      // token expires and media URLs carry the server key again.
+      // A legacy settings key is tombstoned the same way logout
+      // does, since it cannot be deleted from here.
+      apiKeyMemo = false;
+      await storageRemove(API_KEY_KEY);
+      await storageRemove(API_BINDING_KEY);
+      await storageRemove(API_USER_KEY);
+      const legacyKey = text(settingsOf(input)?.apiKey);
+      if (legacyKey) {
+        const prints = new Set(await loadLoggedOut());
+        prints.add(fingerprint(legacyKey));
+        await saveLoggedOut([...prints].slice(-50));
+      }
       sessionMemo = {
         kind: 'account',
         server: base,
@@ -1485,7 +1571,7 @@ export default function createPlugin(host) {
         // deleted from here and must not resurrect the session.
         const prints = new Set(await loadLoggedOut());
         prints.add(fingerprint(settingsKey));
-        await saveLoggedOut([...prints]);
+        await saveLoggedOut([...prints].slice(-50));
       }
       let base = '';
       try { base = parseServer(settingsOf(input)?.server).base; } catch { /* unconfigured */ }
@@ -1514,8 +1600,8 @@ export default function createPlugin(host) {
       // empty query listing the whole library) is wrong. Author
       // search is not declared (no People fetch), so field:'author'
       // falls back to a keyword search rather than failing.
-      const tag = text(input?.tagId)
-        || (input?.field === 'tag' ? text(input?.query) : '');
+      const tag = text(input?.tagId, 128)
+        || (input?.field === 'tag' ? text(input?.query, 128) : '');
       if (tag) {
         return listItems(input, {
           Genres: tag,
@@ -1524,8 +1610,14 @@ export default function createPlugin(host) {
           ...browseExtra(input, false),
         });
       }
+      const query = text(input?.query, 200);
+      // Author search is not declared and authors are never fetched:
+      // an author lookup with no keyword must not dump the library.
+      if (input?.field === 'author' && !query) {
+        return {items: [], nextPage: null};
+      }
       return listItems(input, {
-        SearchTerm: text(input?.query),
+        SearchTerm: query,
         SortBy: 'SortName',
         SortOrder: 'Ascending',
         ...browseExtra(input, false),
@@ -1560,8 +1652,10 @@ export default function createPlugin(host) {
         && !Array.isArray(cachedViews.libraries)) {
         const libraries = {};
         for (const [id, name] of Object.entries(cachedViews.libraries)) {
-          if (id && typeof name === 'string' && name) {
-            libraries[text(id, 128)] = text(name, 80);
+          // Skip overlong ids instead of truncating them into a
+          // ParentId that matches nothing.
+          if (id && id.length <= 128 && typeof name === 'string' && name) {
+            libraries[id] = text(name, 80);
           }
           if (Object.keys(libraries).length >= 64) break;
         }
@@ -1572,9 +1666,10 @@ export default function createPlugin(host) {
         `/emby/Users/${encodeURIComponent(current.userId)}/Views`);
       const libraries = {};
       for (const view of views?.Items || []) {
-        if (view?.Id && view?.Name
+        if (view?.Id && String(view.Id).length <= 128 && view?.Name
           && ['movies', 'tvshows', 'mixed'].includes(view.CollectionType || 'mixed')) {
           libraries[String(view.Id)] = text(view.Name, 80);
+          if (Object.keys(libraries).length >= 64) break;
         }
       }
       await hostCacheSetJson(viewsKey, {libraries}, 5 * 60 * 1000);
@@ -1614,19 +1709,19 @@ export default function createPlugin(host) {
       const pageNumber = page(input?.page);
       const item = await fetchItem(input, current, itemId, 'RunTimeTicks');
       if (item.Type !== 'Series') {
+        const durationMs = durationMsOf(item.RunTimeTicks);
         return {
           items: [{
             id: String(item.Id),
             title: '正片',
             playable: true,
-            ...(item.RunTimeTicks
-              ? {durationMs: Math.round(item.RunTimeTicks / 10000)} : {}),
+            ...(durationMs ? {durationMs} : {}),
           }],
           nextPage: null,
         };
       }
-      const cacheKey = [current.server, current.userId,
-        fingerprint(current.token), 'episodes', itemId, CHAPTER_PAGE].join('|');
+      const cacheKey = JSON.stringify([current.server, current.userId,
+        fingerprint(current.token), 'episodes', itemId, CHAPTER_PAGE]);
       const paged = await fetchPaged(cacheKey, pageNumber, CHAPTER_PAGE,
         async (startIndex, limit) => {
           const data = await request(input, current,
@@ -1648,17 +1743,22 @@ export default function createPlugin(host) {
           : '';
         const cover = coverUrl(current, episode);
         const synopsis = text(episode.Overview, 300);
-        const airDate = text(episode.PremiereDate, 64);
+        const airDateRaw = text(episode.PremiereDate, 64);
+        const airDate = /^\d{4}-\d{2}-\d{2}/.test(airDateRaw)
+          ? airDateRaw.slice(0, 10) : airDateRaw;
+        const durationMs = durationMsOf(episode.RunTimeTicks);
         return {
           id: String(episode.Id),
           title: text(label + (text(episode.Name) || '未命名'), 200),
           playable: true,
-          ...(season != null ? {group: `第${season}季`, seasonNumber: season} : {}),
+          ...(season != null ? {
+            group: season === 0 ? '特别篇' : `第${season}季`,
+            seasonNumber: season,
+          } : {}),
           ...(number != null ? {episodeNumber: number} : {}),
           ...(airDate ? {airDate} : {}),
           ...(synopsis ? {synopsis} : {}),
-          ...(episode.RunTimeTicks
-            ? {durationMs: Math.round(episode.RunTimeTicks / 10000)} : {}),
+          ...(durationMs ? {durationMs} : {}),
           ...(cover ? {cover: {url: cover}} : {}),
         };
       }));
@@ -1737,7 +1837,7 @@ export default function createPlugin(host) {
           ...(Number.isSafeInteger(height) && height > 0 && height <= 10000
             ? {height, quality: `${height}p`} : {}),
           ...(Number.isFinite(bandwidth) && bandwidth > 0
-            ? {bandwidth: Math.round(bandwidth)} : {}),
+            ? {bandwidth: Math.min(Math.round(bandwidth), 1000000000)} : {}),
         };
         if (source.SupportsDirectPlay || source.SupportsDirectStream) {
           // Static=true (raw file) only for true DirectPlay; a
@@ -1779,7 +1879,11 @@ export default function createPlugin(host) {
         }
         for (const stream of (subtitles.length < MAX_SUBTITLES
           ? (source.MediaStreams || []) : [])) {
-          if (stream.Type !== 'Subtitle' || stream.Index == null) continue;
+          const streamIndex = Number(stream.Index);
+          if (stream.Type !== 'Subtitle'
+            || !Number.isSafeInteger(streamIndex) || streamIndex < 0) {
+            continue;
+          }
           // External subtitles only; embedded ones ride the transcode.
           // Legacy responses without either field are treated as external.
           const external = stream.IsExternal === true
@@ -1789,13 +1893,13 @@ export default function createPlugin(host) {
           if (!external) continue;
           const language = text(stream.Language, 32) || 'und';
           const label = text(stream.DisplayTitle, 100) || language
-            || `字幕 ${stream.Index}`;
+            || `字幕 ${streamIndex}`;
           const key = `${language}|${label}|${text(stream.Codec)}`.toLowerCase();
           if (subtitleSeen.has(key)) continue;
           subtitleSeen.add(key);
           subtitles.push({
             url: `${current.server}/emby/Videos/${encodeURIComponent(itemId)}`
-              + `/${encodeURIComponent(source.Id)}/Subtitles/${stream.Index}/Stream.vtt`
+              + `/${encodeURIComponent(source.Id)}/Subtitles/${streamIndex}/Stream.vtt`
               + queryString({api_key: current.token}),
             language,
             label: label.slice(0, 100),
@@ -1823,9 +1927,11 @@ export default function createPlugin(host) {
       const current = await requireSession(input);
       const itemId = requireItemId(input);
       const pageNumber = page(input?.page);
-      const cacheKey = [current.server, current.userId,
-        fingerprint(current.token), 'similar', itemId, PAGE_SIZE].join('|');
-      const paged = await fetchPaged(cacheKey, pageNumber, PAGE_SIZE,
+      const cacheKey = JSON.stringify([current.server, current.userId,
+        fingerprint(current.token), 'similar', itemId, PAGE_SIZE]);
+      let paged;
+      try {
+        paged = await fetchPaged(cacheKey, pageNumber, PAGE_SIZE,
         async (startIndex, limit) => {
           const data = await request(input, current,
             `/emby/Items/${encodeURIComponent(itemId)}/Similar`
@@ -1837,7 +1943,19 @@ export default function createPlugin(host) {
             }));
           return {raw: data?.Items, total: data?.TotalRecordCount};
         });
+      } catch (error) {
+        // Older servers without the Similar endpoint (or a deleted
+        // item) degrade to no recommendations instead of an error
+        // block on the detail page.
+        if (error?.code === 'NOT_FOUND') return {items: [], nextPage: null};
+        throw error;
+      }
       const items = dedupeById(paged.rawItems
+        // Similar can return Season/BoxSet/Person rows, which have
+        // no playable chapter shape here; keep playable types only
+        // (rows without a Type are kept, as before).
+        .filter((item) => !item?.Type
+          || ['Movie', 'Series', 'Episode'].includes(item.Type))
         .map((item) => toItem(current, item))
         .filter((item) => item && item.id !== String(itemId)));
       return pageResult(items, paged);
