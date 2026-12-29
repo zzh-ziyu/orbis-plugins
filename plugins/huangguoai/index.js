@@ -1,4 +1,4 @@
-// 黄果短剧 (huangguoai) Orbis plugin. Version 0.1.12.
+// 黄果短剧 (huangguoai) Orbis plugin. Version 0.1.13.
 //
 // Site surface (verified 2026-12-28 against huangguoai.com, logged out):
 //   GET  /api/home/latest?page=N        最新 (20/页, data.total)
@@ -318,6 +318,24 @@ export default function createPlugin(host) {
       headers: {Referer: BASE + '/'},
     };
   }
+  // Owner rule (2026-12-29): 蓝果-tagged videos never enter the
+  // plugin. Live probe: tags is a string array, cate_name usually
+  // null, and no 蓝果 row appeared in 240 scanned latest/recommend/
+  // category items, so match broadly — tags, category, title,
+  // author or description mentioning 蓝果 drops the row from every
+  // listing (discover/charts/category/search/collections). Detail
+  // of an already-saved item still opens; it just never surfaces.
+  const BLOCKED = '蓝果';
+  function isBlocked(row) {
+    if (!row || typeof row !== 'object') return false;
+    const fields = [row.title, row.cate_name, row.author?.name,
+      row.description, row.desc];
+    if (fields.some((f) => text(f).includes(BLOCKED))) return true;
+    const tags = Array.isArray(row.tags) ? row.tags : [];
+    return tags.some((t) => text(
+      t && typeof t === 'object' ? (t.name ?? t.title) : t)
+      .includes(BLOCKED));
+  }
   function toItem(row) {
     const id = text(row?.id ?? row?.video_id);
     // Clamp every text field well inside the contract limits (title
@@ -370,7 +388,10 @@ export default function createPlugin(host) {
   const PAGE_SIZE = 20;
   function pageResult(data, page, {fullPageNext = true} = {}) {
     const rows = Array.isArray(data?.items) ? data.items : [];
-    const items = rows.map(toItem).filter(Boolean);
+    // Blocked rows shrink the page; nextPage still follows the
+    // upstream pagination so browsing continues past them.
+    const items = rows.filter((row) => !isBlocked(row))
+      .map(toItem).filter(Boolean);
     const pagination = data?.pagination;
     let nextPage = null;
     if (pagination && Number.isFinite(Number(pagination.pages))) {
@@ -401,6 +422,7 @@ export default function createPlugin(host) {
       return pageResult(data, page);
     }
     if (tag) {
+      if (tag.includes(BLOCKED)) return {items: [], nextPage: null};
       const {data} = await api(
         '/api/videos/tag/' + encodeURIComponent(tag) + '?page=' + page);
       return pageResult(data, page);
@@ -506,7 +528,8 @@ export default function createPlugin(host) {
     const rows = Array.isArray(data?.items) ? data.items
       : Array.isArray(data) ? data : [];
     // Collect/history rows may nest the video object.
-    const items = rows.map((row) => toItem(row?.video || row)).filter(Boolean);
+    const items = rows.map((row) => row?.video || row)
+      .filter((row) => !isBlocked(row)).map(toItem).filter(Boolean);
     const pagination = data?.pagination;
     const rawTotal = Number(pagination?.total ?? data?.total);
     const total = Number.isFinite(rawTotal) && rawTotal >= 0
@@ -789,7 +812,7 @@ export default function createPlugin(host) {
       if (cachedTags?.tags && typeof cachedTags.tags === 'object'
         && !Array.isArray(cachedTags.tags)) {
         for (const name of Object.keys(cachedTags.tags)) {
-          if (name && name.length <= 128) tags[name] = name;
+          if (name && name.length <= 128 && !name.includes(BLOCKED)) tags[name] = name;
           if (Object.keys(tags).length >= 100) break;
         }
       }
@@ -798,7 +821,7 @@ export default function createPlugin(host) {
           const {data} = await api('/api/search/tags/hot');
           for (const row of Array.isArray(data?.items) ? data.items : []) {
             const name = text(row?.name);
-            if (name && name.length <= 128) tags[name] = name;
+            if (name && name.length <= 128 && !name.includes(BLOCKED)) tags[name] = name;
             if (Object.keys(tags).length >= 100) break;
           }
           if (Object.keys(tags).length) {
