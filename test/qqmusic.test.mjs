@@ -147,7 +147,7 @@ test('qqmusic: browse/search/detail/chapters/resolve/lyrics', async () => {
   validateResult('latest', latest, manifest, {page: 1});
   assert.equal(latest.items[0].id, 'song:' + song.mid);
   assert.match(latest.items[0].subtitle, /每日30首/);
-  assert.match(latest.items[0].cover.url, /^https:/);
+  assert.match(latest.items[0].cover.url, /T002R800x800M000/);
   assert.deepEqual(await plugin.latest({page: 2}), {items: [], nextPage: null});
 
   const plaza = await plugin.latest({page: 1, filter: {channel: ['playlist']}});
