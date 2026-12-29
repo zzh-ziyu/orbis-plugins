@@ -587,22 +587,23 @@ test('audit: resolve rejects off-allowlist stream domains', async () => {
     (e) => e.code === 'SOURCE_ERROR' && /域名不在插件声明范围内/.test(e.message));
 });
 
-test('蓝果-tagged rows never surface in listings or tag filter', async () => {
+test('男同-tagged rows never surface in listings or tag filter', async () => {
   const host = mockHost();
   const baseRequest = host.request;
   host.request = async (req) => {
     if (req.url.includes('/api/search/tags/hot')) {
       return {status: 200, headers: {}, url: req.url, body: ok({
-        items: [{name: '都市', heat: 10}, {name: '蓝果', heat: 9}],
+        items: [{name: '都市', heat: 10}, {name: '男同', heat: 9}],
       })};
     }
     if (req.url.includes('/api/home/latest') || req.url.includes('/api/search?')) {
       return {status: 200, headers: {}, url: req.url, body: ok({
         items: [
           LIST_ITEM,
-          {...LIST_ITEM, id: 4001, title: '蓝果专区', tags: ['现代']},
-          {...LIST_ITEM, id: 4002, title: '普通剧', tags: ['蓝果', '都市']},
-          {...LIST_ITEM, id: 4003, title: '另一部', description: '蓝果出品'},
+          {...LIST_ITEM, id: 4001, title: '男同专区', tags: ['现代']},
+          {...LIST_ITEM, id: 4002, title: '普通剧', tags: ['男同', '都市']},
+          {...LIST_ITEM, id: 4003, title: '另一部', description: '男同出品'},
+          {...LIST_ITEM, id: 4004, title: '蓝果剧', tags: ['蓝果', '都市']},
         ],
         pagination: {page: 1, pages: 2, size: 20, total: 21},
       })};
@@ -611,11 +612,11 @@ test('蓝果-tagged rows never surface in listings or tag filter', async () => {
   };
   const plugin = createPlugin(host);
   const latest = await plugin.latest({page: 1});
-  assert.deepEqual(latest.items.map((i) => i.id), ['2833']);
+  assert.deepEqual(latest.items.map((i) => i.id), ['2833', '4004']);
   assert.equal(latest.nextPage, 2);
   const search = await plugin.search({query: '剧', page: 1});
-  assert.deepEqual(search.items.map((i) => i.id), ['2833']);
-  const byTag = await plugin.latest({page: 1, filter: {tag: ['蓝果']}});
+  assert.deepEqual(search.items.map((i) => i.id), ['2833', '4004']);
+  const byTag = await plugin.latest({page: 1, filter: {tag: ['男同']}});
   assert.deepEqual(byTag, {items: [], nextPage: null});
   const filters = await plugin.filters();
   assert.deepEqual(Object.keys(filters.items.tag.options), ['都市']);

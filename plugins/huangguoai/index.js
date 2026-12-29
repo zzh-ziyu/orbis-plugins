@@ -1,4 +1,4 @@
-// 黄果短剧 (huangguoai) Orbis plugin. Version 0.1.13.
+// 黄果短剧 (huangguoai) Orbis plugin. Version 0.1.14.
 //
 // Site surface (verified 2026-12-28 against huangguoai.com, logged out):
 //   GET  /api/home/latest?page=N        最新 (20/页, data.total)
@@ -318,14 +318,15 @@ export default function createPlugin(host) {
       headers: {Referer: BASE + '/'},
     };
   }
-  // Owner rule (2026-12-29): 蓝果-tagged videos never enter the
-  // plugin. Live probe: tags is a string array, cate_name usually
-  // null, and no 蓝果 row appeared in 240 scanned latest/recommend/
-  // category items, so match broadly — tags, category, title,
-  // author or description mentioning 蓝果 drops the row from every
-  // listing (discover/charts/category/search/collections). Detail
-  // of an already-saved item still opens; it just never surfaces.
-  const BLOCKED = '蓝果';
+  // Owner rule (2026-12-29, corrected same day): 男同-tagged videos
+  // never enter the plugin (an earlier 蓝果 filter was a mishearing
+  // and is rolled back). Tags is a string array and cate_name is
+  // usually null, so match broadly — tags, category, title, author
+  // or description mentioning 男同 drops the row from every listing
+  // (discover/charts/category/search/collections), and the 男同 tag
+  // itself is kept out of the hot-tag filter. Detail of an
+  // already-saved item still opens; it just never surfaces.
+  const BLOCKED = '男同';
   function isBlocked(row) {
     if (!row || typeof row !== 'object') return false;
     const fields = [row.title, row.cate_name, row.author?.name,
