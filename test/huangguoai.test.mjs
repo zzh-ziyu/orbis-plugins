@@ -539,3 +539,43 @@ test('decodeImage fetches by url when host passes no bytes', async () => {
   assert.equal(Buffer.from(result.dataBase64, 'base64').equals(jpeg), true);
   validateResult('decodeImage', result, manifest);
 });
+
+test('audit: tips truthful that non-trust login still sends credentials', async () => {
+  const ui = await createPlugin(mockHost()).loginUi();
+  assert.match(ui.tips, /不开信任模式也会把账号密码发往 huangguoai\.com 尝试登录/);
+  assert.match(ui.tips, /插件不保存密码/);
+});
+
+test('audit: decodeImage url fetch only allows https *.bnghgs.cn', async () => {
+  const host = mockHost();
+  let fetched = [];
+  const baseRequest = host.request;
+  host.request = async (req) => { fetched.push(req.url); return baseRequest(req); };
+  host.crypto = {aesDecrypt: async () => { throw new Error('should not decrypt'); }};
+  const plugin = createPlugin(host);
+  for (const url of [
+    'https://evil.example/a.jpg',
+    'http://pic.bnghgs.cn/a.jpg',
+    'https://pic.bnghgs.cn@evil.example/a.jpg',
+    'https://bnghgs.cn.evil.example/a.jpg',
+    'https://bnghgs.cn/a.jpg',
+  ]) {
+    assert.equal(await plugin.decodeImage({url}), null, url);
+  }
+  assert.deepEqual(fetched, []);
+});
+
+test('audit: resolve rejects off-allowlist stream domains', async () => {
+  const host = mockHost();
+  const baseRequest = host.request;
+  host.request = async (req) => req.url.includes('/playback')
+    ? {status: 200, headers: {}, url: req.url, body: ok({
+        timestamp: Math.floor(Date.now() / 1000) + 7200,
+        streams: {main: 'https://evil.example/x.m3u8', hevc: ''},
+        episodes_meta: {playable_ranges: [[1, 19]]},
+      })}
+    : baseRequest(req);
+  await assert.rejects(
+    createPlugin(host).resolve({itemId: '2833', chapterId: '1'}),
+    (e) => e.code === 'SOURCE_ERROR' && /域名不在插件声明范围内/.test(e.message));
+});

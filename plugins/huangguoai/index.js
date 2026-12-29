@@ -1,4 +1,4 @@
-// 黄果短剧 (huangguoai) Orbis plugin. Version 0.1.9.
+// 黄果短剧 (huangguoai) Orbis plugin. Version 0.1.10.
 //
 // Site surface (verified 2026-12-28 against huangguoai.com, logged out):
 //   GET  /api/home/latest?page=N        最新 (20/页, data.total)
@@ -44,6 +44,13 @@
 // 都只在 unrestricted/宽松模式有保证), 失败文案按 unrestricted
 // 信号与 manual 结果 (被拒 / setCookies 为空 / 无令牌 / 令牌被站点
 // 拒) 分开报, 截图即可定位。宿主侧缺口已向 Orbis 提 issue。
+// 0.1.10 审计修版: 信任模式只是引导不是门禁——文案如实说明非信任
+// 模式也会把账号密码发往 huangguoai.com 尝试 (不硬堵: 真机信任
+// 模式也登不上, 硬门禁只会堵死宿主修好后的路, Cookie 粘贴也不
+// 需要信任模式); decodeImage 按 URL 抓取只允许 https
+// pic.bnghgs.cn/*.bnghgs.cn, 播放流只允许 manifest 声明域名。
+// 会话 cookie 存 host.storage 是明文 (插件无安全存储可用, 代码内
+// 加密无意义), 只存会话 cookie、绝不存密码。
 /** @param {import('../../../orbis-connector-starter/sdk/fanfan.d.ts').Host} host */
 export default function createPlugin(host) {
   const BASE = 'https://huangguoai.com';
@@ -139,6 +146,24 @@ export default function createPlugin(host) {
     return host.runtime?.unrestricted === true;
   }
   const TRUST_GUIDE = '来源管理→黄果短剧→扩展设置里开启信任模式（宽松网络）';
+  // URL allowlists (audit): decodeImage must not fetch arbitrary URLs
+  // the host hands it, and playback sources must stay on the origins
+  // declared in the manifest. Manual parse: sandbox has no URL global.
+  // Host part is anchored so userinfo/port tricks cannot slip through.
+  function hostOf(url) {
+    const m = /^https:\/\/([a-z0-9-]+(?:\.[a-z0-9-]+)+)(?::443)?(?:[/?#]|$)/i
+      .exec(text(url));
+    return m ? m[1].toLowerCase() : '';
+  }
+  function isCoverUrl(url) {
+    const host = hostOf(url);
+    return host === 'pic.bnghgs.cn' || host.endsWith('.bnghgs.cn');
+  }
+  function isStreamUrl(url) {
+    const host = hostOf(url);
+    return host === 'huangguoai.com' || host.endsWith('.huangguoai.com')
+      || host.endsWith('.bustvg.cn') || host.endsWith('.bnghgs.cn');
+  }
   // ---------- HTTP ----------
   // cookie option: undefined = default session (stored pasted cookie
   // first, host jar on 401 retry); 'jar' or '' = send no manual Cookie
@@ -403,10 +428,12 @@ export default function createPlugin(host) {
         ],
         tips: (unrestricted()
           ? '已检测到信任模式：直接填黄果账号密码点保存登录即可，密码只发往 huangguoai.com。'
-          : '先到' + TRUST_GUIDE + '，再回来填黄果账号密码点保存登录'
-            + '（不开信任模式宿主不给插件登录会话，账号密码正确也登不上）；密码只发往 huangguoai.com。')
+          : '建议先到' + TRUST_GUIDE + '再填账号密码：不开信任模式也会把账号密码'
+            + '发往 huangguoai.com 尝试登录，只是宿主大概率不给插件登录会话、'
+            + '账号密码正确也登不上。')
           + '备选：电脑浏览器登录黄果后 F12→应用→Cookie，复制 _USER_TOKEN_ 与 _LOGIN_ 两项粘贴到 Cookie 框'
-          + '（令牌是 HttpOnly，手机书签脚本读不到）。不登录也能看和播，登录后可看收藏与历史。',
+          + '（令牌是 HttpOnly，手机书签脚本读不到）。插件不保存密码（宿主表单可能保存，'
+          + '介意请在宿主里清除登录资料）；登录会话 cookie 存在插件本地存储。不登录也能看和播，登录后可看收藏与历史。',
       };
     },
 
@@ -599,7 +626,7 @@ export default function createPlugin(host) {
       if (!profile.loggedIn) {
         throw host.error('BAD_INPUT', unrestricted()
           ? '还没登录：请填黄果账号密码点保存登录'
-          : '还没登录：请先到' + TRUST_GUIDE + '，再填黄果账号密码点保存登录');
+          : '还没登录：建议先到' + TRUST_GUIDE + '，再填黄果账号密码点保存登录');
       }
       await saveLoggedOut([]);
       return {
@@ -721,8 +748,14 @@ export default function createPlugin(host) {
       const playable = !Array.isArray(ranges) || ranges.some(
         (range) => Array.isArray(range)
           && Number(ep) >= Number(range[0]) && Number(ep) <= Number(range[1]));
-      const main = text(data?.streams?.main);
-      const hevc = text(data?.streams?.hevc);
+      const mainRaw = text(data?.streams?.main);
+      const hevcRaw = text(data?.streams?.hevc);
+      const main = isStreamUrl(mainRaw) ? mainRaw : '';
+      const hevc = isStreamUrl(hevcRaw) ? hevcRaw : '';
+      if ((mainRaw || hevcRaw) && !main && !hevc && playable) {
+        throw host.error('SOURCE_ERROR',
+          '播放地址域名不在插件声明范围内，已拒绝');
+      }
       if (!playable || (!main && !hevc)) {
         throw host.error('VIP_REQUIRED',
           '这一集暂时不能播放，可能需要登录黄果账号或付费解锁；'
@@ -788,7 +821,7 @@ export default function createPlugin(host) {
       // path) — fetch the bytes ourselves in that case.
       if (!host.crypto?.aesDecrypt) return null;
       let data = text(input?.dataBase64).replace(/\s+/g, '');
-      if (!data && text(input?.url)) {
+      if (!data && text(input?.url) && isCoverUrl(input.url)) {
         try {
           const response = await host.request({
             url: text(input.url),
