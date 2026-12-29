@@ -227,7 +227,7 @@ export default function createPlugin(host) {
   }
   function albumCover(albumMid) {
     return albumMid
-      ? {cover: {url: 'https://y.gtimg.cn/music/photo_new/T002R300x300M000' + albumMid + '.jpg'}}
+      ? {cover: {url: 'https://y.gtimg.cn/music/photo_new/T002R800x800M000' + albumMid + '.jpg'}}
       : {};
   }
   function singerNames(song) {
