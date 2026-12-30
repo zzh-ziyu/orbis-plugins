@@ -123,11 +123,14 @@ test('archive read explains extraction instead of fake pages', async () => {
     /解压/);
 });
 
-test('no trust mode: login refused with explanation', async () => {
+test('no trust mode: custom server refused, declared default allowed', async () => {
   const plugin = createPlugin(mockHost({unrestricted: false}));
   await assert.rejects(
     plugin.login({...settings, username: 'admin', password: 'secret'}),
     /信任模式/);
+  // Prefilled server is declared in manifest origins/baseUrl.
+  const result = await plugin.login({username: 'admin', password: 'secret'});
+  assert.equal(result.server, 'https://139.196.155.138');
 });
 
 test('wrong password surfaces AUTH_REQUIRED', async () => {
@@ -162,6 +165,11 @@ test('prefilled default server: login page field and no-settings login', async (
   const host = mockHost();
   const plugin = createPlugin(host);
   const ui = await plugin.loginUi({});
+  // Form login only: a webLoginUrl makes the host open that page
+  // first (real device opened the placeholder origin and failed).
+  assert.equal(ui.webLoginUrl, undefined);
+  assert.equal(ui.origin, 'https://139.196.155.138');
+  assert.equal(ui.captureWebCookies, false);
   assert.equal(ui.fields[0].key, 'server');
   assert.equal(ui.fields[0].defaultValue, 'https://139.196.155.138');
   const settingsUi = await plugin.settings({});

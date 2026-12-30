@@ -186,10 +186,10 @@
       "id": "cn.zhang.orbis.openlistmanga",
       "name": "OpenList 漫画",
       "mediaType": "manga",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "apiVersion": "0.1",
       "author": "Ziyu",
-      "description": "连接主人自建 OpenList 网盘看漫画：服务器地址已预填，登录页填 OpenList 账号密码即可；发现页列根目录（可在设置改起始目录），搜索按文件名找，文件夹作漫画、子文件夹作章节、图片按页阅读。裸 IP 地址必须在插件详情开启信任模式。cbz/zip 压缩包沙箱内解不了，需先在网盘里解压成图片文件夹。凭据只发往预填/填写的地址，密码不保存、只存登录令牌。",
+      "description": "连接主人自建 OpenList 网盘看漫画：服务器地址已预填，登录页填 OpenList 账号密码即可；发现页列根目录（可在设置改起始目录），搜索按文件名找，文件夹作漫画、子文件夹作章节、图片按页阅读。点登录直接填账号密码（不打开网页）；若宿主拦截裸 IP，再在插件详情开启信任模式。cbz/zip 压缩包沙箱内解不了，需先在网盘里解压成图片文件夹。凭据只发往预填/填写的地址，密码不保存、只存登录令牌。",
       "license": "UNLICENSED",
       "languages": [
         "zh-CN"
@@ -197,7 +197,7 @@
       "permissions": {
         "network": {
           "origins": [
-            "https://openlist.example.invalid"
+            "https://139.196.155.138"
           ]
         }
       },
@@ -208,10 +208,10 @@
           "https://cdn.jsdelivr.net/gh/zzh-ziyu/orbis-plugins@main/dist/cn.zhang.orbis.openlistmanga.zip",
           "https://zzh-ziyu.github.io/orbis-plugins/dist/cn.zhang.orbis.openlistmanga.zip"
         ],
-        "sha256": "9fc3152a70a18be08796e875d46a624378130abe02ea8f17b7f331f41174a9c6",
-        "size": 18310
+        "sha256": "337bd38bea034ce3497d5c65ca46b3eb4a69dfc503242b4862193ac2c5e5d569",
+        "size": 18969
       },
-      "updatedAt": "2026-12-30T13:21:14Z"
+      "updatedAt": "2026-12-30T15:49:15Z"
     },
     {
       "id": "cn.zhang.orbis.qidian",
@@ -292,5 +292,5 @@
       "updatedAt": "2026-12-29T17:01:02Z"
     }
   ],
-  "updatedAt": "2026-12-30T13:21:14Z"
+  "updatedAt": "2026-12-30T15:49:15Z"
 }

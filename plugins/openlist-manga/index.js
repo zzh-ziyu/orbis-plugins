@@ -68,6 +68,10 @@ export default function createPlugin(host) {
   }
 
   function assertTrust(parsed) {
+    // The prefilled server is declared in manifest baseUrl/origins,
+    // so the host allows it without trust mode; any other address
+    // the user types still needs unrestricted network.
+    if (parsed.base === DEFAULT_SERVER) return;
     if (host.runtime?.unrestricted) return;
     throw host.error('ACCESS_DENIED',
       `无法连接 ${parsed.base}：自建 OpenList 地址不在插件声明域名内，`
@@ -237,15 +241,21 @@ export default function createPlugin(host) {
       const server = text(settingsOf(input).server, 300)
         || text((await storageGetJson(CONFIG_KEY))?.server, 300)
         || DEFAULT_SERVER;
+      // Form login only, no webLoginUrl: with a web entry the host
+      // opens that page first and hides the form behind manual login
+      // (real device: it opened the placeholder origin and failed).
+      // origin scopes the credential vault to the declared server.
       return {
+        origin: DEFAULT_SERVER,
+        captureWebCookies: false,
         fields: [
           {key: 'server', label: '服务器地址（已预填）', type: 'text',
             defaultValue: server},
           {key: 'username', label: 'OpenList 用户名', type: 'text'},
           {key: 'password', label: '密码', type: 'password', secret: true},
         ],
-        tips: `将连接 ${server}，凭据只发往这个地址，密码不保存。`
-          + '请确认已在插件详情开启信任模式。',
+        tips: `直接填账号密码登录 ${server}，不打开网页；凭据只发往这个地址，密码不保存。`
+          + '若宿主拦截裸 IP，再到插件详情开启信任模式。',
       };
     },
 
