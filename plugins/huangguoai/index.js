@@ -1,12 +1,12 @@
-// 黄果短剧 (huangguoai) Orbis plugin. Version 0.1.16.
+// 黄果短剧 (huangguoai) Orbis plugin. Version 0.1.17.
 //
 // Site surface (verified 2026-12-28 against huangguoai.com, logged out):
 //   GET  /api/home/latest?page=N        最新 (20/页, data.total)
 //   GET  /api/home/recommends?page=N    推荐
 //   GET  /api/ranks/hot                 热播榜 (20条, 无分页)
 //   GET  /api/videos/sort/{popular,new}?page=N
-//   GET  /api/videos/category/{route}?page=N   route: ai-duanju/ai-manju/
-//                                              ai-mogai/ai-huanlian
+//   GET  /api/videos/category/{route}?page=N   route: ai-duanju/ai-manju
+//        (ai-mogai/ai-huanlian 持续 410, 0.1.17 起不再暴露入口)
 //   GET  /api/videos/tag/{标签名}?page=N       按标签名, slug 不行
 //   GET  /api/search?q=&page=N          搜索 (data.pagination)
 //   GET  /api/videos/{id}               详情+全量选集 episodes[]
@@ -61,9 +61,11 @@ export default function createPlugin(host) {
     latest: '最新', recommend: '推荐', hot: '热播榜',
     popular: '当前最热', new: '最近更新',
   };
+  // ai-mogai/ai-huanlian 分类接口持续 410 (2026-12-30 实测仍失效),
+  // 主人点头删除两个入口, 只留短剧/漫剧。旧筛选值不在表里时
+  // listing() 自然落回发现页, 不会再请求失效路由。
   const CATEGORIES = {
     'ai-duanju': '短剧', 'ai-manju': '漫剧',
-    'ai-mogai': 'AI魔改', 'ai-huanlian': 'AI换脸',
   };
 
   function text(value, max) {

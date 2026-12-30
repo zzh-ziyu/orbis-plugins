@@ -238,6 +238,9 @@ test('filters expose feeds, categories, hot tags', async () => {
   const {items} = await plugin.filters({});
   assert.equal(items.feed.options.hot, '热播榜');
   assert.equal(items.category.options['ai-duanju'], '短剧');
+  // ai-mogai/ai-huanlian 接口持续 410, 0.1.17 起入口已删。
+  assert.deepEqual(Object.keys(items.category.options).sort(),
+    ['ai-duanju', 'ai-manju']);
   assert.equal(items.tag.options['都市'], '都市');
 });
 

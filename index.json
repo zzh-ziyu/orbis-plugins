@@ -115,7 +115,7 @@
       "id": "cn.zhang.orbis.huangguoai",
       "name": "黄果短剧",
       "mediaType": "video",
-      "version": "0.1.16",
+      "version": "0.1.17",
       "apiVersion": "0.1",
       "author": "Ziyu",
       "description": "黄果短剧插件：最新、推荐、热播榜与分类/标签筛选，搜索、详情、选集，未登录即可播放（HLS）；点「登录」填黄果账号密码（Cookie 粘贴备选），建议先在扩展设置开启信任模式（宽松网络）——不开也会发往 huangguoai.com 尝试，只是宿主大概率不给登录会话。登录后可看收藏与历史、检测登录状态。",
@@ -142,10 +142,10 @@
           "https://cdn.jsdelivr.net/gh/zzh-ziyu/orbis-plugins@main/dist/cn.zhang.orbis.huangguoai.zip",
           "https://zzh-ziyu.github.io/orbis-plugins/dist/cn.zhang.orbis.huangguoai.zip"
         ],
-        "sha256": "e0c5b67a12443ac3fe09e35a139ea0aa1b2d71e459523172cc7a63eb23a04e22",
-        "size": 57430
+        "sha256": "12a19292127588b90b6b155fe5180ac1e3b188ab3a8ba677f49eac40009e1b84",
+        "size": 57614
       },
-      "updatedAt": "2026-12-29T14:36:02Z"
+      "updatedAt": "2026-12-30T05:29:18Z"
     },
     {
       "id": "cn.zhang.orbis.novel-library",
@@ -261,5 +261,5 @@
       "updatedAt": "2026-12-29T17:01:02Z"
     }
   ],
-  "updatedAt": "2026-12-29T17:01:02Z"
+  "updatedAt": "2026-12-30T05:29:18Z"
 }
