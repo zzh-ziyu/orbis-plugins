@@ -108,8 +108,8 @@ function defaultHandler(state = {}) {
 
 const tokenSettings = { repo: 'someone/novel-library', branch: 'main', githubToken: 'mock-token-1' };
 
-test('manifest is 0.3.17 and declares the LFS media origin', () => {
-  assert.equal(manifest.version, '0.3.17');
+test('manifest is 0.3.18 and declares the LFS media origin', () => {
+  assert.equal(manifest.version, '0.3.18');
   assert.ok(manifest.permissions.network.origins.includes('https://media.githubusercontent.com'));
 });
 
@@ -213,9 +213,9 @@ test('covers: explicit declared URL wins, no cross-library mirror', async () => 
   const plugin = createPlugin(mockHost(defaultHandler()));
   const { items } = await plugin.latest({ page: 1, settings: tokenSettings });
   const byTitle = Object.fromEntries(items.map((item) => [item.title, item]));
-  // Explicit GitHub cover is served domestic-first via gh-proxy.
+  // Explicit GitHub cover is served via jsDelivr canonical URL.
   assert.equal(byTitle['另一本'].cover.url,
-    'https://gh-proxy.org/https://raw.githubusercontent.com/someone/covers/main/x.jpg');
+    'https://cdn.jsdelivr.net/gh/someone/covers@main/x.jpg');
   // Undeclared explicit cover + someone else's library + no coverRepo:
   // no cover at all rather than the default owner's mirror or a broken URL.
   assert.equal(byTitle['未完之书'].cover, undefined);
@@ -226,7 +226,7 @@ test('covers: explicit declared URL wins, no cross-library mirror', async () => 
     { ...tokenSettings, coverRepo: 'me/my-covers' } });
   const mirrored = withMirror.items.find((item) => item.title === '同名书');
   assert.equal(mirrored.cover.url,
-    `https://gh-proxy.org/https://raw.githubusercontent.com/me/my-covers/main/covers/${mirrored.id}.jpg`);
+    `https://cdn.jsdelivr.net/gh/me/my-covers@main/covers/${mirrored.id}.jpg`);
 
   // coverRepo 'none' disables even the mirror.
   const disabled = await plugin.latest({ page: 1, settings:
@@ -240,7 +240,7 @@ test('covers: explicit declared URL wins, no cross-library mirror', async () => 
     { ...tokenSettings, repo: 'zzh-ziyu/private-books' } });
   const ownBook = own.items.find((item) => item.title === '同名书');
   assert.equal(ownBook.cover.url,
-    `https://gh-proxy.org/https://raw.githubusercontent.com/zzh-ziyu/orbis-plugins/main/covers/${ownBook.id}.jpg`);
+    `https://cdn.jsdelivr.net/gh/zzh-ziyu/orbis-plugins@main/covers/${ownBook.id}.jpg`);
 });
 
 test('switching tokens does not serve the previous identity cache', async () => {
@@ -258,7 +258,7 @@ test('switching tokens does not serve the previous identity cache', async () => 
   assert.equal(keys.length, 2);
   assert.notEqual(keys[0], keys[1]);
   for (const key of keys) {
-    assert.match(key, /:v0.3.17:/);
+    assert.match(key, /:v0.3.18:/);
     assert.doesNotMatch(key, /mock-token/);
   }
   const catalogCalls = host.calls.filter((call) => call.url.includes('/contents/catalog.json'));

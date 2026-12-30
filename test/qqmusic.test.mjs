@@ -332,7 +332,7 @@ test('qqmusic: p_uin-only cookie and creator uin format mismatch', async () => {
 });
 
 test('qqmusic 0.1.13: resolve hands host every domestic CDN as fallback source', async () => {
-  assert.equal(manifest.version, '0.1.13');
+  assert.equal(manifest.version, '0.1.14');
   const plugin = createPlugin(mockHost());
   const resolved = await plugin.resolve(
     {itemId: 'song:' + song.mid, chapterId: song.mid});

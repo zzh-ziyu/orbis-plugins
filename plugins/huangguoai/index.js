@@ -1,4 +1,4 @@
-// 黄果短剧 (huangguoai) Orbis plugin. Version 0.1.17.
+// 黄果短剧 (huangguoai) Orbis plugin. Version 0.1.18.
 //
 // Site surface (verified 2026-12-28 against huangguoai.com, logged out):
 //   GET  /api/home/latest?page=N        最新 (20/页, data.total)
@@ -324,6 +324,16 @@ export default function createPlugin(host) {
   }
 
   // ---------- items ----------
+
+  // Percent-encode non-ASCII / unsafe chars in a cover URL path+query so
+  // host cover validators (library sync 「封面地址格式有误」) accept it;
+  // existing %XX escapes are preserved.
+  function encodeCoverUrl(url) {
+    return String(url).replace(/[^\x21-\x7e]|["<>^`{|}]/g, (ch) => {
+      try { return encodeURIComponent(ch); } catch { return ''; }
+    });
+  }
+
   function coverOf(raw) {
     const cover = text(raw).replace(/ /g, '%20');
     if (!cover || /[\r\n\\]/.test(cover)) return undefined;
@@ -360,7 +370,7 @@ export default function createPlugin(host) {
     // 「插件文字字段缺失或超过长度限制」 even though the starter
     // validator accepts it. mimeType/Referer help route it as an image.
     return {
-      url: url.split(/[?#]/)[0],
+      url: encodeCoverUrl(url.split(/[?#]/)[0]),
       mimeType: 'image/jpeg',
       headers: {Referer: BASE + '/'},
     };

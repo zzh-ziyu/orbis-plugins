@@ -5,9 +5,12 @@
 // or fill a fine-grained PAT limited to this one repository, Contents: Read-only.
 // The PAT is the narrower credential; the web session is the simpler login.
 //
-// Domestic-first (主人规矩 2026-12-29): covers already go through the
-// domestic gh-proxy mirror first (explicit raw.githubusercontent /
-// github.com cover URLs are rewritten onto it too). The private catalog
+// Domestic-first (主人规矩 2026-12-29): covers go through the jsDelivr CDN
+// (explicit raw.githubusercontent / github.com cover URLs are rewritten
+// onto it too). A gh-proxy nested URL (https://gh-proxy.org/https://...)
+// was rejected by the host library-sync cover validator as malformed
+// (主人真机 2026-12-31 「封面地址格式有误」), so cover URLs must be
+// plain canonical https URLs with no nested scheme in the path. The private catalog
 // and book files have no domestic mirror: sending the read-only token
 // or the web-login cookie through a third-party proxy would hand the
 // credential to that proxy, so private content stays on GitHub itself;
@@ -28,7 +31,7 @@ export default function createPlugin(host) {
 // the 1000 cap matches the SDK per-page item limit and keeps nextPage
 // semantics for larger libraries.
   const PAGE_SIZE = 1000;
-  const PLUGIN_VERSION = '0.3.17';
+  const PLUGIN_VERSION = '0.3.18';
   const TOKEN_KEY = 'novel-library.githubToken';
   const LOGGED_OUT_KEY = 'novel-library.loggedOutToken';
   const MEMO_TTL_MS = 600_000; // 10 minutes, same as the host-cache TTL below
@@ -40,6 +43,7 @@ export default function createPlugin(host) {
     'media.githubusercontent.com',
     'github.com',
     'gh-proxy.org',
+    'cdn.jsdelivr.net',
   ]);
   // Default public cover mirror, used ONLY when coverRepo is left empty AND
   // the library repo belongs to this owner. Anyone else's library gets no
@@ -843,7 +847,7 @@ export default function createPlugin(host) {
   // Cover resolution, in order:
   // 1. Explicit catalog cover that is an https URL on a declared origin.
   // 2. Public mirror <coverRepo>/covers/<book id>.jpg (main branch) via
-  //    gh-proxy. Cover resources cannot carry an Authorization header and
+  //    jsDelivr CDN. Cover resources cannot carry an Authorization header and
   //    the host image loader does not attach web-login cookies, so
   //    private-repo cover URLs never display; the mirror is the workaround.
   //    coverRepo empty -> default mirror only for the default owner's
@@ -852,6 +856,23 @@ export default function createPlugin(host) {
   // Privacy, honestly: hashed filenames only avoid listing book titles in
   // plain text. Anyone who guesses a book's title, author and sorted-first
   // file path can recompute its id and fetch that cover; treat covers as public.
+  // raw.githubusercontent.com/<o>/<r>/<branch>/<path> and
+  // github.com/<o>/<r>/(blob|raw)/<branch>/<path> -> jsDelivr GH CDN.
+  // Plain canonical https URL (no nested scheme) so host cover
+  // validators (library sync) accept the address format.
+  function jsdelivrCover(url) {
+    const seg = String(url.pathname || '').split('/').filter(Boolean);
+    if (url.hostname === 'raw.githubusercontent.com' && seg.length >= 4) {
+      return 'https://cdn.jsdelivr.net/gh/' + seg[0] + '/' + seg[1]
+        + '@' + seg[2] + '/' + seg.slice(3).join('/') + (url.search || '');
+    }
+    if (url.hostname === 'github.com' && seg.length >= 5
+      && (seg[2] === 'blob' || seg[2] === 'raw')) {
+      return 'https://cdn.jsdelivr.net/gh/' + seg[0] + '/' + seg[1]
+        + '@' + seg[3] + '/' + seg.slice(4).join('/') + (url.search || '');
+    }
+    return '';
+  }
   function coverUrl(cfg, book) {
     const { repo, coverRepo } = cfg;
     if (coverRepo === 'none') return '';
@@ -893,15 +914,15 @@ export default function createPlugin(host) {
               'media.githubusercontent.com'].includes(inner.hostname)) {
             // fall through to mirror
           } else {
-            return explicit;
+            return jsdelivrCover(inner) || explicit;
           }
         } else {
         // An api.github.com cover needs an Authorization header the
         // image loader never sends; it can only show as a broken
         // image, so fall through to the mirror instead.
         if (url.hostname !== 'api.github.com') {
-          // Domestic first: a cover hosted on GitHub itself is served
-          // through the gh-proxy mirror, same as the mirror covers --
+          // A cover hosted on GitHub itself is served
+          // through the jsDelivr CDN, same as the mirror covers --
           // but only a plain public URL may be handed to the proxy.
           // Embedded userinfo, a non-default port, or a credential-
           // bearing query (signed/token URL) stays direct, exactly as
@@ -916,13 +937,8 @@ export default function createPlugin(host) {
               || url.hostname === 'github.com')
               && !url.username && !url.password && !url.port
               && !credentialQuery) {
-            let pathname = url.pathname;
-            if (url.hostname === 'github.com') {
-              pathname = pathname.replace(
-                /^(\/[^/]+\/[^/]+)\/blob\//, '$1/raw/');
-            }
-            return 'https://gh-proxy.org/https://' + url.hostname
-              + pathname + url.search;
+            return jsdelivrCover(url)
+              || ('https://' + url.hostname + url.pathname + url.search);
           }
           if (url.protocol === 'https:') return explicit;
         }
@@ -937,7 +953,7 @@ export default function createPlugin(host) {
       if (owner !== DEFAULT_COVER_OWNER) return '';
       mirror = DEFAULT_COVER_REPO;
     }
-    return `https://gh-proxy.org/https://raw.githubusercontent.com/${mirror}/main/covers/${book.id}.jpg`;
+    return `https://cdn.jsdelivr.net/gh/${mirror}@main/covers/${book.id}.jpg`;
   }
 
   // cfg is resolved once by the caller: listing() maps up to PAGE_SIZE

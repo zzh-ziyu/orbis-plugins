@@ -40,7 +40,7 @@ https://raw.githubusercontent.com/zzh-ziyu/orbis-plugins/main/index.json
 默认先使用国内地址，无法连接再使用国外地址。六插件逐个核过：
 
 - **爱丽丝书屋**：默认国内镜像 alicesw5.homes → alicesw4.homes → alicesw8.homes → 永久地址 www.alicesw.com，连接失败自动依次回退；自定义域名为用户强制、单站不回退。令牌绑定复制它的站点，镜像拒绝时回退绑定站，书架不丢。
-- **我的小说库**：封面走国内 gh-proxy 镜像优先（目录里写死的 GitHub 封面地址也改走 gh-proxy）；私有目录与正文没有国内镜像——令牌/Cookie 经第三方代理等于把凭据交给代理，不做；api.github.com 连不上时目录回退 github.com 网页登录会话。
+- **我的小说库**：封面走 jsDelivr CDN 正规地址（目录里写死的 GitHub 封面地址也改走 jsDelivr；gh-proxy 嵌套地址会被宿主书库同步判封面地址格式有误）；私有目录与正文没有国内镜像——令牌/Cookie 经第三方代理等于把凭据交给代理，不做；api.github.com 连不上时目录回退 github.com 网页登录会话。
 - **QQ音乐**：接口与 CDN 本来全是国内（qq.com / gtimg.cn / tc.qq.com），无国外地址；播放把多个国内 CDN 线路都交给宿主作备用源。
 - **起点中文网**：移动站、passport、封面 CDN 全是国内；www 站反爬回 202，不能作回退，只走移动站。
 - **黄果短剧**：站点与封面/播放 CDN（.cn）全是国内，无国外地址。

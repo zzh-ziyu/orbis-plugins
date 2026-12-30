@@ -7,7 +7,7 @@
       "id": "cn.zhang.orbis.alicesw",
       "name": "爱丽丝书屋",
       "mediaType": "novel",
-      "version": "0.1.18",
+      "version": "0.1.19",
       "apiVersion": "0.1",
       "author": "Ziyu",
       "description": "爱丽丝书屋全站插件：热度周榜发现、浏览、搜索、分类与标签、章节阅读。点「登录」按引导粘贴令牌后可看书架、读登录后章节。默认国内镜像 alicesw5.homes，连不上自动换国内镜像、最后回退永久地址 alicesw.com；设置可切镜像或填自定义域名（仅已声明模式，自定义不回退）。令牌绑定复制它的站点，换站书架不丢、可能要重新复制令牌。",
@@ -75,10 +75,10 @@
           "https://cdn.jsdelivr.net/gh/zzh-ziyu/orbis-plugins@main/dist/cn.zhang.orbis.alicesw.zip",
           "https://zzh-ziyu.github.io/orbis-plugins/dist/cn.zhang.orbis.alicesw.zip"
         ],
-        "sha256": "bf648cb851ac6afb300269c0980b0eca6cae93b8b61ec95f9bb4c1187a5b4e63",
-        "size": 130863
+        "sha256": "efd1a6100ccefcabf2235cd2bfc6227e4591ce8fd7aeb2402a31e1419308d1d5",
+        "size": 131305
       },
-      "updatedAt": "2026-12-29T17:01:02Z"
+      "updatedAt": "2026-12-30T16:29:19Z"
     },
     {
       "id": "cn.zhang.orbis.emby",
@@ -115,7 +115,7 @@
       "id": "cn.zhang.orbis.huangguoai",
       "name": "黄果短剧",
       "mediaType": "video",
-      "version": "0.1.17",
+      "version": "0.1.18",
       "apiVersion": "0.1",
       "author": "Ziyu",
       "description": "黄果短剧插件：最新、推荐、热播榜与分类/标签筛选，搜索、详情、选集，未登录即可播放（HLS）；点「登录」填黄果账号密码（Cookie 粘贴备选），建议先在扩展设置开启信任模式（宽松网络）——不开也会发往 huangguoai.com 尝试，只是宿主大概率不给登录会话。登录后可看收藏与历史、检测登录状态。",
@@ -142,19 +142,19 @@
           "https://cdn.jsdelivr.net/gh/zzh-ziyu/orbis-plugins@main/dist/cn.zhang.orbis.huangguoai.zip",
           "https://zzh-ziyu.github.io/orbis-plugins/dist/cn.zhang.orbis.huangguoai.zip"
         ],
-        "sha256": "12a19292127588b90b6b155fe5180ac1e3b188ab3a8ba677f49eac40009e1b84",
-        "size": 57614
+        "sha256": "78f70ef7adcf9f1e71636ac2f2fc500118b5b967b7f59984fe72d647e2f60f01",
+        "size": 58011
       },
-      "updatedAt": "2026-12-30T05:29:18Z"
+      "updatedAt": "2026-12-30T16:29:19Z"
     },
     {
       "id": "cn.zhang.orbis.novel-library",
       "name": "我的小说库",
       "mediaType": "novel",
-      "version": "0.3.17",
+      "version": "0.3.18",
       "apiVersion": "0.1",
       "author": "Ziyu",
-      "description": "直连 GitHub 私有小说库仓库（catalog.json + 整本 TXT），插件内网页登录 GitHub 或填只读令牌，无需自建服务器。封面走国内 gh-proxy 镜像优先；私有目录与正文没有国内镜像（令牌不经第三方代理），api.github.com 连不上时目录回退网页登录会话。",
+      "description": "直连 GitHub 私有小说库仓库（catalog.json + 整本 TXT），插件内网页登录 GitHub 或填只读令牌，无需自建服务器。封面走 jsDelivr CDN 正规地址；私有目录与正文没有国内镜像（令牌不经第三方代理），api.github.com 连不上时目录回退网页登录会话。",
       "license": "UNLICENSED",
       "languages": [
         "zh-CN"
@@ -166,7 +166,8 @@
             "https://raw.githubusercontent.com",
             "https://media.githubusercontent.com",
             "https://github.com",
-            "https://gh-proxy.org"
+            "https://gh-proxy.org",
+            "https://cdn.jsdelivr.net"
           ]
         }
       },
@@ -177,10 +178,10 @@
           "https://cdn.jsdelivr.net/gh/zzh-ziyu/orbis-plugins@main/dist/cn.zhang.orbis.novel-library.zip",
           "https://zzh-ziyu.github.io/orbis-plugins/dist/cn.zhang.orbis.novel-library.zip"
         ],
-        "sha256": "3115ee5cf744f3fb3f63566af793993c3ac924e73ba51d57075ca1610ac85625",
-        "size": 70765
+        "sha256": "71a8a3ca4423a82515d8d5b77226a7f550c56ada2ccd0acfb11dd1f94b381a18",
+        "size": 71706
       },
-      "updatedAt": "2026-12-29T17:01:02Z"
+      "updatedAt": "2026-12-30T16:29:19Z"
     },
     {
       "id": "cn.zhang.orbis.qidian",
@@ -222,7 +223,7 @@
       "id": "cn.zhang.orbis.qqmusic",
       "name": "QQ音乐",
       "mediaType": "audio",
-      "version": "0.1.13",
+      "version": "0.1.14",
       "apiVersion": "0.1",
       "author": "Ziyu",
       "description": "QQ音乐插件：发现页默认每日30首（登录后为账号日推，未登录为飙升榜前30），可切推荐歌单与排行榜，搜索歌曲/专辑/歌单/歌手，歌单/专辑/榜单曲目，歌词。免费歌曲未登录可播 128k/AAC 完整版；320k、无损与 VIP 歌曲需在插件内网页登录自己的 QQ音乐账号（VIP 需绿钻），拿不到播放地址会明确报错、不做假播放。登录 cookie 只存本机插件会话，不进仓库。",
@@ -255,11 +256,11 @@
           "https://cdn.jsdelivr.net/gh/zzh-ziyu/orbis-plugins@main/dist/cn.zhang.orbis.qqmusic.zip",
           "https://zzh-ziyu.github.io/orbis-plugins/dist/cn.zhang.orbis.qqmusic.zip"
         ],
-        "sha256": "2d60f5bad3bfe315128f0c9d4243a32bdc6e7af6ca1e1cd919f5ff9979a86618",
-        "size": 61695
+        "sha256": "188609306e0ee30b85b79b7ffc788e536cac60d21e9f9c1c3536e53d6e818512",
+        "size": 62092
       },
-      "updatedAt": "2026-12-29T17:01:02Z"
+      "updatedAt": "2026-12-30T16:29:19Z"
     }
   ],
-  "updatedAt": "2026-12-30T16:02:10Z"
+  "updatedAt": "2026-12-30T16:29:19Z"
 }

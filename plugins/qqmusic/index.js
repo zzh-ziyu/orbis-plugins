@@ -1,4 +1,4 @@
-// QQ音乐 (y.qq.com) connector for Orbis. Version 0.1.13.
+// QQ音乐 (y.qq.com) connector for Orbis. Version 0.1.14.
 // Domestic-first: every endpoint/CDN here is already domestic
 // (qq.com / gtimg.cn / tc.qq.com); resolve hands the host several
 // sip CDN hosts as fallback sources.
@@ -337,6 +337,16 @@ export default function createPlugin(host) {
     return req.data;
   }
 
+
+  // Percent-encode non-ASCII / unsafe chars in a cover URL path+query so
+  // host cover validators (library sync 「封面地址格式有误」) accept it;
+  // existing %XX escapes are preserved.
+  function encodeCoverUrl(url) {
+    return String(url).replace(/[^\x21-\x7e]|["<>^`{|}]/g, (ch) => {
+      try { return encodeURIComponent(ch); } catch { return ''; }
+    });
+  }
+
   function httpsUrl(url) {
     let u = text(url);
     if (!u || u.length > 4096) return '';
@@ -361,7 +371,7 @@ export default function createPlugin(host) {
     const allowed = ['y.qq.com', 'y.gtimg.cn', 'p.qpic.cn'].includes(hostPart) ||
       hostPart.endsWith('.y.qq.com') || hostPart.endsWith('.gtimg.cn') ||
       hostPart.endsWith('.qpic.cn');
-    return allowed ? u : '';
+    return allowed ? encodeCoverUrl(u) : '';
   }
   function albumCover(albumMid) {
     return ID_RE.test(albumMid || '')
