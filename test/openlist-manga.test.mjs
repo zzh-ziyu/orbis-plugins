@@ -136,3 +136,41 @@ test('wrong password surfaces AUTH_REQUIRED', async () => {
     plugin.login({...settings, username: 'admin', password: 'nope'}),
     (e) => e.code === 'AUTH_REQUIRED');
 });
+
+test('settings shapes: values dict, flat input, key/value array', async () => {
+  for (const shape of [
+    {values: {server: 'https://nas.example.invalid', rootPath: '/OneDrive'}},
+    {server: 'https://nas.example.invalid', rootPath: '/OneDrive'},
+    {fields: [{key: 'server', value: 'https://nas.example.invalid'},
+      {key: 'rootPath', value: '/OneDrive'}]},
+    {data: {settings: {server: 'https://nas.example.invalid',
+      rootPath: '/OneDrive'}}},
+  ]) {
+    const host = mockHost();
+    const plugin = createPlugin(host);
+    const ui = await plugin.settings(shape);
+    assert.match(ui.items[0].description, /nas\.example\.invalid/);
+    const result = await plugin.login({...shape,
+      username: 'admin', password: 'secret'});
+    assert.equal(result.server, 'https://nas.example.invalid');
+    const latest = await plugin.latest({...shape, page: 1});
+    assert.equal(latest.items[0].title, '漫画甲');
+  }
+});
+
+test('prefilled default server: login page field and no-settings login', async () => {
+  const host = mockHost();
+  const plugin = createPlugin(host);
+  const ui = await plugin.loginUi({});
+  assert.equal(ui.fields[0].key, 'server');
+  assert.equal(ui.fields[0].defaultValue, 'https://139.196.155.138');
+  const settingsUi = await plugin.settings({});
+  assert.equal(settingsUi.items[0].defaultValue, 'https://139.196.155.138');
+  assert.match(settingsUi.items[0].description, /139\.196\.155\.138/);
+  const result = await plugin.login({username: 'admin', password: 'secret'});
+  assert.equal(result.server, 'https://139.196.155.138');
+  assert.ok(host.calls[0].url.startsWith('https://139.196.155.138/api/auth/login'));
+  // Later calls without any settings still work off the stored config.
+  const latest = await plugin.latest({page: 1});
+  assert.equal(latest.items[0].title, 'OneDrive');
+});

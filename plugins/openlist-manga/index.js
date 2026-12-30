@@ -4,6 +4,10 @@
 /** @param {import('../../../orbis-connector-starter/sdk/fanfan.d.ts').Host} host */
 export default function createPlugin(host) {
   const SESSION_KEY = 'openlist.session.v1';
+  const CONFIG_KEY = 'openlist.config.v1';
+  // Owner's OpenList server, prefilled at his request so no manual
+  // entry is needed. No credentials in code; login still required.
+  const DEFAULT_SERVER = 'https://139.196.155.138';
   const IMAGE_RE = /\.(jpe?g|png|webp|gif|avif|bmp)$/i;
   const ARCHIVE_RE = /\.(cbz|zip|cbr|rar|7z)$/i;
   const PAGE_SIZE = 60;
@@ -11,16 +15,40 @@ export default function createPlugin(host) {
   const text = (v, max = 512) =>
     (typeof v === 'string' ? v.trim().slice(0, max) : '');
 
+  // Host settings shapes vary (real device: the value shown in the
+  // settings UI was not under input.settings, so the plugin claimed
+  // it was unset). Merge every plausible layer: the input itself,
+  // .settings, and values/fields/data/credentials/input either as the
+  // settings dict itself or wrapping one, plus [{key, value}] arrays.
   function settingsOf(input) {
-    if (!input || typeof input !== 'object') return {};
-    for (const layer of [input, input.values, input.fields, input.data,
-      input.credentials]) {
-      if (layer && typeof layer === 'object'
-        && layer.settings && typeof layer.settings === 'object') {
-        return layer.settings;
+    const merged = {};
+    const absorb = (layer) => {
+      if (!layer || typeof layer !== 'object') return;
+      if (Array.isArray(layer)) {
+        for (const row of layer) {
+          if (row && typeof row === 'object' && typeof row.key === 'string'
+            && typeof row.value === 'string' && row.value.trim()
+            && !(row.key in merged)) merged[row.key] = row.value;
+        }
+        return;
+      }
+      for (const key of ['server', 'rootPath']) {
+        if (typeof layer[key] === 'string' && layer[key].trim()
+          && !(key in merged)) merged[key] = layer[key];
+      }
+    };
+    if (input && typeof input === 'object') {
+      const layers = [input, input.settings, input.values, input.fields,
+        input.data, input.credentials, input.input];
+      for (const layer of layers) {
+        absorb(layer);
+        if (layer && typeof layer === 'object' && !Array.isArray(layer)) {
+          absorb(layer.settings);
+          absorb(layer.values);
+        }
       }
     }
-    return {};
+    return merged;
   }
 
   // Manual URL parsing: sandbox has no URL global.
@@ -28,7 +56,7 @@ export default function createPlugin(host) {
     const value = text(raw, 300).replace(/\/+$/, '');
     if (!value) {
       throw host.error('BAD_INPUT',
-        '未填 OpenList 服务器地址：请在插件设置填写（如 https://你的域名），再点登录');
+        '未填 OpenList 服务器地址：请在登录页或插件设置填写（如 https://你的域名）');
     }
     const match = /^(https?):\/\/([A-Za-z0-9.-]+|\[[0-9A-Fa-f:]+\])(?::(\d{1,5}))?(\/[^\s?#]*)?$/
       .exec(value);
@@ -65,6 +93,9 @@ export default function createPlugin(host) {
   async function session(input) {
     if (!sessionMemo) sessionMemo = await storageGetJson(SESSION_KEY);
     const configured = text(settingsOf(input).server, 300).replace(/\/+$/, '');
+    // Only an explicitly configured address can stale the session;
+    // the prefilled default must not invalidate a login made against
+    // another address typed on the login page.
     if (sessionMemo && configured && configured !== sessionMemo.server) {
       return {...sessionMemo, stale: true, previousServer: sessionMemo.server,
         server: configured};
@@ -76,7 +107,7 @@ export default function createPlugin(host) {
     const current = await session(input);
     if (!current?.token) {
       throw host.error('AUTH_REQUIRED',
-        '未登录 OpenList：请先在设置填服务器地址，再点登录填账号密码');
+        '未登录 OpenList：请点登录填账号密码（服务器地址已预填）');
     }
     if (current.stale) {
       throw host.error('AUTH_REQUIRED',
@@ -116,8 +147,9 @@ export default function createPlugin(host) {
     return data.data;
   }
 
-  function rootPath(input) {
-    const raw = text(settingsOf(input).rootPath, 300);
+  async function rootPath(input) {
+    let raw = text(settingsOf(input).rootPath, 300);
+    if (!raw) raw = text((await storageGetJson(CONFIG_KEY))?.rootPath, 300);
     if (!raw) return '/';
     return raw.startsWith('/') ? raw.replace(/\/+$/, '') || '/' : '/' + raw;
   }
@@ -186,13 +218,15 @@ export default function createPlugin(host) {
 
   const plugin = {
     async settings(input) {
-      const server = text(settingsOf(input).server, 300);
+      const server = text(settingsOf(input).server, 300)
+        || text((await storageGetJson(CONFIG_KEY))?.server, 300)
+        || DEFAULT_SERVER;
       return {
         items: [
           {key: 'server', title: '服务器地址', type: 'text', role: 'baseUrl',
-            description: 'OpenList 地址，如 https://你的域名。裸 IP/自签证书需开启信任模式，'
-              + '自签证书仍可能被系统拒绝，建议域名+正规证书。'
-              + (server ? `当前：${server}` : '尚未填写。')},
+            defaultValue: DEFAULT_SERVER,
+            description: 'OpenList 地址，已预填主人服务器，一般不用改。'
+              + `当前：${server}。裸 IP 需开启信任模式。`},
           {key: 'rootPath', title: '起始目录', type: 'text',
             description: '发现页从哪个目录开始列，如 /OneDrive/漫画；留空为根目录。'},
         ],
@@ -200,17 +234,18 @@ export default function createPlugin(host) {
     },
 
     async loginUi(input) {
-      const server = text(settingsOf(input).server, 300);
+      const server = text(settingsOf(input).server, 300)
+        || text((await storageGetJson(CONFIG_KEY))?.server, 300)
+        || DEFAULT_SERVER;
       return {
         fields: [
+          {key: 'server', label: '服务器地址（已预填）', type: 'text',
+            defaultValue: server},
           {key: 'username', label: 'OpenList 用户名', type: 'text'},
           {key: 'password', label: '密码', type: 'password', secret: true},
         ],
-        tips: server
-          ? `将连接 ${server}，凭据只发往这个地址，密码不保存。`
-            + '请确认已在插件详情开启信任模式。'
-          : '请先在插件设置填写 OpenList 服务器地址，再回来登录。'
-            + '自建地址需开启信任模式；自签证书可能被系统拒绝，建议域名+正规证书。',
+        tips: `将连接 ${server}，凭据只发往这个地址，密码不保存。`
+          + '请确认已在插件详情开启信任模式。',
       };
     },
 
@@ -232,7 +267,10 @@ export default function createPlugin(host) {
       if (!username || !password) {
         throw host.error('BAD_INPUT', '请输入 OpenList 用户名和密码');
       }
-      const parsed = parseServer(settingsOf(input).server);
+      const parsed = parseServer(pick('server')
+        || settingsOf(input).server
+        || text((await storageGetJson(CONFIG_KEY))?.server, 300)
+        || DEFAULT_SERVER);
       assertTrust(parsed);
       const data = await api({server: parsed.base, token: ''},
         '/api/auth/login', {username, password});
@@ -242,6 +280,10 @@ export default function createPlugin(host) {
       }
       sessionMemo = {server: parsed.base, token: data.token, username};
       await storageSetJson(SESSION_KEY, sessionMemo);
+      // Remember the address actually used, so later calls work even
+      // when the host does not pass settings back to the plugin.
+      await storageSetJson(CONFIG_KEY, {server: parsed.base,
+        rootPath: text(settingsOf(input).rootPath, 300)});
       return {loggedIn: true, server: parsed.base, username,
         message: `已登录 ${parsed.base}（用户 ${username}）`};
     },
@@ -249,7 +291,7 @@ export default function createPlugin(host) {
     async profile(input) {
       const current = await session(input);
       if (!current?.token) {
-        return {loggedIn: false, message: '未登录 OpenList，请先填服务器地址并登录'};
+        return {loggedIn: false, message: '未登录 OpenList，请点登录（服务器地址已预填）'};
       }
       if (current.stale) {
         return {loggedIn: false, server: current.server,
@@ -287,7 +329,7 @@ export default function createPlugin(host) {
 
     async latest(input) {
       const current = await requireSession(input);
-      const root = rootPath(input);
+      const root = await rootPath(input);
       const entries = await listDir(current, root);
       const items = entries
         .filter((e) => e.is_dir || ARCHIVE_RE.test(e.name || ''))
@@ -301,7 +343,7 @@ export default function createPlugin(host) {
       if (!query) throw host.error('BAD_INPUT', '请输入搜索词');
       const current = await requireSession(input);
       const data = await api(current, '/api/fs/search', {
-        parent: rootPath(input), keywords: query, scope: 0,
+        parent: await rootPath(input), keywords: query, scope: 0,
         page: 1, per_page: 200,
       });
       const rows = Array.isArray(data?.content) ? data.content : [];
