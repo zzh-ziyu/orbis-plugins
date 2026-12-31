@@ -108,8 +108,8 @@ function defaultHandler(state = {}) {
 
 const tokenSettings = { repo: 'someone/novel-library', branch: 'main', githubToken: 'mock-token-1' };
 
-test('manifest is 0.3.18 and declares the LFS media origin', () => {
-  assert.equal(manifest.version, '0.3.18');
+test('manifest is 0.3.19 and declares the LFS media origin', () => {
+  assert.equal(manifest.version, '0.3.19');
   assert.ok(manifest.permissions.network.origins.includes('https://media.githubusercontent.com'));
 });
 
@@ -243,6 +243,32 @@ test('covers: explicit declared URL wins, no cross-library mirror', async () => 
     `https://cdn.jsdelivr.net/gh/zzh-ziyu/orbis-plugins@main/covers/${ownBook.id}.jpg`);
 });
 
+test('covers: Chinese/emoji encoded, slash branch not misplaced, nested media unwrapped', async () => {
+  const catalog = [
+    {title: '中文封面', author: '甲', files: ['a.txt'],
+      cover: 'https://raw.githubusercontent.com/someone/covers/main/封面😀.jpg'},
+    {title: '斜杠分支', author: '乙', files: ['b.txt'],
+      cover: 'https://raw.githubusercontent.com/someone/covers/feature/x/cover.jpg'},
+    {title: '嵌套媒体', author: '丙', files: ['c.txt'],
+      cover: 'https://gh-proxy.org/https://media.githubusercontent.com/media/someone/covers/main/图.jpg'},
+    {title: '特殊字符', author: '丁', files: ['d.txt'],
+      cover: 'https://cdn.jsdelivr.net/gh/someone/covers@main/a#b.jpg'},
+  ];
+  const plugin = createPlugin(mockHost(defaultHandler({catalog})));
+  const {items} = await plugin.latest({page: 1, settings: tokenSettings});
+  const byTitle = Object.fromEntries(items.map((i) => [i.title, i]));
+  assert.equal(byTitle['中文封面'].cover.url,
+    'https://cdn.jsdelivr.net/gh/someone/covers@main/'
+    + '%E5%B0%81%E9%9D%A2%F0%9F%98%80.jpg');
+  // Branch boundary unknown (feature/x): plain direct URL, no wrong CDN form.
+  assert.equal(byTitle['斜杠分支'].cover.url,
+    'https://raw.githubusercontent.com/someone/covers/feature/x/cover.jpg');
+  assert.equal(byTitle['嵌套媒体'].cover.url,
+    'https://cdn.jsdelivr.net/gh/someone/covers@main/%E5%9B%BE.jpg');
+  assert.equal(byTitle['特殊字符'].cover.url,
+    'https://cdn.jsdelivr.net/gh/someone/covers@main/a%23b.jpg');
+});
+
 test('switching tokens does not serve the previous identity cache', async () => {
   const host = mockHost(defaultHandler());
   const plugin = createPlugin(host);
@@ -258,7 +284,7 @@ test('switching tokens does not serve the previous identity cache', async () => 
   assert.equal(keys.length, 2);
   assert.notEqual(keys[0], keys[1]);
   for (const key of keys) {
-    assert.match(key, /:v0.3.18:/);
+    assert.match(key, /:v0.3.19:/);
     assert.doesNotMatch(key, /mock-token/);
   }
   const catalogCalls = host.calls.filter((call) => call.url.includes('/contents/catalog.json'));

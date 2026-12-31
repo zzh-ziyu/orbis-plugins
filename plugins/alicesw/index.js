@@ -1,4 +1,4 @@
-// 爱丽丝书屋 (alicesw) Orbis plugin. Version 0.1.19.
+// 爱丽丝书屋 (alicesw) Orbis plugin. Version 0.1.20.
 //
 // Domestic-first (主人规矩 2026-12-29: 默认先使用国内，无法连接再使用
 // 国外): the default site is a domestic mirror (www.alicesw5.homes,
@@ -80,7 +80,7 @@ export default function createPlugin(host) {
   const FILTERS_TTL_MS = 10 * 60_000;
   const BLOCK_TTL_MS = 5 * 60_000;
   const SHELF_TTL_MS = 60_000;
-  const PLUGIN_VERSION = '0.1.19';
+  const PLUGIN_VERSION = '0.1.20';
 
   function text(value, max) {
     // Objects/arrays are never display text: String({}) would leak
@@ -1462,7 +1462,11 @@ export default function createPlugin(host) {
   // host cover validators (library sync 「封面地址格式有误」) accept it;
   // existing %XX escapes are preserved.
   function encodeCoverUrl(url) {
-    return String(url).replace(/[^\x21-\x7e]|["<>^`{|}]/g, (ch) => {
+    // u flag: match whole code points so astral chars (emoji surrogate
+    // pairs) encode instead of throwing per UTF-16 unit and being
+    // deleted. Backslash and # are encoded too: parsers treat them as
+    // path separator / fragment start, host validators may reject raw.
+    return String(url).replace(/[^\x21-\x7e]|["<>^`{|}\\#]/gu, (ch) => {
       try { return encodeURIComponent(ch); } catch { return ''; }
     });
   }

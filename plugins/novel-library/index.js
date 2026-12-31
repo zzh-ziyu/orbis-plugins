@@ -31,7 +31,7 @@ export default function createPlugin(host) {
 // the 1000 cap matches the SDK per-page item limit and keeps nextPage
 // semantics for larger libraries.
   const PAGE_SIZE = 1000;
-  const PLUGIN_VERSION = '0.3.18';
+  const PLUGIN_VERSION = '0.3.19';
   const TOKEN_KEY = 'novel-library.githubToken';
   const LOGGED_OUT_KEY = 'novel-library.loggedOutToken';
   const MEMO_TTL_MS = 600_000; // 10 minutes, same as the host-cache TTL below
@@ -860,21 +860,48 @@ export default function createPlugin(host) {
   // github.com/<o>/<r>/(blob|raw)/<branch>/<path> -> jsDelivr GH CDN.
   // Plain canonical https URL (no nested scheme) so host cover
   // validators (library sync) accept the address format.
-  function jsdelivrCover(url) {
+  function encodeCoverUrl(url) {
+    // u flag: whole code points, so emoji encode instead of being
+    // deleted per UTF-16 unit; backslash/# encoded as well.
+    return String(url).replace(/[^\x21-\x7e]|["<>^`{|}\\#]/gu, (ch) => {
+      try { return encodeURIComponent(ch); } catch { return ''; }
+    });
+  }
+  // Only rewrite when the branch boundary is known: the configured
+  // library branch or main/master. A branch containing '/' cannot be
+  // told apart from the file path in a raw/blob URL, and jsDelivr's
+  // @<branch>/<path> form would misplace it (cover 404) -- return ''
+  // so the caller falls back to the plain direct URL instead.
+  function jsdelivrCover(url, knownBranch) {
     const seg = String(url.pathname || '').split('/').filter(Boolean);
+    let owner; let repo; let rest;
     if (url.hostname === 'raw.githubusercontent.com' && seg.length >= 4) {
-      return 'https://cdn.jsdelivr.net/gh/' + seg[0] + '/' + seg[1]
-        + '@' + seg[2] + '/' + seg.slice(3).join('/') + (url.search || '');
-    }
-    if (url.hostname === 'github.com' && seg.length >= 5
+      [owner, repo] = seg; rest = seg.slice(2);
+    } else if (url.hostname === 'github.com' && seg.length >= 5
       && (seg[2] === 'blob' || seg[2] === 'raw')) {
-      return 'https://cdn.jsdelivr.net/gh/' + seg[0] + '/' + seg[1]
-        + '@' + seg[3] + '/' + seg.slice(4).join('/') + (url.search || '');
+      [owner, repo] = seg; rest = seg.slice(3);
+    } else if (url.hostname === 'media.githubusercontent.com'
+      && seg[0] === 'media' && seg.length >= 5) {
+      owner = seg[1]; repo = seg[2]; rest = seg.slice(3);
+    } else return '';
+    // Configured branch itself contains '/': if the URL is on that
+    // branch, do not let a main/master prefix match misplace it.
+    if (knownBranch && knownBranch.includes('/')) {
+      const parts = knownBranch.split('/');
+      if (parts.every((part, i) => rest[i] === part)) return '';
+    }
+    for (const branch of [knownBranch, 'main', 'master']) {
+      if (!branch || branch.includes('/')) continue;
+      if (rest.length > 1 && rest[0] === branch) {
+        return encodeCoverUrl('https://cdn.jsdelivr.net/gh/' + owner + '/'
+          + repo + '@' + branch + '/' + rest.slice(1).join('/')
+          + (url.search || ''));
+      }
     }
     return '';
   }
   function coverUrl(cfg, book) {
-    const { repo, coverRepo } = cfg;
+    const { repo, branch, coverRepo } = cfg;
     if (coverRepo === 'none') return '';
     const explicit = String(book.cover || '').trim();
     // Whitespace/control/backslash inside the URL: host URL parsers
@@ -914,7 +941,13 @@ export default function createPlugin(host) {
               'media.githubusercontent.com'].includes(inner.hostname)) {
             // fall through to mirror
           } else {
-            return jsdelivrCover(inner) || explicit;
+            // Unwrap the nested proxy URL even when no jsDelivr
+            // form applies (e.g. media.githubusercontent.com):
+            // returning the nested form is what the host cover
+            // validator rejects.
+            return jsdelivrCover(inner, branch)
+              || encodeCoverUrl('https://' + inner.hostname
+                + inner.pathname + inner.search);
           }
         } else {
         // An api.github.com cover needs an Authorization header the
@@ -937,10 +970,11 @@ export default function createPlugin(host) {
               || url.hostname === 'github.com')
               && !url.username && !url.password && !url.port
               && !credentialQuery) {
-            return jsdelivrCover(url)
-              || ('https://' + url.hostname + url.pathname + url.search);
+            return jsdelivrCover(url, branch)
+              || encodeCoverUrl(
+                'https://' + url.hostname + url.pathname + url.search);
           }
-          if (url.protocol === 'https:') return explicit;
+          if (url.protocol === 'https:') return encodeCoverUrl(explicit);
         }
         }
       }
@@ -953,7 +987,8 @@ export default function createPlugin(host) {
       if (owner !== DEFAULT_COVER_OWNER) return '';
       mirror = DEFAULT_COVER_REPO;
     }
-    return `https://cdn.jsdelivr.net/gh/${mirror}@main/covers/${book.id}.jpg`;
+    return encodeCoverUrl(
+      `https://cdn.jsdelivr.net/gh/${mirror}@main/covers/${book.id}.jpg`);
   }
 
   // cfg is resolved once by the caller: listing() maps up to PAGE_SIZE
