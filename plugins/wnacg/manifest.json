@@ -1,7 +1,7 @@
 {
   "id": "cn.zhang.orbis.wnacg",
-  "name": "紳士漫畫 wnacg",
-  "version": "1.0.4",
+  "name": "绅士漫画",
+  "version": "1.0.5",
   "apiVersion": "0.1",
   "mediaType": "manga",
   "entry": "index.js",
