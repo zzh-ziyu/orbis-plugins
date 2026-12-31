@@ -1,7 +1,7 @@
 {
-  "id": "org.orbis.connector.wnacg",
+  "id": "cn.zhang.orbis.wnacg",
   "name": "紳士漫畫 wnacg",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "apiVersion": "0.1",
   "mediaType": "manga",
   "entry": "index.js",
