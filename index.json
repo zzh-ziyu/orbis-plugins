@@ -260,7 +260,41 @@
         "size": 62378
       },
       "updatedAt": "2026-12-31T00:59:40Z"
+    },
+    {
+      "id": "org.orbis.connector.wnacg",
+      "name": "紳士漫畫 wnacg",
+      "mediaType": "manga",
+      "version": "1.0.2",
+      "apiVersion": "0.1",
+      "author": "local",
+      "description": "紳士漫畫（wnacg.com / wnacg.ru）漫画目录、搜索、分类频道与标签筛选、详情、相似推荐及在线阅读。发现页默认显示本周收藏排行，可切换本月/今年/今日排行、最新更新或各分类频道。自动兼容桌面版与移动版页面（Android 手机 UA 命中移动版模板）。仅使用公开页面与宿主标准网络能力，无需登录、无需宽松网络模式；若站点要求人机验证，请在应用内 WebView 完成验证。",
+      "license": "UNLICENSED",
+      "languages": [
+        "zh-CN",
+        "zh-TW"
+      ],
+      "permissions": {
+        "network": {
+          "origins": [
+            "https://www.wnacg.com",
+            "https://www.wnacg.ru",
+            "https://*.qy0.ru"
+          ]
+        }
+      },
+      "download": {
+        "url": "https://gh-proxy.org/https://raw.githubusercontent.com/zzh-ziyu/orbis-plugins/main/dist/org.orbis.connector.wnacg.zip",
+        "mirrors": [
+          "https://raw.githubusercontent.com/zzh-ziyu/orbis-plugins/main/dist/org.orbis.connector.wnacg.zip",
+          "https://cdn.jsdelivr.net/gh/zzh-ziyu/orbis-plugins@main/dist/org.orbis.connector.wnacg.zip",
+          "https://zzh-ziyu.github.io/orbis-plugins/dist/org.orbis.connector.wnacg.zip"
+        ],
+        "sha256": "adc13a5019d40362822dc541a8149e7daab6fbdbf3aab91a7bed90d01f040a25",
+        "size": 33890
+      },
+      "updatedAt": "2026-12-31T07:50:04Z"
     }
   ],
-  "updatedAt": "2026-12-31T00:59:40Z"
+  "updatedAt": "2026-12-31T07:50:04Z"
 }

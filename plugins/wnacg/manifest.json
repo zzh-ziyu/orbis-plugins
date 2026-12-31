@@ -1,0 +1,33 @@
+{
+  "id": "org.orbis.connector.wnacg",
+  "name": "紳士漫畫 wnacg",
+  "version": "1.0.2",
+  "apiVersion": "0.1",
+  "mediaType": "manga",
+  "entry": "index.js",
+  "languages": [
+    "zh-CN",
+    "zh-TW"
+  ],
+  "author": "local",
+  "license": "UNLICENSED",
+  "description": "紳士漫畫（wnacg.com / wnacg.ru）漫画目录、搜索、分类频道与标签筛选、详情、相似推荐及在线阅读。发现页默认显示本周收藏排行，可切换本月/今年/今日排行、最新更新或各分类频道。自动兼容桌面版与移动版页面（Android 手机 UA 命中移动版模板）。仅使用公开页面与宿主标准网络能力，无需登录、无需宽松网络模式；若站点要求人机验证，请在应用内 WebView 完成验证。",
+  "baseUrl": "https://www.wnacg.com",
+  "features": [
+    "browse",
+    "filters",
+    "tags",
+    "tagSearch",
+    "authorSearch",
+    "related"
+  ],
+  "permissions": {
+    "network": {
+      "origins": [
+        "https://www.wnacg.com",
+        "https://www.wnacg.ru",
+        "https://*.qy0.ru"
+      ]
+    }
+  }
+}
